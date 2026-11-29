@@ -177,8 +177,8 @@ int vine_manager_data_service_vault_add_tier(struct vine_manager_data_service *d
 int vine_manager_data_service_vault_tiers(struct vine_manager_data_service *ds);
 
 /* What one tier of the vault holds, and the work that moves entries out of it. Tier zero is memory and the vault
- * directory. Entries count published vault entries, and bytes those of checkpoints: a link to a declared or adopted
- * file is an entry of tier zero without bytes, as is the link to an entry whose data is in a lower tier. */
+ * directory. Entries count published vault entries by the tier that holds their data, and bytes those of checkpoints:
+ * a link to a declared or adopted file is an entry of tier zero without bytes. */
 struct vine_manager_data_service_tier_stats {
 	int64_t limit;		      /* The limit on bytes + reserved, or zero for none. */
 	int64_t bytes;		      /* Checkpoints in the tier. For tier zero, in memory and in the vault directory. */
