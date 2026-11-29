@@ -334,19 +334,22 @@ class Manager(object):
         return cvine.vine_data_port(self._taskvine)
 
     ##
-    # Give the manager's vault a shared directory for the checkpoints of
-    # temporary files that the tuning parameter vault-disk-limit leaves no
-    # room for. Only the manager reads and writes it, so workers need not
-    # mount it. The manager makes a private directory inside and removes it
-    # when it ends. The directory can be set once.
+    # Add a tier of storage below the manager's vault, for the checkpoints of
+    # temporary files that the tiers above leave no room for. The top tier is
+    # bounded by the tuning parameter vault-disk-limit. Each call adds one
+    # tier below those added before. Only the manager reads and writes the
+    # directory, so workers need not mount it. The manager makes a private
+    # directory inside and removes it when it ends.
     # @code
-    # >>> q.set_vault_shared_directory("/shared/scratch")
+    # >>> q.add_vault_tier("/local/scratch", limit=1000 * 10**9)
+    # >>> q.add_vault_tier("/shared/scratch")
     # @endcode
     # @param self Reference to the current manager object.
-    # @param path An existing directory, such as one on a shared file system.
-    def set_vault_shared_directory(self, path):
-        if not cvine.vine_set_vault_shared_directory(self._taskvine, str(path)):
-            raise OSError(f"could not use {path} as the vault's shared directory")
+    # @param path An existing directory, such as one on a local disk or a shared file system.
+    # @param limit The most bytes of checkpoints that the tier holds, or zero for unlimited, which only the last tier may be.
+    def add_vault_tier(self, path, limit=0):
+        if not cvine.vine_add_vault_tier(self._taskvine, str(path), int(limit)):
+            raise OSError(f"could not use {path} as a tier of the vault")
 
     ##
     # Whether the manager is using ssl to talk to workers
