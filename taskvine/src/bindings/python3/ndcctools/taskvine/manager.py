@@ -334,6 +334,21 @@ class Manager(object):
         return cvine.vine_data_port(self._taskvine)
 
     ##
+    # Give the manager's vault a shared directory for the checkpoints of
+    # temporary files that the tuning parameter vault-disk-limit leaves no
+    # room for. Only the manager reads and writes it, so workers need not
+    # mount it. The manager makes a private directory inside and removes it
+    # when it ends. The directory can be set once.
+    # @code
+    # >>> q.set_vault_shared_directory("/shared/scratch")
+    # @endcode
+    # @param self Reference to the current manager object.
+    # @param path An existing directory, such as one on a shared file system.
+    def set_vault_shared_directory(self, path):
+        if not cvine.vine_set_vault_shared_directory(self._taskvine, str(path)):
+            raise OSError(f"could not use {path} as the vault's shared directory")
+
+    ##
     # Whether the manager is using ssl to talk to workers
     # @code
     # >>> print(q.using_ssl)

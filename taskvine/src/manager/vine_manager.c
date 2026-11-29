@@ -4827,6 +4827,15 @@ int vine_data_port(struct vine_manager *q)
 	return q ? vine_manager_data_service_port(q->ds) : 0;
 }
 
+int vine_set_vault_shared_directory(struct vine_manager *q, const char *path)
+{
+	if (!q) {
+		errno = EINVAL;
+		return 0;
+	}
+	return vine_manager_data_service_vault_set_shared_directory(q->ds, path);
+}
+
 void vine_set_scheduler(struct vine_manager *q, vine_schedule_t algorithm)
 {
 	q->worker_selection_algorithm = algorithm;

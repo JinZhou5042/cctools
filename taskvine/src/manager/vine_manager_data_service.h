@@ -4,6 +4,12 @@
  * The vault table indexes these entries by cache name for queries on the Manager thread. A checkpoint that came inline
  * is held in memory, within a memory limit, and is written to its vault path only when that limit is exceeded or a
  * caller asks for its path.
+ * The vault has three tiers. Memory and the vault directory share the vault limit, which is never exceeded while a
+ * shared directory is set. A shared directory (vine_manager_data_service_vault_set_shared_directory()), such as one on
+ * a shared file system, is assumed unlimited and takes the checkpoints that the limit leaves no room for: either the
+ * new file itself, or the largest regular checkpoint in the vault directory, which is copied there to make room. Its
+ * files are written and read only by the Manager's executors, and each has a link at its vault path, so Workers, the
+ * protocol, and every reader of a vault path are the same for all tiers.
  * Each direction has slots of its own: 128 for Worker requests served from the vault, and 128 for checkpoint receives
  * into it over connections, so neither direction waits for the other. Receives that come inline hold no connection and
  * no executor, and are bounded by their bytes in flight instead.
@@ -25,9 +31,10 @@ struct link_poll_set;
 typedef enum {
 	VINE_CHECKPOINT_ADMITTED = 1,	/* Started, already in progress, or already in the vault. */
 	VINE_CHECKPOINT_BUSY = 0,	/* Every receive slot is in use, or, for a file that comes inline, the bound of inline bytes in flight, or the
-				 * host of every Worker that holds a large file sends files to others. */
+				 * host of every Worker that holds a large file sends files to others, or an entry is being copied
+				 * to the shared directory to make room for the file. */
 	VINE_CHECKPOINT_NO_SOURCE = -1, /* The file is not a temporary file with a ready Worker replica. */
-	VINE_CHECKPOINT_FULL = -2,	/* The vault limit leaves no room for the file. */
+	VINE_CHECKPOINT_FULL = -2,	/* The vault limit leaves no room for the file, and no shared directory takes it or makes room for it. */
 } vine_manager_checkpoint_result_t;
 
 /* Create a data listener and a bounded executor pool. */
@@ -60,7 +67,8 @@ vine_manager_checkpoint_result_t vine_manager_data_service_checkpoint(struct vin
 vine_manager_checkpoint_result_t vine_manager_data_service_checkpoint_input(struct vine_manager *manager, struct vine_file *file, void (*complete)(void *, struct vine_file *, int), void *argument);
 /* Request a temporary file that the application needs now. It behaves as a checkpoint, except that it is admitted
  * beyond the vault limit and the bound of inline receives in flight, so only slots and a ready Worker replica can
- * refuse it. */
+ * refuse it. While a shared directory takes checkpoints, a file that the limit leaves no room for is received into it
+ * over a connection instead, whatever its size, so the limit holds, and it never waits for a displacement. */
 vine_manager_checkpoint_result_t vine_manager_data_service_fetch(struct vine_manager *manager, struct vine_file *file, void (*complete)(void *, struct vine_file *, int), void *argument);
 /* Return the admission order of a receive of the file that comes inline and is in progress, which starts at one, or
  * zero when there is none. While a small file comes inline, a task that reads it waits for its publication instead of a
@@ -129,14 +137,60 @@ struct link_writer_shared *vine_manager_data_service_vault_shared(struct vine_ma
  * the file is pruned or undeclared. An entry held in memory is first written to that path on the calling thread, a
  * single file of at most VINE_DATA_INLINE_BYTES, because the caller reads the path next. */
 char *vine_manager_data_service_vault_path(struct vine_manager *manager, struct vine_file *file);
-/* Limit the bytes of checkpoint entries, in memory or on disk, including receives in progress. Zero means unlimited.
+/* Limit the bytes of checkpoint entries, in memory or in the vault directory, including receives in progress. Entries
+ * in a shared directory do not count. Zero means unlimited.
  * Declared local files are not counted because the vault only links to them. Bytes held in memory count because they
  * may be written to disk at any time. */
 void vine_manager_data_service_vault_set_limit(struct vine_manager_data_service *ds, int64_t bytes);
 /* Limit the bytes of checkpoints held in memory. Beyond it, executors write the oldest to disk. Zero writes every
  * checkpoint to disk before it is published. */
 void vine_manager_data_service_vault_set_memory_limit(struct vine_manager_data_service *ds, int64_t bytes);
-/* Return the bytes of published checkpoint entries plus reservations of receives in progress. */
+/* Return the bytes of published checkpoint entries plus reservations of receives in progress, in memory and in the
+ * vault directory, which the vault limit bounds. */
 int64_t vine_manager_data_service_vault_get_usage(struct vine_manager_data_service *ds);
+
+/* Give the vault a shared directory as its third tier, for the checkpoints that the vault limit leaves no room for.
+ * The path is an existing directory, such as one on a shared file system, and is assumed unlimited. The vault makes a
+ * private run directory vine-vault-XXXXXX inside, with 256 subdirectories over which its files spread, and removes it
+ * when the service is deleted. Run directories that other Managers left are never touched. Placement, for a large
+ * checkpoint that does not fit under the limit: a file at least as large as every regular checkpoint in the vault
+ * directory is received directly into the shared directory, and for a smaller one the largest such entry, the newest
+ * among equals, is copied there by an executor while the request returns VINE_CHECKPOINT_BUSY, to be made again. Only
+ * regular checkpoint files larger than VINE_DATA_INLINE_BYTES are displaced: never directories, small entries, or links
+ * to declared or adopted files, and never an entry published before the directory was set, so set it before the first
+ * checkpoint. A directory that does not fit is received into the shared directory like a file, because only its size is
+ * known beforehand. A file that comes inline never goes to the shared directory: the largest entry is displaced for
+ * it, and it is refused with VINE_CHECKPOINT_FULL when there is none. After eight failures of
+ * the directory in a row the vault stops using it, with one notice, and the limit refuses again. Without a shared
+ * directory nothing changes. Return 1 on success, or 0 with errno set: EEXIST when one is set already. Call it on the
+ * Manager thread. This call and the deletion of the service are the only ones in which the Manager thread touches the
+ * shared directory. */
+int vine_manager_data_service_vault_set_shared_directory(struct vine_manager_data_service *ds, const char *path);
+
+/* What the vault holds in each tier, and the work between them. Entries count published vault entries, and bytes those
+ * of checkpoints: a link to a declared or adopted file is an entry of the vault directory without bytes. */
+struct vine_manager_data_service_vault_stats {
+	int64_t memory_bytes;		/* Checkpoints held in memory. */
+	int64_t memory_entries;
+	int64_t local_bytes;		/* Checkpoints in the vault directory. */
+	int64_t local_entries;		/* Entries of the vault directory, including links to declared and adopted files. */
+	int64_t local_reserved;		/* Bytes reserved by receives in progress into memory or the vault directory. */
+	int64_t local_limit;		/* The vault limit on memory_bytes + local_bytes + local_reserved, or zero for none. */
+	int64_t shared_bytes;		/* Checkpoints in the shared directory. */
+	int64_t shared_entries;
+	int64_t shared_reserved;	/* Bytes reserved by receives in progress into the shared directory. */
+	int shared_state;		/* 0 without a shared directory, 1 while it takes checkpoints, -1 once it failed too often. */
+	int64_t evicting_bytes;		/* Bytes of local_bytes being copied to the shared directory. */
+	int64_t displacing;		/* Displacements in progress, including cancelled ones that have not ended. */
+	int64_t displaced_entries;	/* Entries that displacements moved to the shared directory so far. */
+	int64_t displaced_bytes;
+	int64_t displacements_failed;	/* Displacements that failed so far. */
+	int64_t local_removal_entries;	/* Removed entries of the vault directory not deleted yet. */
+	int64_t local_removal_bytes;
+	int64_t shared_removal_entries; /* Removed files of the shared directory not deleted yet. */
+	int64_t shared_removal_bytes;
+};
+/* Fill stats, at O(1). A NULL service gives zeros. Does not touch the filesystem. */
+void vine_manager_data_service_vault_get_stats(struct vine_manager_data_service *ds, struct vine_manager_data_service_vault_stats *stats);
 
 #endif

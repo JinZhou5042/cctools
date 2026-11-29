@@ -1119,6 +1119,20 @@ so a range of two ports places both listening ports of the manager behind a fire
 */
 int vine_data_port(struct vine_manager *m);
 
+/** Give the manager's vault a shared directory for the checkpoints that vault-disk-limit leaves no room for.
+The vault keeps checkpoints of temporary files in memory and in a directory of the manager's staging directory, both
+bounded by vault-disk-limit (see @ref vine_tune). With a shared directory, such as one on a shared file system, which is
+assumed unlimited, a large checkpoint that does not fit goes there: a file at least as large as every checkpoint file
+in the vault's own directory is received directly into the shared directory, and for a smaller one the largest of them
+is moved there to make room. Only the manager reads and writes the directory, so workers need not mount it. The manager
+makes a private directory vine-vault-XXXXXX inside, and removes it when the manager is deleted. After eight failures
+of the directory in a row the manager stops using it, with one notice.
+@param m A manager object
+@param path An existing directory.
+@return One on success, zero on failure with errno set. The directory can be set once.
+*/
+int vine_set_vault_shared_directory(struct vine_manager *m, const char *path);
+
 /** Change the project name for a given manager.
 @param m A manager object
 @param name The new project name.
