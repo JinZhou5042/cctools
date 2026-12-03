@@ -132,9 +132,24 @@ Returns -1 when the sender reported an item it cannot send, inside the requested
 Returns 1 on successful transfer of one item.
 Returns 2 on successful receipt of "end" of list.
 entries is NULL for the requested item, and counts the items received inside it otherwise.
+path is NULL to write the item under dirname by the name that the sender gives, or the path to write the requested
+item at, which then must have the name wanted.
 */
 
-static int vine_transfer_get_item(struct link *lnk, const char *dirname, int64_t *totalsize, int *mode, int *mtime, int timeout, char **error_message, int64_t *entries)
+/* Give the path to write an item of the given name at, or NULL when the sender named another item than wanted. */
+static char *item_path(const char *dirname, const char *name, const char *wanted, const char *path)
+{
+	if (!path) {
+		return string_format("%s/%s", dirname, name);
+	}
+	if (strcmp(name, wanted)) {
+		errno = EINVAL;
+		return NULL;
+	}
+	return strdup(path);
+}
+
+static int vine_transfer_get_item(struct link *lnk, const char *dirname, const char *wanted, const char *path, int64_t *totalsize, int *mode, int *mtime, int timeout, char **error_message, int64_t *entries)
 {
 	char line[VINE_LINE_MAX];
 	char name_encoded[VINE_LINE_MAX];
@@ -159,8 +174,8 @@ static int vine_transfer_get_item(struct link *lnk, const char *dirname, int64_t
 		/* Only use the normal mode bits. */
 		*mode &= 0777;
 
-		char *subname = string_format("%s/%s", dirname, name);
-		r = vine_transfer_get_file_internal(lnk, subname, size, *mode, *mtime, timeout);
+		char *subname = item_path(dirname, name, wanted, path);
+		r = subname && vine_transfer_get_file_internal(lnk, subname, size, *mode, *mtime, timeout);
 		if (!r && error_message && *error_message == NULL) {
 			*error_message = string_format("Failed processing file '%s': %s", name, strerror(errno));
 		}
@@ -172,8 +187,8 @@ static int vine_transfer_get_item(struct link *lnk, const char *dirname, int64_t
 
 		url_decode(name_encoded, name, sizeof(name));
 
-		char *subname = string_format("%s/%s", dirname, name);
-		r = vine_transfer_get_symlink_internal(lnk, subname, size, timeout);
+		char *subname = item_path(dirname, name, wanted, path);
+		r = subname && vine_transfer_get_symlink_internal(lnk, subname, size, timeout);
 		if (!r && error_message && *error_message == NULL) {
 			*error_message = string_format("Failed processing symlink '%s': %s", name, strerror(errno));
 		}
@@ -191,10 +206,10 @@ static int vine_transfer_get_item(struct link *lnk, const char *dirname, int64_t
 		/* Only use the normal mode bits. */
 		*mode &= 0777;
 
-		char *subname = string_format("%s/%s", dirname, name);
+		char *subname = item_path(dirname, name, wanted, path);
 		int64_t count = 0;
 		int64_t before = *totalsize;
-		r = vine_transfer_get_dir_internal(lnk, subname, totalsize, *mode, *mtime, timeout, error_message, entries ? entries : &count);
+		r = subname && vine_transfer_get_dir_internal(lnk, subname, totalsize, *mode, *mtime, timeout, error_message, entries ? entries : &count);
 		if (!r && error_message && *error_message == NULL) {
 			*error_message = string_format("Failed processing directory '%s': %s", name, strerror(errno));
 		}
@@ -234,7 +249,12 @@ static int vine_transfer_get_item(struct link *lnk, const char *dirname, int64_t
 
 int vine_transfer_get_any(struct link *lnk, const char *dirname, int64_t *totalsize, int *mode, int *mtime, int timeout, char **error_message)
 {
-	return vine_transfer_get_item(lnk, dirname, totalsize, mode, mtime, timeout, error_message, NULL);
+	return vine_transfer_get_item(lnk, dirname, NULL, NULL, totalsize, mode, mtime, timeout, error_message, NULL);
+}
+
+int vine_transfer_get_any_at(struct link *lnk, const char *name, const char *path, int64_t *totalsize, int *mode, int *mtime, int timeout, char **error_message)
+{
+	return vine_transfer_get_item(lnk, NULL, name, path, totalsize, mode, mtime, timeout, error_message, NULL);
 }
 
 /*
@@ -262,7 +282,7 @@ static int vine_transfer_get_dir_internal(struct link *lnk, const char *dirname,
 		/* dummy values that won't get used. */
 		int temp_mode, temp_mtime;
 
-		int r = vine_transfer_get_item(lnk, dirname, totalsize, &temp_mode, &temp_mtime, timeout, error_message, entries);
+		int r = vine_transfer_get_item(lnk, dirname, NULL, NULL, totalsize, &temp_mode, &temp_mtime, timeout, error_message, entries);
 		if (r == 1) {
 			// Successfully received one item.
 			(*entries)++;

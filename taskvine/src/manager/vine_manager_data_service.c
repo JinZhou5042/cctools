@@ -610,9 +610,11 @@ static int displace_entry(struct transfer_job *job)
 	return valid;
 }
 
-/* Receive a file or a directory with the Worker transfer protocol into a temporary directory beside the destination,
- * and rename only a complete item of the requested name into the vault, so a failed transfer never publishes. A
- * receive into a lower tier does the same there, and then links the item from its vault path. */
+/* Receive a file or a directory with the Worker transfer protocol at a temporary name beside the destination, and
+ * rename only a complete item of the requested name into the vault, so a failed transfer never publishes. A receive
+ * into a lower tier does the same there, and then links the item from its vault path. The temporary name is in the
+ * directory of the destination: a network file system client serializes renames across directories, which held a
+ * vault on NFS to about 30 receives a second. */
 static int receive_file(struct transfer_job *job)
 {
 	char encoded[VINE_DATA_LINE_MAX];
@@ -628,18 +630,17 @@ static int receive_file(struct transfer_job *job)
 	if (!sent) {
 		return 0;
 	}
-	/* A receive into a lower tier writes there from the start, so its bytes never enter the tiers above it. */
-	char *temporary = job->lower_path ? string_format("%s.tmp", job->lower_path) : string_format("%s.XXXXXX", job->path);
-	if (job->lower_path ? mkdir(temporary, 0700) != 0 : !mkdtemp(temporary)) {
-		job->tier_error = job->lower_path != NULL;
-		free(temporary);
+	/* A receive into a lower tier writes there from the start, so its bytes never enter the tiers above it. Jobs of one
+	 * name that run at once, a cancelled one and its successor, have distinct addresses. */
+	char *temporary = job->lower_path ? string_format("%s.tmp", job->lower_path) : string_format("%s.receive.%p", job->path, (void *)job);
+	if (!temporary) {
 		return 0;
 	}
 	int64_t size = 0;
 	int mode, mtime;
 	char *error = NULL;
 	errno = 0;
-	int got = vine_transfer_get_any(job->link, temporary, &size, &mode, &mtime, job->timeout, &error);
+	int got = vine_transfer_get_any_at(job->link, job->name, temporary, &size, &mode, &mtime, job->timeout, &error);
 	int get_errno = errno;
 	/* The source cannot send an item of the file, such as one it cannot read, which a retry cannot change. */
 	job->source_error = got < 0;
@@ -648,14 +649,13 @@ static int receive_file(struct transfer_job *job)
 		debug(D_VINE, "checkpoint %s: %s", job->name, error);
 		free(error);
 	}
-	char *received = string_format("%s/%s", temporary, job->name);
 	/* Only a regular file may later leave its tier for a lower one. */
 	struct stat info;
-	job->regular = valid && lstat(received, &info) == 0 && S_ISREG(info.st_mode);
+	job->regular = valid && lstat(temporary, &info) == 0 && S_ISREG(info.st_mode);
 	if (job->lower_path) {
 		/* The item takes its name in the lower tier outside the lock, because a shared file system may answer slowly,
 		 * and only its link in the vault directory is made under it. */
-		if (valid && rename(received, job->lower_path) != 0) {
+		if (valid && rename(temporary, job->lower_path) != 0) {
 			valid = 0;
 			job->tier_error = 1;
 		} else if (!got && shared_errno(get_errno)) {
@@ -669,11 +669,12 @@ static int receive_file(struct transfer_job *job)
 		}
 	} else {
 		pthread_mutex_lock(&job->owner->lock);
-		valid = valid && !job->cancelled && rename(received, job->path) == 0;
+		valid = valid && !job->cancelled && rename(temporary, job->path) == 0;
 		pthread_mutex_unlock(&job->owner->lock);
 	}
-	unlink_recursive(temporary);
-	free(received);
+	if (!valid) {
+		unlink_recursive(temporary);
+	}
 	free(temporary);
 	if (valid) {
 		job->received = size;

@@ -30,4 +30,10 @@ not a line per entry. */
 
 int vine_transfer_get_any(struct link *lnk, const char *dirname, int64_t *totalsize, int *mode, int *mtime, int timeout, char **error_message);
 
+/* Receive one item as vine_transfer_get_any() does, but write it at path, whose directory must exist, instead of under
+a directory by the name that the sender gives. The sender must name the item name, or the receive fails. A caller that
+publishes the item with a rename then renames within one directory, never across directories, which a network file
+system client serializes. */
+int vine_transfer_get_any_at(struct link *lnk, const char *name, const char *path, int64_t *totalsize, int *mode, int *mtime, int timeout, char **error_message);
+
 #endif
