@@ -63,6 +63,10 @@ struct vine_file {
 	 * that holds it sending files, or zero. The checkpoint then waits for those transfers only, not for ones that start
 	 * later, so readers of other files never hold it back for good (see find_checkpoint_source()). */
 	timestamp_t checkpoint_deferred;
+
+	/* Set once a Worker answered that the file cannot be stored in the shared vault tier because it is a directory, so
+	 * its checkpoint is received by the Manager instead. */
+	int vault_store_refused;
 };
 
 struct vine_file * vine_file_create( const char *source, const char *cached_name, const char *data, size_t size, vine_file_type_t type, struct vine_task *mini_task, vine_cache_level_t cache_level, vine_file_flags_t flags);

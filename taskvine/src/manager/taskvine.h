@@ -1128,12 +1128,17 @@ into the next one, and for a smaller one the largest of them is moved down to ma
 manager reads and writes the directories, so workers need not mount them. The manager makes a private directory
 vine-vault-XXXXXX inside each, and removes it when the manager is deleted. After eight failures of a directory in a row
 the manager stops using that tier, with one notice. Add the tiers before the first task is submitted.
+A shared tier (shared non-zero, at most one) is instead a directory that every worker and the manager reach, such as
+one on a shared file system. Workers write it themselves, so its data never passes through the manager. Every
+checkpoint of at least 1 MiB goes there, and waits in worker caches while the tier is full. Smaller ones go there only
+when the other tiers are full. Workers read its files from their own path. It may be added at any position.
 @param m A manager object
 @param path An existing directory.
 @param limit_bytes The most bytes of checkpoints that the tier holds, or zero for unlimited, which only the last tier may be.
+@param shared Non-zero for the shared tier that workers write.
 @return One on success, zero on failure with errno set.
 */
-int vine_add_vault_tier(struct vine_manager *m, const char *path, int64_t limit_bytes);
+int vine_add_vault_tier(struct vine_manager *m, const char *path, int64_t limit_bytes, int shared);
 
 /** Change the project name for a given manager.
 @param m A manager object

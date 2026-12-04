@@ -120,6 +120,8 @@ struct vine_worker_info {
 	 * outgoing_xfer_counter and limited by worker-source-max-checkpoints, so a worker that anchors its outputs still
 	 * serves the tasks that read them. */
 	int outgoing_checkpoints;
+	/* Stores into the Manager's shared vault tier that this worker is writing, at most VINE_DATA_SHARED_STORES_PER_WORKER. */
+	int shared_stores;
 
 	/* The records of current_transfer_table with this worker as destination or source, linked through the records,
 	 * so the records of a removed worker are found without a pass over the table. */
