@@ -151,7 +151,7 @@ struct vine_manager {
 	/* Primary data structures for tracking worker state. */
 
 	struct hash_table *worker_table;     /* Maps link -> vine_worker_info */
-	struct hash_table *probe_rendezvous; /* Maps a worker id to the half of a probe link pair that arrived first, see "Probe link" in vine_manager.c. */
+	struct hash_table *probe_rendezvous; /* Maps a worker id to the half of a probe link pair that arrived first, see "Probe link" in vine_manager_probe.c. */
 	struct list *zombie_workers;         /* Workers marked for removal. They are not in worker_table, and are removed in disconnect_failed_workers. */
 	struct hash_table *worker_blocklist; /* Maps hostname -> vine_blocklist_info */
 	struct hash_table *factory_table;    /* Maps factory_name -> vine_factory_info */
@@ -350,6 +350,9 @@ int vine_manager_send_file(struct vine_manager *q, struct vine_worker_info *w, c
 struct link_writer_shared;
 int vine_manager_send_shared(struct vine_manager *q, struct vine_worker_info *w, struct link_writer_shared *s);
 
+/* Handle an info message from a worker, also one that arrives on its probe link. */
+vine_msg_code_t vine_manager_handle_info(struct vine_manager *q, struct vine_worker_info *w, char *line);
+
 /* Receive a line-oriented message from a remote worker, after writing everything queued for it. */
 vine_msg_code_t vine_manager_recv( struct vine_manager *q, struct vine_worker_info *w, char *line, int length );
 
@@ -359,7 +362,7 @@ int vine_manager_transfer_time( struct vine_manager *q, struct vine_worker_info 
 /* Return T = 2X in seconds, the time without progress after which the manager judges a worker failed, where X is the
  * response time that w declared, else the manager's response-timeout (for any worker when w is NULL). Return otherwise
  * when neither is set: the timeout framework is then off and the caller keeps its own timeout, see "Timeouts" in
- * vine_manager.c. */
+ * vine_manager_probe.c. */
 int vine_manager_worker_timeout( struct vine_manager *q, struct vine_worker_info *w, int otherwise );
 
 /* Various functions to compute expected properties of tasks. */

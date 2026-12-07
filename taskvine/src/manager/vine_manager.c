@@ -6,6 +6,8 @@ See the file COPYING for details.
 
 #include "vine_manager.h"
 #include "vine_manager_data_service.h"
+#include "vine_manager_probe.h"
+#include "vine_manager_send.h"
 #include "vine_blocklist.h"
 #include "vine_counters.h"
 #include "vine_current_transfers.h"
@@ -104,354 +106,9 @@ See the file COPYING for details.
 /* Default value for keepalive timeout in seconds, while the timeout framework is off. */
 #define VINE_DEFAULT_KEEPALIVE_TIMEOUT 900
 
-/*
-Timeouts. The timeout framework is off by default: every wait uses the timeouts above and the tunings short-timeout,
-long-timeout, and min-transfer-timeout. It is on for a worker that declares its response time X (info
-response-timeout, the worker's --response-timeout), and for every worker while the manager's response-timeout is set,
-until a worker declares its own. A healthy worker then makes progress within X, and the manager judges it failed when it
-makes no progress for T = 2X (vine_manager_worker_timeout()):
-- every blocking read or write on its link fails after T without progress (link_set_idle_timeout()), within the
-  stoptimes that callers keep as outer limits;
-- while the manager waits on it, with data queued for it or in a synchronous exchange, it fails when neither a byte
-  written to it nor a byte read from it moved for T (worker_made_no_progress(), the one judgment by T);
-- a worker that sends nothing gets a keepalive check after T/2 and is removed when it has not answered for T, unless
-  keepalive-interval and keepalive-timeout are set; a worker that declared X gets its checks on its probe link (see
-  "Probe link" below), where nothing waits ahead of them, and its control queue is judged after a stall bound much
-  longer than T while the probe link answers (vine_manager_queue_stall_timeout());
-- a data service transfer from or to it fails after T without progress, and a connect-back waits at most 2T;
-- the TLS handshake and the password check of a new connection share a deadline of T.
-
-Declared limits: the manager's own steps work under VINE_ROUND_BUDGET, except the synchronous exchanges listed above
-vine_manager_recv(), so a worker's X must exceed the longest of those as the worker sees them; and, for a worker
-without a probe link, the network must drain the buffers on the path within X/2, or a keepalive check that waits
-behind them arrives late.
-*/
-
-int vine_manager_worker_timeout(struct vine_manager *q, struct vine_worker_info *w, int otherwise)
-{
-	int x = (w && w->response_timeout > 0) ? w->response_timeout : q->response_timeout;
-	return x > 0 ? 2 * x : otherwise;
-}
-
-/*
-Judge a worker by the progress on its link while the manager waits on it, that is, while its writer holds data. With
-the timeout framework on, the worker has failed when neither a byte written to it nor a byte read from it moved for
-T. Off, it is the rule of the send queue alone: the writer took no data for min-transfer-timeout. This is the one
-judgment of a worker by progress; keepalives judge a worker that the manager does not wait on.
-*/
-static int link_made_no_progress(struct vine_manager *q, struct link_writer *lw, struct link *link, int timeout)
-{
-	if (link_writer_empty(lw)) {
-		return 0;
-	}
-	timestamp_t progress = link_writer_last_progress(lw);
-	int limit = q->minimum_transfer_timeout;
-	if (timeout > 0) {
-		progress = MAX(progress, link_last_read(link));
-		limit = timeout;
-	}
-	return limit > 0 && timestamp_monotonic() - progress >= (timestamp_t)limit * 1000000;
-}
-
 static int worker_made_no_progress(struct vine_manager *q, struct vine_worker_info *w)
 {
-	return link_made_no_progress(q, w->lw, w->link, vine_manager_worker_timeout(q, w, 0));
-}
-
-static vine_msg_code_t handle_info(struct vine_manager *q, struct vine_worker_info *w, char *line);
-static void unwatch_worker_queue(struct vine_manager *q, struct vine_worker_info *w);
-
-/*
-Probe link. With the timeout framework on, a check on the control link waits behind everything queued ahead of it:
-the manager's queue, both kernel buffers, task descriptions, and inline files of up to 64 KiB, so its answer may take
-as long as the worker takes to read all of that however healthy the worker is: Lemma NF(c) bounds it by about 328 s
-(about 813 s on buffers of 10 MB, timeout/theory-appendix.md, Appendix E.3), and T = 2X there is a heuristic. A worker
-that declares X (--response-timeout) therefore opens a second connection to the manager's port once it has sent its
-greeting, authenticated as the control link is (TLS and password), whose first line is probe <worker-id>. The
-manager pairs it with the worker of that id in probe_rendezvous, whichever half arrives first, and from then on sends
-its keepalive checks there. The probe link carries only check from the manager and the answers info round-stats and
-alive from the worker; any other line is a protocol error that removes the worker. The manager sends a check only
-after the last one was answered, so at most one check lies ahead of a check, and the worker reads the link in every
-round of its main loop and answers in the round that reads it. Losing the probe link removes the worker, through the
-same removal as the control link. The control link keeps its own judgment of a queue that makes no progress
-(link_made_no_progress()), after the stall bound below instead of T while the probe link judges the worker. A worker
-that declares no X opens no probe link, and its checks stay on the control link. The same link carries the worker's
-checks of the manager the other way (see "Workers judge the manager" below): the manager declares its own X_M there
-(response-timeout), the worker sends check, and the manager answers alive.
-
-The timeout on the probe link (timeout/theory.md, section 6.1). The X that a worker declares bounds the wall-clock
-time of one of its rounds plus one crossing of the path. Nothing lies ahead of a check, since the manager sends the
-next one only after the answer, so the worker reads it in the round in progress when it arrives or in the next, and
-answers in the round that reads it, on a link that holds nothing else. The answer therefore reaches the manager
-within two rounds and two crossings of the check's handover: at most 2X. The check is written when it is handed
-over, and the manager reads the probe link before it declares (probe_worker()), so neither its notice delay nor its
-service interval enters. T = 2X is the accuracy floor on the probe link (tolerance 1) while the worker keeps its
-declared X. The worker reads the bodies of puts and tasks in pieces within its rounds (the whole-message rule above
-ROUND_BUDGET in vine_worker.c), so it answers on the probe link in every round, also in the middle of a large put,
-and the answer on the probe link is the only evidence of the judgment (probe_worker()). A stopped worker is removed
-within about 1.5 T with the interval T/2, whatever the manager keeps sending it. On the control link the same 2X is a
-heuristic, since everything queued ahead of a check delays its answer.
-*/
-#define VINE_PROBE_ROUNDS 2
-
-static int vine_manager_probe_timeout(struct vine_manager *q, struct vine_worker_info *w)
-{
-	int x = (w && w->response_timeout > 0) ? w->response_timeout : q->response_timeout;
-	return x > 0 ? VINE_PROBE_ROUNDS * x : 0;
-}
-
-/*
-The control queue of a worker judged by its probe link. The answers on the probe link show that the worker's loop
-runs, and that loop reads its control link in every round. A queue on the control link that takes no data meanwhile
-therefore waits only for room that the worker's reads made and that the worker's kernel has not yet shown the manager's,
-which takes up to d_L = o_max + RTO_cap + 4d + d_a after a lost window update (timeout/theory-appendix.md, Lemma W).
-A judgment by room is accurate only from the accuracy floor of the room constructions (Theorem A.8(b) and (e)): c_W =
-3d + d_a + 3 d_L + epsilon_W + 4 J_W above the time the party takes to make the room, which the probe's T bounds here,
-since the worker reads everything that arrived within a round. With the numbers of Appendix E.4 (o_max = 0, RTO_cap =
-TCP_RTO_MAX = 120 s, d = 0.2 s, d_a = d + 0.2 s, epsilon_W and J_W of 1.5 s each), d_L is about 121 s and c_W about
-372 s. A stalled control queue of such a worker is therefore judged after T + VINE_QUEUE_STALL_SLACK, not after T:
-at T = 4 s the judgment after T was a judgment by room about 90 times below its accuracy floor, which a full socket on a
-lossy path or a slow proxy could fail. A worker whose probe link is silent is removed by probe_worker() after T, so a
-stopped worker is removed as fast as before. The tuning queue-stall-timeout sets the bound instead. Synchronous
-exchanges (flush_worker_queue_reading()) keep T, because the manager's own loop waits in them, and a worker without a
-probe link keeps T too.
-*/
-#define VINE_QUEUE_STALL_SLACK 372
-
-static int vine_manager_queue_stall_timeout(struct vine_manager *q, int timeout)
-{
-	return q->queue_stall_timeout > 0 ? q->queue_stall_timeout : timeout + VINE_QUEUE_STALL_SLACK;
-}
-
-/* The interval and the timeout of the checks on a worker's probe link: T/2 and T unless keepalives are set. */
-static int probe_check_timeout(struct vine_manager *q, struct vine_worker_info *w)
-{
-	return q->keepalive_timeout >= 0 ? q->keepalive_timeout : vine_manager_probe_timeout(q, w);
-}
-
-static int probe_check_interval(struct vine_manager *q, struct vine_worker_info *w)
-{
-	return q->keepalive_interval >= 0 ? q->keepalive_interval : probe_check_timeout(q, w) / 2;
-}
-
-/* Whether the checks on the probe link judge the worker, so that its control queue gets the stall bound. */
-static int probe_judges_worker(struct vine_manager *q, struct vine_worker_info *w)
-{
-	return w->probe_link && probe_check_interval(q, w) > 0 && probe_check_timeout(q, w) > 0;
-}
-
-/* The timeout of the control queue of a worker: the stall bound when its probe link judges it, else T or zero. */
-static int worker_queue_timeout(struct vine_manager *q, struct vine_worker_info *w)
-{
-	int timeout = vine_manager_worker_timeout(q, w, 0);
-	if (timeout && probe_judges_worker(q, w)) {
-		return vine_manager_queue_stall_timeout(q, timeout);
-	}
-	return timeout;
-}
-
-/*
-Tell a worker on its probe link the manager's own response time X_M and the bound of a stalled control queue, both in
-seconds: response-timeout <X_M> <bound>, with zeros while the manager declares no X_M. A worker that knows X_M judges
-the manager as the manager judges it (see "Workers judge the manager" below). Returns zero if the probe link failed.
-*/
-static int probe_declare(struct vine_manager *q, struct vine_worker_info *w)
-{
-	int x = q->manager_response_timeout;
-	int bound = x > 0 ? vine_manager_queue_stall_timeout(q, VINE_PROBE_ROUNDS * x) : 0;
-	char line[64];
-	int length = snprintf(line, sizeof(line), "response-timeout %d %d\n", x, bound);
-	debug(D_VINE, "tx probe to %s (%s): %.*s", w->hostname, w->addrport, length - 1, line);
-	link_writer_push(w->probe_lw, line, length);
-	return link_writer_send_async(w->probe_lw, 0);
-}
-
-/*
-Workers judge the manager. A worker that knows X_M (manager-response-timeout, sent at the pairing of the probe link
-and whenever it changes) sends check on its probe link when it has heard nothing from the manager on either link for
-T_M / 2, T_M = VINE_PROBE_ROUNDS X_M, and leaves the manager when that check stays unanswered for T_M with nothing read
-on either link since it was sent. The manager reads urgent links first in each step (probe links are urgent in the
-poll set, poll_active_workers()) and answers alive at once, so X_M must bound one step of vine_wait() as a worker sees
-it, VINE_ROUND_BUDGET and the synchronous exchanges included, plus one crossing. Without X_M a worker keeps the old
-judgment of its control queue.
-*/
-
-/* The most lines that one read of a probe link handles. An answer is two lines, so more is left for the next step. */
-#define VINE_PROBE_LINES 8
-
-/*
-Read the whole lines that reached a worker's probe link without waiting. Returns zero when the link failed or carried
-something other than an answer, which the caller handles: this never removes the worker, so it is safe inside an
-iteration of worker_table.
-*/
-static int read_probe_link(struct vine_manager *q, struct vine_worker_info *w)
-{
-	char line[VINE_LINE_MAX];
-	int lines = 0;
-	while (lines < VINE_PROBE_LINES && link_buffer_has_line(w->probe_link) == 1) {
-		if (link_readline(w->probe_link, line, sizeof(line), LINK_NOWAIT) <= 0) {
-			debug(D_VINE, "worker %s (%s) lost its probe link", w->hostname, w->addrport);
-			return 0;
-		}
-		lines++;
-		debug(D_VINE, "rx probe from %s (%s): %s", w->hostname, w->addrport, line);
-		if (!strcmp(line, "alive")) {
-			w->probe_sent = 0;
-			w->probe_answer = timestamp_monotonic();
-		} else if (!strcmp(line, "check")) {
-			/* The worker judges the manager: answer within this step, on a link that holds only answers. */
-			debug(D_VINE, "tx probe to %s (%s): alive", w->hostname, w->addrport);
-			link_writer_push(w->probe_lw, "alive\n", 6);
-			if (!link_writer_send_async(w->probe_lw, 0)) {
-				return 0;
-			}
-		} else if (string_prefix_is(line, "info round-stats ")) {
-			handle_info(q, w, line);
-		} else {
-			debug(D_VINE, "worker %s (%s) sent an unexpected message on its probe link: %s", w->hostname, w->addrport, line);
-			return 0;
-		}
-	}
-	return 1;
-}
-
-/*
-Keepalives on the probe link: a check after the interval without one outstanding, and removal when a check stays
-unanswered for T. Unless set, the interval and the timeout are T/2 and T of the probe link. Returns zero when the
-worker has failed.
-
-The judgment counts only the answers on the probe link, the probe channel of timeout/theory.md (Definition 1.20): the
-worker never waits for the manager in its main loop and serves the probe link first in every round, so a healthy
-worker answers within 2X however much the manager sends it on the control link, and nothing written there can delay
-the removal of a stopped worker. A queue on the control link that stops moving is still judged by
-link_made_no_progress(), after the stall bound (vine_manager_queue_stall_timeout()).
-*/
-
-static int probe_worker(struct vine_manager *q, struct vine_worker_info *w)
-{
-	int timeout = probe_check_timeout(q, w);
-	int interval = probe_check_interval(q, w);
-	if (interval <= 0) {
-		return 1;
-	}
-	timestamp_t now = timestamp_monotonic();
-	if (!w->probe_sent) {
-		if (now - w->probe_answer >= (timestamp_t)interval * 1000000) {
-			link_writer_push(w->probe_lw, "check\n", 6);
-			if (!link_writer_send_async(w->probe_lw, 0)) {
-				debug(D_VINE, "Failed to send a check on the probe link of worker %s (%s).", w->hostname, w->addrport);
-				return 0;
-			}
-			debug(D_VINE, "Sent a check on the probe link of worker %s (%s)", w->hostname, w->addrport);
-			w->probe_sent = now;
-		}
-		return 1;
-	}
-	/* A check of a few bytes on an otherwise empty link leaves at once; this only finishes a write that a full
-	 * socket took in part. */
-	if (!link_writer_empty(w->probe_lw) && !link_writer_send_async(w->probe_lw, 0)) {
-		return 0;
-	}
-	if (now - w->probe_sent >= (timestamp_t)timeout * 1000000) {
-		/* An answer that reached the link but was not read yet counts, even after a long step of the manager's
-		 * own: read it before declaring. */
-		if (!read_probe_link(q, w)) {
-			return 0;
-		}
-		if (w->probe_sent) {
-			debug(D_VINE, "Removing worker %s (%s): hasn't answered a check on its probe link for more than %d s", w->hostname, w->addrport, timeout);
-			return 0;
-		}
-	}
-	return 1;
-}
-
-/* Forget the probe link half that a connection left waiting under its worker id. */
-static void probe_unregister(struct vine_manager *q, struct vine_worker_info *w)
-{
-	if (!w->probe_key) {
-		return;
-	}
-	if (hash_table_lookup(q->probe_rendezvous, w->probe_key) == w) {
-		hash_table_remove(q->probe_rendezvous, w->probe_key);
-	}
-	free(w->probe_key);
-	w->probe_key = NULL;
-}
-
-/*
-Make the connection temp the probe link of worker w, and delete temp's own entry. temp has not identified as a worker,
-so it holds no tasks, files, or transfers, and nothing but worker_table, the capacity index, the poll set, and the
-rendezvous refers to it. Its queue is dropped: nothing may be queued on a probe link but checks.
-*/
-static void probe_attach(struct vine_manager *q, struct vine_worker_info *w, struct vine_worker_info *temp)
-{
-	probe_unregister(q, w);
-	probe_unregister(q, temp);
-	unwatch_worker_queue(q, temp);
-	hash_table_remove(q->worker_table, temp->hashkey);
-	vine_schedule_capacity_index_remove(q, temp);
-
-	w->probe_link = temp->link;
-	temp->link = NULL;
-	link_poll_set_add(q->poll_set, w->probe_link, LINK_READ, w);
-	/* Checks of the worker are read first in every step. */
-	link_poll_set_urgent(q->poll_set, w->probe_link, 1);
-	link_set_idle_timeout(w->probe_link, vine_manager_probe_timeout(q, w));
-	w->probe_sent = 0;
-	w->probe_answer = timestamp_monotonic();
-
-	debug(D_VINE, "worker %s (%s) opened its probe link from %s", w->hostname, w->addrport, temp->addrport);
-	vine_worker_delete(temp);
-	/* A failure shows when the next check is sent or read, which removes the worker outside this handler. */
-	probe_declare(q, w);
-}
-
-/* A worker that declared X waits for its probe link, or takes the one that arrived first. */
-static void probe_register(struct vine_manager *q, struct vine_worker_info *w)
-{
-	if (w->response_timeout <= 0 || !w->workerid || w->probe_link || w->probe_key || w->type != VINE_WORKER_TYPE_WORKER) {
-		return;
-	}
-	struct vine_worker_info *temp = hash_table_lookup(q->probe_rendezvous, w->workerid);
-	if (!temp) {
-		w->probe_key = xxstrdup(w->workerid);
-		hash_table_insert(q->probe_rendezvous, w->probe_key, w);
-	} else if (temp->type == VINE_WORKER_TYPE_UNKNOWN) {
-		w->probe_lw = link_writer_create(temp->link);
-		if (w->probe_lw) {
-			probe_attach(q, w, temp);
-		}
-	}
-}
-
-/*
-The first line of a connection that is the probe link of a worker: probe <worker-id>. Pair it with its worker, or
-leave it waiting until the worker declares X. A connection that waits too long is removed like any connection that
-never identified (ask_for_workers_updates()).
-*/
-static vine_msg_code_t handle_probe_hello(struct vine_manager *q, struct vine_worker_info *temp, const char *line)
-{
-	char id[VINE_LINE_MAX];
-	if (temp->type != VINE_WORKER_TYPE_UNKNOWN || temp->probe_key || sscanf(line, "probe %s", id) != 1) {
-		return VINE_MSG_FAILURE;
-	}
-	struct vine_worker_info *w = hash_table_lookup(q->probe_rendezvous, id);
-	if (!w) {
-		temp->probe_key = xxstrdup(id);
-		hash_table_insert(q->probe_rendezvous, temp->probe_key, temp);
-		debug(D_VINE, "probe link %s waits for worker %s", temp->addrport, id);
-		return VINE_MSG_PROCESSED;
-	}
-	if (w->type != VINE_WORKER_TYPE_WORKER) {
-		return VINE_MSG_FAILURE;
-	}
-	w->probe_lw = link_writer_create(temp->link);
-	if (!w->probe_lw) {
-		return VINE_MSG_FAILURE;
-	}
-	probe_attach(q, w, temp);
-	return VINE_MSG_PROCESSED_MOVED;
+	return vine_manager_send_made_no_progress(q, w->lw, w->link, vine_manager_worker_timeout(q, w, 0));
 }
 
 /* Length of the budget for the work of one step of vine_wait(). */
@@ -637,193 +294,6 @@ static char *link_to_hash_key(struct link *link)
 	return string_format("0x%p", link);
 }
 
-/* The link of a removed worker whose sealed queue still holds a final message, such as exit or release. */
-struct departing_link {
-	struct link *link;
-	struct link_writer *lw;
-	time_t draining; /* When the queue was written and the write side shut down, or zero while the queue is written. */
-	int timeout;	 /* T of the worker while the timeout framework is on, or zero, see link_made_no_progress(). */
-};
-
-static void departing_link_delete(struct departing_link *d)
-{
-	link_writer_delete(d->lw);
-	link_close(d->link);
-	free(d);
-}
-
-/* Shut down the write side of a departing link whose queue was written, so the worker reads the end of the stream
- * after its final message. The link is closed only once the worker closed its side: closing a socket that holds unread
- * data, such as the cache updates that the worker sent while it read the queue, sends a reset instead of the end of the
- * stream, and the worker's kernel then discards what the worker had not read yet, which may be the final message. */
-static void departing_link_drain_start(struct vine_manager *q, struct departing_link *d)
-{
-	shutdown(link_fd(d->link), SHUT_WR);
-	d->draining = time(0);
-	link_poll_set_modify(q->poll_set, d->link, LINK_READ);
-}
-
-/* Read and discard what a departing worker sent, without waiting, until the step's budget expires. Return one when the
- * worker closed the link or the link failed, so it can be closed. */
-static int departing_link_drained(struct vine_manager *q, struct departing_link *d)
-{
-	char buffer[65536];
-	do {
-		int64_t length = link_read_avail(d->link, buffer, sizeof(buffer), LINK_NOWAIT);
-		if (length == 0) {
-			return 1;
-		}
-		if (length < 0) {
-			return !(errno == ETIMEDOUT || errno_is_temporary(errno));
-		}
-	} while (!budget_expired(&q->round));
-	return 0;
-}
-
-/*
-Visit a worker in send_to_workers() while its queue holds data or until its failure is handled, and watch its link for
-room. Workers marked for removal are not visited, as they were not when the poll table held only worker_table.
-*/
-static void watch_worker_queue(struct vine_manager *q, struct vine_worker_info *w)
-{
-	if (w->sending || w->pending_removal) {
-		return;
-	}
-	if (link_writer_empty(w->lw) && !link_writer_failed(w->lw)) {
-		return;
-	}
-	w->sending = list_cursor_create(q->sending_workers);
-	list_insert(w->sending, w);
-	list_seek(w->sending, -1);
-	link_poll_set_modify(q->poll_set, w->link, LINK_READ | LINK_WRITE);
-}
-
-/* Forget that a worker waits for the release of held sends. */
-static void drop_held_worker(struct vine_worker_info *w)
-{
-	if (!w->send_held) {
-		return;
-	}
-	list_drop(w->send_held);
-	list_cursor_delete(w->send_held);
-	w->send_held = NULL;
-}
-
-/* Stop visiting a worker in send_to_workers(), and stop watching its link for room. */
-static void unwatch_worker_queue(struct vine_manager *q, struct vine_worker_info *w)
-{
-	drop_held_worker(w);
-	if (!w->sending) {
-		return;
-	}
-	list_drop(w->sending);
-	list_cursor_delete(w->sending);
-	w->sending = NULL;
-	link_poll_set_modify(q->poll_set, w->link, LINK_READ);
-}
-
-/*
-Add data to a worker's queue. A queue that held nothing writes at once what the link takes, as a direct write would,
-for at most the rest of the current step. Later data waits until the poll finds the link writable.
-*/
-static int queue_to_worker(struct vine_manager *q, struct vine_worker_info *w, int was_empty, int queued)
-{
-	int result = 0;
-	if (!queued) {
-		result = -1;
-	} else if (q->send_holds > 0) {
-		/* The outermost release writes it, together with the rest of the operation, and watches the link only for
-		 * what remains, which saves changing the poll set twice for a queue that one write empties. */
-		if (!w->pending_removal && !w->send_held) {
-			w->send_held = list_cursor_create(q->send_held_workers);
-			list_insert(w->send_held, w);
-			list_seek(w->send_held, -1);
-		}
-		return 0;
-	} else if (was_empty && !link_writer_send_async(w->lw, q->round.end)) {
-		result = -1;
-	}
-	watch_worker_queue(q, w);
-	return result;
-}
-
-void vine_manager_send_hold(struct vine_manager *q)
-{
-	q->send_holds++;
-}
-
-void vine_manager_send_release(struct vine_manager *q)
-{
-	if (q->send_holds <= 0 || --q->send_holds > 0) {
-		return;
-	}
-	/* A failed or stalled queue is handled by send_to_workers() in the next step, so no worker is removed here. */
-	struct vine_worker_info *w;
-	while ((w = list_peek_head(q->send_held_workers))) {
-		drop_held_worker(w);
-		if (!link_writer_empty(w->lw)) {
-			link_writer_send_async(w->lw, q->round.end);
-		}
-		watch_worker_queue(q, w);
-	}
-}
-
-int vine_manager_send_data(struct vine_manager *q, struct vine_worker_info *w, const char *data, size_t length)
-{
-	int was_empty = link_writer_empty(w->lw);
-	return queue_to_worker(q, w, was_empty, link_writer_push(w->lw, data, length));
-}
-
-int vine_manager_send_file(struct vine_manager *q, struct vine_worker_info *w, const char *path, int64_t offset, int64_t length)
-{
-	int was_empty = link_writer_empty(w->lw);
-	return queue_to_worker(q, w, was_empty, link_writer_push_file(w->lw, path, offset, length));
-}
-
-int vine_manager_send_shared(struct vine_manager *q, struct vine_worker_info *w, struct link_writer_shared *s)
-{
-	int was_empty = link_writer_empty(w->lw);
-	return queue_to_worker(q, w, was_empty, link_writer_push_shared(w->lw, s));
-}
-
-__attribute__((format(printf, 3, 4))) int vine_manager_send(struct vine_manager *q, struct vine_worker_info *w, const char *fmt, ...)
-{
-	if (!w || w->pending_removal) {
-		// sending to workers about to be removed is not allowed
-		// as the link may be already down.
-		return 0;
-	}
-
-	va_list va;
-	buffer_t B[1];
-	buffer_init(B);
-	buffer_abortonfailure(B, 1);
-	buffer_max(B, VINE_LINE_MAX);
-
-	va_start(va, fmt);
-	buffer_putvfstring(B, fmt, va);
-	va_end(va);
-
-	debug(D_VINE, "tx to %s (%s): %s", w->hostname, w->addrport, buffer_tostring(B));
-
-	int length = buffer_pos(B);
-	int result = vine_manager_send_data(q, w, buffer_tostring(B), length);
-
-	buffer_free(B);
-
-	return result < 0 ? -1 : length;
-}
-
-/* Write everything queued for a status client before the manager writes to its link directly. A worker's requests are
- * written by flush_worker_queue_reading(). */
-static int flush_worker_queue(struct vine_manager *q, struct vine_worker_info *w)
-{
-	int result = link_writer_send_sync(w->lw, timestamp_monotonic() + q->long_timeout * 1000000LL, 0);
-	/* A failed queue is handled by send_to_workers(). */
-	watch_worker_queue(q, w);
-	return result;
-}
-
 /* Tell a worker the manager's data port. */
 
 static int send_manager_transfer_port(struct vine_manager *q, struct vine_worker_info *w)
@@ -921,7 +391,7 @@ static const char *message_integer(const char *s, long long *value)
 
 /* Handle an info message coming from the worker that provides a variety of metrics. */
 
-static vine_msg_code_t handle_info(struct vine_manager *q, struct vine_worker_info *w, char *line)
+vine_msg_code_t vine_manager_handle_info(struct vine_manager *q, struct vine_worker_info *w, char *line)
 {
 	char field[VINE_LINE_MAX];
 
@@ -960,10 +430,10 @@ static vine_msg_code_t handle_info(struct vine_manager *q, struct vine_worker_in
 		 * files to the data port. */
 		w->transfer_connect_back = atoi(value) != 0;
 	} else if (string_prefix_is(field, "response-timeout")) {
-		/* The worker declares its response time X, which turns the timeout framework on for it, see "Timeouts". */
+		/* The worker declares its response time X, which turns the timeout framework on for it, see vine_manager_probe.c. */
 		w->response_timeout = MAX(0, atoi(value));
 		link_set_idle_timeout(w->link, vine_manager_worker_timeout(q, w, 0));
-		probe_register(q, w);
+		vine_manager_probe_register(q, w);
 	} else if (string_prefix_is(field, "round-stats")) {
 		/* With the timeout framework on, the worker reports the rounds of its main loop since its last answer to a
 		 * check: their number, the longest (its measured X), that round's slowest step and its length, and the
@@ -1502,10 +972,10 @@ static vine_msg_code_t vine_manager_recv_no_retry(struct vine_manager *q, struct
 	} else if (string_prefix_is(line, "name")) {
 		result = handle_name(q, w, line);
 	} else if (string_prefix_is(line, "info")) {
-		result = handle_info(q, w, line);
+		result = vine_manager_handle_info(q, w, line);
 	} else if (string_prefix_is(line, "probe ")) {
 		/* Deletes w when it pairs the connection with its worker. */
-		result = handle_probe_hello(q, w, line);
+		result = vine_manager_probe_hello(q, w, line);
 	} else if (string_prefix_is(line, "cache-invalid")) {
 		result = handle_cache_invalid(q, w, line);
 	} else if (string_prefix_is(line, "transfer-hostport")) {
@@ -1572,8 +1042,8 @@ static int flush_worker_queue_reading(struct vine_manager *q, struct vine_worker
 			break;
 		}
 	}
-	/* A failed queue is handled by send_to_workers(). */
-	watch_worker_queue(q, w);
+	/* A failed queue is handled by vine_manager_send_to_workers(). */
+	vine_manager_send_watch(q, w);
 	return result && !link_writer_failed(w->lw);
 }
 
@@ -2022,7 +1492,7 @@ void vine_manager_remove_worker(struct vine_manager *q, struct vine_worker_info 
 
 	hash_table_remove(q->worker_table, w->hashkey);
 	vine_schedule_capacity_index_remove(q, w);
-	probe_unregister(q, w);
+	vine_manager_probe_unregister(q, w);
 	hash_table_remove(q->workers_idle_disconnecting, w->hashkey);
 
 	forget_worker_state(q, w, reason);
@@ -2031,17 +1501,10 @@ void vine_manager_remove_worker(struct vine_manager *q, struct vine_worker_info 
 	vine_manager_factory_worker_leave(q, w);
 
 	/* Cleanup may have queued messages that the failed or sealed queue refused. */
-	unwatch_worker_queue(q, w);
+	vine_manager_send_unwatch(q, w);
 
 	if (departing) {
-		struct departing_link *d = xxmalloc(sizeof(*d));
-		d->link = w->link;
-		d->lw = w->lw;
-		d->draining = 0;
-		d->timeout = vine_manager_worker_timeout(q, w, 0);
-		list_push_tail(q->departing_links, d);
-		/* Polled only for room. */
-		link_poll_set_add(q->poll_set, d->link, LINK_WRITE, NULL);
+		vine_manager_send_depart(q, w->link, w->lw, vine_manager_worker_timeout(q, w, 0));
 		w->link = NULL;
 		w->lw = NULL;
 	}
@@ -2141,9 +1604,9 @@ void vine_manager_mark_worker_for_removal(struct vine_manager *q, struct vine_wo
 	w->pending_removal = reason;
 	hash_table_remove(q->worker_table, w->hashkey);
 	vine_schedule_capacity_index_remove(q, w);
-	probe_unregister(q, w);
+	vine_manager_probe_unregister(q, w);
 	/* Like every link outside worker_table, its link is no longer polled or written in later steps. */
-	unwatch_worker_queue(q, w);
+	vine_manager_send_unwatch(q, w);
 	link_poll_set_remove(q->poll_set, w->link);
 	if (w->probe_link) {
 		link_poll_set_remove(q->poll_set, w->probe_link);
@@ -3602,7 +3065,7 @@ static vine_msg_code_t handle_manager_status(struct vine_manager *q, struct vine
 	}
 
 	/* The answer is written directly, after the header lines that an http request queued. */
-	if (!flush_worker_queue(q, target)) {
+	if (!vine_manager_send_flush(q, target)) {
 		jx_delete(a);
 		return VINE_MSG_FAILURE;
 	}
@@ -3740,7 +3203,7 @@ static vine_result_code_t handle_worker(struct vine_manager *q, struct vine_work
 	case VINE_MSG_PROCESSED_DISCONNECT:
 		// A status query was received and processed, so disconnect.
 		/* The client reads its whole answer before the link closes. */
-		flush_worker_queue(q, w);
+		vine_manager_send_flush(q, w);
 		vine_manager_mark_worker_for_removal(q, w, VINE_WORKER_DISCONNECT_STATUS_WORKER);
 		// It was not really a failure, but signals to the calling code that the worker
 		// is not available anymore.
@@ -5194,14 +4657,14 @@ static void ask_for_workers_updates(struct vine_manager *q)
 
 	HASH_TABLE_ITERATE(q->worker_table, key, w)
 	{
-		/* Unless set, keepalives follow T of the worker while the timeout framework is on, see "Timeouts". */
+		/* Unless set, keepalives follow T of the worker while the timeout framework is on, see vine_manager_probe.c. */
 		int timeout = vine_manager_worker_timeout(q, w, 0);
 		int keepalive_interval = q->keepalive_interval >= 0 ? q->keepalive_interval : (timeout ? timeout / 2 : VINE_DEFAULT_KEEPALIVE_INTERVAL);
 		int keepalive_timeout = q->keepalive_timeout >= 0 ? q->keepalive_timeout : (timeout ? timeout : VINE_DEFAULT_KEEPALIVE_TIMEOUT);
 
 		/* A worker with a probe link is checked there, whatever its control link holds. */
 		if (w->probe_link) {
-			if (!probe_worker(q, w)) {
+			if (!vine_manager_probe_worker(q, w)) {
 				list_push_tail(failed, w);
 			}
 			continue;
@@ -6055,29 +5518,8 @@ void vine_delete(struct vine_manager *q)
 
 	disconnect_all_workers(q);
 
-	/* A final message of a removed worker goes out if its link takes it within a second. The links whose messages went
-	 * out then close once their workers closed their sides, within one more second for all of them, so the workers
-	 * read the messages (see departing_link_drain_start()). */
-	struct list *written = list_create();
-	struct departing_link *d;
-	while ((d = list_pop_head(q->departing_links))) {
-		if ((!d->draining && !link_writer_send_sync(d->lw, timestamp_monotonic() + 1000000, 0)) || !written) {
-			departing_link_delete(d);
-		} else {
-			shutdown(link_fd(d->link), SHUT_WR);
-			list_push_tail(written, d);
-		}
-	}
-	if (written) {
-		time_t stoptime = time(0) + 1;
-		while ((d = list_pop_head(written))) {
-			char buffer[65536];
-			while (link_read_avail(d->link, buffer, sizeof(buffer), stoptime) > 0) {
-			}
-			departing_link_delete(d);
-		}
-		list_delete(written);
-	}
+	vine_manager_send_close_departing(q);
+
 	list_delete(q->departing_links);
 
 	vine_perf_log_write_update(q, 1);
@@ -6814,86 +6256,6 @@ struct vine_task *vine_wait_for_task_id(struct vine_manager *q, int task_id, int
 }
 
 /*
-Write queued data to the workers whose links have room, for at most the rest of the current step, and remove the
-workers whose queue failed or made no progress (link_made_no_progress()). A worker that stops reading thus costs the
-manager nothing until it is removed. Return the number of workers removed.
-*/
-
-/* Write a queue whose link has room, within the step budget. Return -1 if it failed or made no progress, 1 if it is
- * empty, or 0 while data waits. */
-static int advance_queue(struct vine_manager *q, struct link_writer *lw, struct link *link, int timeout, int writable)
-{
-	if (writable) {
-		link_writer_send_async(lw, q->round.end);
-	}
-	if (link_writer_failed(lw) || link_made_no_progress(q, lw, link, timeout)) {
-		return -1;
-	}
-	return link_writer_empty(lw);
-}
-
-static int send_to_workers(struct vine_manager *q)
-{
-	int removed = 0;
-	struct vine_worker_info *w;
-	struct list_cursor *cursor = list_cursor_create(q->sending_workers);
-	list_seek(cursor, 0);
-	while (list_get(cursor, (void **)&w)) {
-		/* Move on first: removing the worker drops its entry. */
-		list_next(cursor);
-
-		int state = advance_queue(q, w->lw, w->link, worker_queue_timeout(q, w), link_poll_set_take(q->poll_set, w->link, LINK_WRITE));
-		if (state > 0) {
-			unwatch_worker_queue(q, w);
-		} else if (state < 0) {
-			if (link_writer_failed(w->lw)) {
-				debug(D_VINE, "Removing worker %s (%s): its link failed", w->hostname, w->addrport);
-			} else if (probe_judges_worker(q, w) && vine_manager_worker_timeout(q, w, 0)) {
-				int stall = worker_queue_timeout(q, w);
-				debug(D_VINE, "Removing worker %s (%s): its control queue took and sent no data for %d s, though it answers on its probe link", w->hostname, w->addrport, stall);
-			} else {
-				int timeout = vine_manager_worker_timeout(q, w, 0);
-				debug(D_VINE, "Removing worker %s (%s): took %sno data for %d s", w->hostname, w->addrport, timeout ? "and sent " : "", timeout ? timeout : q->minimum_transfer_timeout);
-			}
-			q->stats->workers_lost++;
-			vine_manager_remove_worker(q, w, VINE_WORKER_DISCONNECT_FAILURE);
-			removed++;
-		}
-	}
-	list_cursor_delete(cursor);
-	return removed;
-}
-
-/*
-Write the final messages of removed workers within the step budget. A link is closed once its queue fails or makes no
-progress (link_made_no_progress()), or, once the queue is written, when the worker closes its side or the minimum
-transfer timeout passes, T with the timeout framework on (see departing_link_drain_start()).
-*/
-static void send_to_departing_links(struct vine_manager *q)
-{
-	int count = list_size(q->departing_links);
-	struct departing_link *d;
-	while (count-- > 0 && (d = list_pop_head(q->departing_links))) {
-		link_poll_set_take(q->poll_set, d->link, LINK_READ | LINK_WRITE);
-		if (!d->draining) {
-			int state = advance_queue(q, d->lw, d->link, d->timeout, 1);
-			if (state < 0) {
-				departing_link_delete(d);
-				continue;
-			}
-			if (state > 0) {
-				departing_link_drain_start(q, d);
-			}
-		}
-		if (d->draining && (departing_link_drained(q, d) || time(0) - d->draining >= (d->timeout ? d->timeout : q->minimum_transfer_timeout))) {
-			departing_link_delete(d);
-		} else {
-			list_push_tail(q->departing_links, d);
-		}
-	}
-}
-
-/*
 Wait for activity on the links of the poll set, and act upon each worker connection that has pending input data, until
 its input buffer is empty or the step's budget expires. A step costs time in proportion to the links that are ready, not
 to all connected workers. Workers that were not reached keep their place ahead of workers that became ready later, and
@@ -6975,14 +6337,14 @@ static int poll_active_workers(struct vine_manager *q, int stoptime)
 	BEGIN_ACCUM_TIME(q, time_status_msgs);
 
 	/* Probe links first, whatever else is ready, so a worker's check is answered within this step and its answers
-	 * to the manager's checks are read before any other work (see "Workers judge the manager"). Only probe links
+	 * to the manager's checks are read before any other work (see vine_manager_probe.c). Only probe links
 	 * are urgent, and each read takes a few lines. */
 	int workers_failed = 0;
 	struct link *link;
 	struct vine_worker_info *w;
 	int revents;
 	while ((link = link_poll_set_next_urgent(q->poll_set, &revents, (void **)&w))) {
-		if (w && (revents & LINK_READ) && link == w->probe_link && !read_probe_link(q, w)) {
+		if (w && (revents & LINK_READ) && link == w->probe_link && !vine_manager_probe_read(q, w)) {
 			q->stats->workers_lost++;
 			handle_worker_failure(q, w);
 			workers_failed++;
@@ -6991,8 +6353,8 @@ static int poll_active_workers(struct vine_manager *q, int stoptime)
 
 	q->connections_waiting = link_poll_set_take(q->poll_set, q->manager_link, LINK_READ);
 
-	workers_failed += send_to_workers(q);
-	send_to_departing_links(q);
+	workers_failed += vine_manager_send_to_workers(q);
+	vine_manager_send_to_departing_links(q);
 	vine_manager_round_step(q, "send-to-workers");
 
 	vine_manager_data_service_handle(q);
@@ -7018,7 +6380,7 @@ static int poll_active_workers(struct vine_manager *q, int stoptime)
 
 		/* Answers on a probe link are read whole, without waiting. */
 		if (link == w->probe_link) {
-			if (!read_probe_link(q, w)) {
+			if (!vine_manager_probe_read(q, w)) {
 				q->stats->workers_lost++;
 				handle_worker_failure(q, w);
 				workers_failed++;
@@ -8016,7 +7378,7 @@ int vine_tune(struct vine_manager *q, const char *name, double value)
 		}
 
 	} else if (!strcmp(name, "manager-response-timeout") || !strcmp(name, "queue-stall-timeout")) {
-		/* Workers with a probe link learn the manager's X_M and its stall bound at once (probe_declare()). */
+		/* Workers with a probe link learn the manager's X_M and its stall bound at once (vine_manager_probe_declare()). */
 		if (!strcmp(name, "manager-response-timeout")) {
 			q->manager_response_timeout = MAX(0, (int)value);
 		} else {
@@ -8027,7 +7389,7 @@ int vine_tune(struct vine_manager *q, const char *name, double value)
 		HASH_TABLE_ITERATE(q->worker_table, key, w)
 		{
 			if (w->probe_link) {
-				probe_declare(q, w);
+				vine_manager_probe_declare(q, w);
 			}
 		}
 
