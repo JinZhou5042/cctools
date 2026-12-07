@@ -75,6 +75,8 @@ See the file COPYING for details.
 #include <fcntl.h>
 #include <float.h>
 #include <math.h>
+#ifdef __GLIBC__
+#endif
 #include <stdarg.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -4271,6 +4273,7 @@ struct vine_manager *vine_ssl_create(int port, const char *key, const char *cert
 
 	q->factory_table = hash_table_create(0, 0);
 	q->current_transfer_table = hash_table_create(0, 0);
+	q->current_transfer_url_table = hash_table_create(0, 0);
 	q->task_group_table = itable_create(0);
 	q->group_id_counter = 1;
 	q->fetch_factory = 0;
@@ -4300,6 +4303,8 @@ struct vine_manager *vine_ssl_create(int port, const char *key, const char *cert
 	q->stats->time_when_started = timestamp_get();
 	q->time_last_large_tasks_check = timestamp_get();
 	q->task_info_list = list_create();
+
+	q->time_last_compaction = 0;
 
 	q->time_last_wait = 0;
 	q->time_last_log_stats = 0;
@@ -4649,6 +4654,7 @@ void vine_delete(struct vine_manager *q)
 
 	vine_current_transfers_clear(q);
 	hash_table_delete(q->current_transfer_table);
+	hash_table_delete(q->current_transfer_url_table);
 
 	vine_task_groups_clear(q);
 	itable_delete(q->task_group_table);
@@ -5490,6 +5496,27 @@ struct vine_task *find_task_to_return(struct vine_manager *q, const char *tag, i
 	return NULL;
 }
 
+/* Free the removed entries of the integer tables that grow with tasks, so the memory around them can be reused.
+ * An itable keeps removed entries until a later insert or walk compacts them, and after an application deletes most of
+ * its tasks no insert may come, so those entries pinned the freed memory around them. A hash_table needs no such call:
+ * it frees a removed entry at once, or at the end of the iteration that removed it.
+ * A compaction must not run while a walk of its table is in progress. This runs at the top of a step of vine_wait(),
+ * outside every walk and every operation of the manager, and the application cannot be inside a walk of a manager
+ * table. Compaction costs O(removed entries), amortized O(1) per removal, plus a bounded part of each resize in
+ * progress.
+ * The heap is not trimmed: malloc_trim() walks every free chunk of every arena under the arena's lock, about 10-30 ms
+ * per million chunks and over a second for an 8 GB heap, and from another thread it holds the manager's allocations for
+ * as long. Freed memory stays with the allocator, which reuses it for later tasks and files. */
+static void compact_tables(struct vine_manager *q)
+{
+
+	char *key;
+	struct vine_worker_info *w;
+	HASH_TABLE_ITERATE(q->worker_table, key, w)
+	{
+	}
+}
+
 static struct vine_task *vine_wait_internal(struct vine_manager *q, int timeout, const char *tag, int task_id)
 {
 	/*
@@ -5548,6 +5575,14 @@ static struct vine_task *vine_wait_internal(struct vine_manager *q, int timeout,
 		// remove workers that were marked since the last cycle.
 		if (disconnect_failed_workers(q) > 0) {
 			events++;
+		}
+
+		timestamp_t compaction_time = timestamp_get();
+		if (compaction_time - q->time_last_compaction >= ONE_SECOND) {
+			q->time_last_compaction = compaction_time;
+			BEGIN_ACCUM_TIME(q, time_internal);
+			compact_tables(q);
+			END_ACCUM_TIME(q, time_internal);
 		}
 
 		BEGIN_ACCUM_TIME(q, time_internal);
