@@ -57,9 +57,6 @@ void vine_perf_log_write_update(struct vine_manager *q, int force)
 		return;
 	}
 
-	vine_get_stats(q, &s);
-	debug(D_VINE, "workers connections -- known: %d, connecting: %d", s.workers_connected, s.workers_init);
-
 	q->time_last_log_stats = now;
 
 	if (!q->perf_logfile) {

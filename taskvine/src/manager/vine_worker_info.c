@@ -23,6 +23,11 @@ struct vine_worker_info *vine_worker_create(struct link *lnk)
 
 	w->type = VINE_WORKER_TYPE_UNKNOWN;
 	w->link = lnk;
+	w->lw = link_writer_create(lnk);
+	if (!w->lw) {
+		free(w);
+		return 0;
+	}
 
 	w->hostname = strdup("unknown");
 	w->os = strdup("unknown");
@@ -52,15 +57,23 @@ struct vine_worker_info *vine_worker_create(struct link *lnk)
 
 	w->incoming_xfer_counter = 0;
 	w->outgoing_xfer_counter = 0;
+	w->outgoing_xfer_bytes = 0;
 	w->outgoing_refused_bytes = -1;
+	w->outgoing_checkpoints = 0;
 
 	return w;
 }
 
 void vine_worker_delete(struct vine_worker_info *w)
 {
+	link_writer_delete(w->lw);
 	if (w->link)
 		link_close(w->link);
+	link_writer_delete(w->probe_lw);
+	if (w->probe_link) {
+		link_close(w->probe_link);
+	}
+	free(w->probe_key);
 
 	free(w->hostname);
 	free(w->os);

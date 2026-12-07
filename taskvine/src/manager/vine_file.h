@@ -21,6 +21,7 @@ This module is private to the manager and should not be invoked by the end user.
 */
 
 #include "taskvine.h"
+#include "timestamp.h"
 
 #include <sys/types.h>
 
@@ -45,9 +46,9 @@ struct vine_file {
 	int original_producer_task_id;   // For temp files, the task ID of the original task that produces this file.
 	struct vine_worker_info *source_worker; // if this is a substitute file, attach the worker serving it. 
 	int change_message_shown; // True if error message already shown.
+	int manager_sends;	  // Copies of this file that the manager is sending itself, counted only for a file whose sends it limits (see vine_manager_limits_sends()).
 	int origin_failures; // For a url or mini task, the times a worker failed to fetch it from its origin, not a peer.
 	char *origin_error;  // For a url or mini task, the error message of its latest origin failure, or null.
-	int manager_sends;	  // Copies of this file that the manager is sending itself, counted only for a file whose sends it limits (see vine_manager_limits_sends()).
 	int refcount;       // Number of references from a task object, delete when zero.
 
 	/* Scheduler state of a file that keeps ready tasks from every worker (see vine_schedule.h). blocked_serial advances
@@ -61,6 +62,25 @@ struct vine_file {
 	int blocked_memo_held;
 	int blocked_memo_alone;
 
+	/* The data service's index entry of this file's copy in the vault, or NULL when the vault holds none. The data
+	 * service sets and clears it with the entry, so the scheduler and dispatch learn whether a declared file is in the
+	 * vault without a lookup by cache name, which they otherwise make for every input of every task they consider. */
+	void *vault_entry;
+
+	/* The number of data service jobs of this file: checkpoint receives, including cancelled ones whose executors have
+	 * not returned, and writes of its vault entry to disk. The data service counts them as it indexes them by cache
+	 * name, so a vault removal of a file with no entry and no job, such as the second pruning of an output when it is
+	 * undeclared, costs no lookup by name. */
+	int vault_jobs;
+
+	/* When a checkpoint of this file over a connection first found the host of every Worker
+	 * that holds it sending files, or zero. The checkpoint then waits for those transfers only, not for ones that start
+	 * later, so readers of other files never hold it back for good (see find_checkpoint_source()). */
+	timestamp_t checkpoint_deferred;
+
+	/* Set once a Worker answered that the file cannot be stored in the shared vault tier because it is a directory, so
+	 * its checkpoint is received by the Manager instead. */
+	int vault_store_refused;
 };
 
 struct vine_file * vine_file_create( const char *source, const char *cached_name, const char *data, size_t size, vine_file_type_t type, struct vine_task *mini_task, vine_cache_level_t cache_level, vine_file_flags_t flags);

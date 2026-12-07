@@ -282,6 +282,12 @@ This may be called on tasks after they are returned from @ref vine_wait.
 */
 void vine_task_delete(struct vine_task *t);
 
+/** Add a reference to an existing task object, return the same object.
+@param t A task object.
+@return The same task object, or null.
+*/
+struct vine_task *vine_task_addref(struct vine_task *t);
+
 /** Indicate the command to be executed.
 @param t A task object.
 @param cmd The command to be executed.  This string will be duplicated by this call, so the argument may be freed or
@@ -319,6 +325,18 @@ If unset, the library will runs as many functions as it has cores available.
 @param nslots The maximum number of concurrent functions this library can run.
 */
 void vine_task_set_function_slots(struct vine_task *t, int nslots);
+
+/** Make a library share the resources of its worker with other tasks.
+A library in this mode reserves no cores, memory, or gpus, and its disk only when requested. Each of its function calls
+takes the cores it requests (one when unset) and the memory it requests (none when unset) from the worker while it
+runs, as a standard task does, and sees them as CORES and MEMORY. The library has one slot per core of its worker, so
+its calls are bounded by the worker's cores, not by slots, and an idle library is not removed to make room for other
+tasks. Function slots and cores requested for the library are ignored. Calls must run in fork mode to be stopped at
+their wall time. Libraries without this mode are unchanged.
+@param t A library task object.
+@param pool Non-zero to enable the mode, zero to disable it.
+*/
+void vine_task_set_library_pool(struct vine_task *t, int pool);
 
 /** Set the execution mode of functions inside a library.
 A mode can either be "fork" where the library forks and executes functions, or
@@ -718,6 +736,14 @@ has previously been called on this object.
 */
 const char *vine_file_contents(struct vine_file *f);
 
+/** Release a reference to a file object.
+Most declared files should be released with @ref vine_undeclare_file; this function is for file references owned outside
+the manager declaration table.
+@param f A file object.
+@return The remaining reference count, or zero.
+*/
+int vine_file_delete(struct vine_file *f);
+
 /** Get the length of a vine file.
 @param f A file object.
 @return The length of the file, or zero if unknown.
@@ -736,6 +762,18 @@ const char *vine_file_source(struct vine_file *f);
 @return A file type.
 */
 vine_file_type_t vine_file_type(struct vine_file *f);
+
+/** Get the manager-side cached name of a file.
+@param f A file object.
+@return The cached name, or null.
+*/
+const char *vine_file_cached_name(struct vine_file *f);
+
+/** Return non-zero if a file is currently being recovered.
+@param f A file object.
+@return Non-zero if the file is currently being recovered.
+*/
+int vine_file_is_recovering(struct vine_file *f);
 
 /** Get the number of replicas of a file.
 @param m A manager object
@@ -939,6 +977,13 @@ but is still available on the manager's site, and can be recovered by submitting
 */
 int vine_prune_file(struct vine_manager *m, struct vine_file *f);
 
+/** Return a declared file by its cached name, or NULL if it is unknown to the manager.
+@param m A manager object.
+@param cached_name The file cache name.
+@return The declared file object, or null.
+*/
+struct vine_file *vine_manager_lookup_file(struct vine_manager *m, const char *cached_name);
+
 //@}
 
 /** @name Functions - Managers */
@@ -1049,6 +1094,15 @@ process).
 */
 struct vine_task *vine_wait(struct vine_manager *m, int timeout);
 
+/** Make a blocking @ref vine_wait return soon, from any thread.
+An application whose thread waits in @ref vine_wait can call this from another thread to regain control, for example
+after it queued work that the waiting thread hands to the manager. The wait returns after its current step, with or
+without a completed task. A wake that arrives while no wait runs makes the next wait return after one step.
+This is the only manager function that is safe to call from another thread, and only while the manager exists.
+@param m A manager object
+*/
+void vine_wake(struct vine_manager *m);
+
 /** Wait for a task with a given task to complete.
 Similar to @ref vine_wait, but guarantees that the returned task has the specified tag.
 @param m A manager object
@@ -1104,6 +1158,36 @@ Rather than assuming a specific port, the user should simply call this function 
 @return The port the manager is listening on.
 */
 int vine_port(struct vine_manager *m);
+
+/** Get the port on which the manager serves data to workers.
+Workers connect to this port, in addition to @ref vine_port, to fetch files the manager keeps for them.
+It is a free port of the range set by TCP_LOW_PORT and TCP_HIGH_PORT when the manager is created,
+so a range of two ports places both listening ports of the manager behind a firewall.
+@param m A manager object
+@return The data port of the manager.
+*/
+int vine_data_port(struct vine_manager *m);
+
+/** Add a tier of storage below the manager's vault, for the checkpoints that the tiers above leave no room for.
+The vault keeps checkpoints of temporary files in memory and in a directory of the manager's staging directory, both
+bounded by vault-disk-limit (see @ref vine_tune). Each call adds one tier below those added before, for example first a
+directory on a local disk with a limit and then one on a shared file system without. A large checkpoint that a tier has
+no room for goes to the next tier: a file at least as large as every checkpoint file of the tier is received directly
+into the next one, and for a smaller one the largest of them is moved down to make room. No limit is exceeded. Only the
+manager reads and writes the directories, so workers need not mount them. The manager makes a private directory
+vine-vault-XXXXXX inside each, and removes it when the manager is deleted. After eight failures of a directory in a row
+the manager stops using that tier, with one notice. Add the tiers before the first task is submitted.
+A shared tier (shared non-zero, at most one) is instead a directory that every worker and the manager reach, such as
+one on a shared file system. Workers write it themselves, so its data never passes through the manager. Every
+checkpoint of at least 1 MiB goes there, and waits in worker caches while the tier is full. Smaller ones go there only
+when the other tiers are full. Workers read its files from their own path. It may be added at any position.
+@param m A manager object
+@param path An existing directory.
+@param limit_bytes The most bytes of checkpoints that the tier holds, or zero for unlimited, which only the last tier may be.
+@param shared Non-zero for the shared tier that workers write.
+@return One on success, zero on failure with errno set.
+*/
+int vine_add_vault_tier(struct vine_manager *m, const char *path, int64_t limit_bytes, int shared);
 
 /** Change the project name for a given manager.
 @param m A manager object
@@ -1445,9 +1529,15 @@ This allows for tasks to wait at a worker rather than the manager. (default = 1.
  - "disconnect-slow-workers-factor" Set the multiplier of the average task time at which point to disconnect;
 deactivated if less than 1. (default=0)
  - "keepalive-interval" Set the minimum number of seconds to wait before sending new keepalive checks to workers.
-(default=300)
+(default=120, or T/2 with a response time, see response-timeout)
  - "keepalive-timeout" Set the minimum number of seconds to wait for a keepalive response from worker before marking it
-as dead. (default=30)
+as dead. (default=900, or T with a response time, see response-timeout)
+ - "response-timeout" The response time X in seconds of a worker that has not declared its own (vine_worker
+--response-timeout). If positive, a worker that makes no progress for T = 2X is removed. (default=0, off)
+ - "manager-response-timeout" The manager's own response time X_M in seconds, sent to workers with a probe link,
+which then leave the manager when a check on the probe link stays unanswered for 2 X_M. (default=0, off)
+ - "queue-stall-timeout" Seconds that the control queue of a worker judged by its probe link may take no data before the
+worker is removed. (default=0, meaning T + 372 s)
  - "short-timeout" Set the minimum timeout when sending a brief message to a single worker. (default=5s)
  - "monitor-interval" Maximum number of seconds between resource monitor measurements. If less than 1, use default (5s).
 (default=5)
@@ -1474,6 +1564,8 @@ a times series, if this feature is enabled. See @ref vine_enable_monitoring.
  - "option_blocklist_slow_workers_timeout" Timeout for slow workers to come back to the pool. (default=900)
  - "watch-library-logfiles" If 1, watch the output files produced by each of the library processes running on the remote workers, take them back the current logging directory. (default=0)
  - "max-library-retries" The number of times a library task can fail and be retried before it is permanently removed.
+ - "worker-source-max-checkpoints" The number of checkpoints that one worker sends to the manager's vault at once. They
+do not count against worker-source-max-transfers. (default=10)
  - "max-origin-failures" A task whose workers cannot set it up because an input url or mini task failed to be fetched from its origin more than this many times fails with VINE_RESULT_INPUT_MISSING. Failed copies from peer workers and library deaths do not count. (default=-1, unlimited)
 @param value The value to set the parameter to.
 @return 0 on succes, -1 on failure.

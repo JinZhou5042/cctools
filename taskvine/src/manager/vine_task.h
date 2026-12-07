@@ -68,6 +68,7 @@ struct vine_task {
 	char *needs_library;         /**< If this is a FunctionTask, the name of the library used */
 	char *provides_library;      /**< If this is a LibraryTask, the name of the library provided. */
 	int   function_slots_requested; /**< If this is a LibraryTask, the number of function slots requested by the user. -1 causes the number of slots to match the number of cores. */
+	int   library_pool;          /**< If this is a LibraryTask, whether it reserves no resources and each of its calls takes its cores and memory from the worker (see @ref vine_task_set_library_pool). */
         vine_task_func_exec_mode_t func_exec_mode;    /**< If this a LibraryTask, the execution mode of its functions. */
 	
 	struct list *input_mounts;    /**< The mounted files expected as inputs. */
@@ -166,6 +167,8 @@ struct vine_task {
 	uint64_t blocked_epoch;                                /**< The manager's blocked_epoch when this ready task was found blocked, or zero. While it and the
 								  blocking serials of its blocking inputs are unchanged, the task waits for an event (see vine_schedule.h). */
 	uint64_t blocked_serials[2];                           /**< Blocking serials of blocking_inputs when the task was found blocked. */
+	int blocking_vault;                                    /**< Set when the first blocking input comes inline into the vault, and the task waits for that receive to end
+								  instead of a transfer of its own from a peer (see vine_manager_data_service_receiving_inline()). */
 
 	int refcount;                                          /**< Number of remaining references to this object. */
 };

@@ -22,6 +22,7 @@ See the file COPYING for details.
 #include "full_io.h"
 #include "hash_table.h"
 #include "link.h"
+#include "link_writer.h"
 #include "list.h"
 #include "macros.h"
 #include "path.h"
@@ -52,6 +53,9 @@ See the file COPYING for details.
 extern struct vine_cache *cache_manager;
 extern struct xpu_tracker *core_tracker;
 extern struct xpu_tracker *gpu_tracker;
+
+/* Library processes whose writers hold data, which the main loop polls for room in their pipes. */
+static struct list *sending_libraries = NULL;
 
 /*
 Give the letter code used for the process sandbox dir.
@@ -99,7 +103,7 @@ struct vine_process *vine_process_create(struct vine_task *task, vine_process_ty
 	p->output_file_name = string_format("%s/.taskvine.stdout", p->sandbox);
 	p->output_length = 0;
 
-	p->functions_running = 0;
+	p->function_slots_inuse = 0;
 	p->library_ready = 0;
 
 	/* The workspace exists, so the sandbox and its tmp directory normally take one mkdir each. Otherwise create_dir
@@ -130,6 +134,11 @@ void vine_process_delete(struct vine_process *p)
 		free(p->output_file_name);
 	}
 
+	if (p->library_sending) {
+		list_remove(sending_libraries, p);
+	}
+	free(p->library_startup);
+	link_writer_delete(p->library_writer);
 	if (p->library_read_link)
 		link_close(p->library_read_link);
 	if (p->library_write_link)
@@ -262,14 +271,89 @@ int vine_process_execute_and_wait(struct vine_process *p)
 	}
 }
 
-/* Send a message containing details of a function call to the relevant library to execute it.
+/* Queue a message to a library as its length on a line and then its bytes, and write what its pipe takes. Return zero
+ * if the library cannot be written to. */
+static int library_send(struct vine_process *library, const char *message)
+{
+	struct link_writer *lw = library->library_writer;
+	if (!lw) {
+		return 0;
+	}
+	char *line = string_format("%zu\n%s", strlen(message), message);
+	int queued = link_writer_push(lw, line, strlen(line));
+	free(line);
+	if (!queued || !link_writer_send_async(lw, timestamp_monotonic())) {
+		return 0;
+	}
+	if (!link_writer_empty(lw) && !library->library_sending) {
+		if (!sending_libraries) {
+			sending_libraries = list_create();
+		}
+		list_push_tail(sending_libraries, library);
+		library->library_sending = 1;
+	}
+	return 1;
+}
+
+int vine_process_libraries_sending(void)
+{
+	return sending_libraries ? list_size(sending_libraries) : 0;
+}
+
+void vine_process_libraries_poll(struct link_info *waits)
+{
+	struct vine_process *library;
+	int i = 0;
+	if (!sending_libraries) {
+		return;
+	}
+	LIST_ITERATE(sending_libraries, library)
+	{
+		waits[i++] = (struct link_info){library->library_write_link, LINK_WRITE, 0};
+	}
+}
+
+void vine_process_libraries_send(timestamp_t deadline)
+{
+	int count = vine_process_libraries_sending();
+	for (int i = 0; i < count; i++) {
+		struct vine_process *library = list_pop_head(sending_libraries);
+		library->library_sending = 0;
+		if (!link_writer_send_async(library->library_writer, deadline)) {
+			debug(D_VINE, "failed to write to library task %d pid %d, killing it", library->task->task_id, library->pid);
+			vine_process_kill(library);
+		} else if (vine_worker_made_no_progress(library->library_writer, library->library_read_link)) {
+			debug(D_NOTICE, "library task %d pid %d took and sent nothing for %d s, killing it", library->task->task_id, library->pid, vine_worker_options_timeout(options, 0));
+			vine_process_kill(library);
+		} else if (!link_writer_empty(library->library_writer)) {
+			list_push_tail(sending_libraries, library);
+			library->library_sending = 1;
+		}
+	}
+}
+
+/* Send a message containing details of a function call to the relevant library to execute it. A call that occupies
+ * k > 1 slots of its library adds k, from which the library sets the call's thread limit. A call that holds cores and
+ * memory of the worker (pool mode) always adds k, then cores=<k> and, with memory, memory=<MB>, which the library sets
+ * as the call's CORES and MEMORY.
  * @param p 	The relevant vine_process structure encapsulating a function call.
  * @return 		1 if the message is successfully sent to the library, 0 otherwise. */
 
 int vine_process_invoke_function(struct vine_process *p)
 {
-	char *buffer = string_format("%d %s %s %s", p->task->task_id, p->task->command_line, p->sandbox, p->output_file_name);
-	ssize_t result = link_printf(p->library_process->library_write_link, time(0) + options->active_timeout, "%ld\n%s", strlen(buffer), buffer);
+	char *buffer;
+	int64_t cores = p->task->resources_requested->cores;
+	int64_t memory = p->task->resources_requested->memory;
+	if (cores > 0) {
+		char *options = memory > 0 ? string_format(" memory=%" PRId64, memory) : xxstrdup("");
+		buffer = string_format("%d %s %s %s %d cores=%" PRId64 "%s", p->task->task_id, p->task->command_line, p->sandbox, p->output_file_name, MAX(1, p->task->function_slots_total), cores, options);
+		free(options);
+	} else if (p->task->function_slots_total > 1) {
+		buffer = string_format("%d %s %s %s %d", p->task->task_id, p->task->command_line, p->sandbox, p->output_file_name, p->task->function_slots_total);
+	} else {
+		buffer = string_format("%d %s %s %s", p->task->task_id, p->task->command_line, p->sandbox, p->output_file_name);
+	}
+	int result = library_send(p->library_process, buffer);
 
 	// conservatively assume that the function starts executing as soon as we send it to the library.
 	// XXX Alternatively, the library could report when the function started.
@@ -277,7 +361,7 @@ int vine_process_invoke_function(struct vine_process *p)
 
 	free(buffer);
 
-	if (result < 0) {
+	if (!result) {
 		debug(D_VINE, "failed to communicate with library '%s' task %d", p->task->needs_library, p->library_process->pid);
 		return 0;
 	} else {
@@ -294,9 +378,9 @@ int vine_process_invoke_function(struct vine_process *p)
 int vine_process_cancel_function(struct vine_process *p)
 {
 	char *buffer = string_format("cancel %d", p->task->task_id);
-	ssize_t result = link_printf(p->library_process->library_write_link, time(0) + options->active_timeout, "%ld\n%s", strlen(buffer), buffer);
+	int result = library_send(p->library_process, buffer);
 	free(buffer);
-	return result >= 0;
+	return result;
 }
 
 /*
@@ -364,6 +448,23 @@ int vine_process_execute(struct vine_process *p)
 
 			p->library_read_link = link_attach_to_fd(pipe_out[0]);
 			p->library_write_link = link_attach_to_fd(pipe_in[1]);
+
+			/* The worker writes to the library only as its pipe takes data. */
+			fcntl(pipe_in[1], F_SETFL, fcntl(pipe_in[1], F_GETFL) | O_NONBLOCK);
+
+			/* The worker reads the library's pipe without blocking too, so its main loop reads the startup
+			 * message as it arrives (check_libraries_ready()) and a read of a result waits in poll until its
+			 * stoptime. With the timeout framework on, a read of a message the library began also fails when the
+			 * library makes no progress. The worker reads it in its main loop, which must answer the manager
+			 * within X, so the limit is X rather than T. */
+			fcntl(pipe_out[0], F_SETFL, fcntl(pipe_out[0], F_GETFL) | O_NONBLOCK);
+			if (options->response_timeout > 0) {
+				link_set_idle_timeout(p->library_read_link, options->response_timeout);
+			}
+			p->library_writer = link_writer_create(p->library_write_link);
+			if (!p->library_writer) {
+				debug(D_VINE, "cannot allocate a writer for library task %d", p->task->task_id);
+			}
 
 			/* Close the ends of the pipes that the parent process won't use. */
 			close(pipe_in[0]);
@@ -440,7 +541,8 @@ int vine_process_execute(struct vine_process *p)
 					in_pipe_fd,
 					out_pipe_fd,
 					p->task->task_id,
-					(int)p->task->resources_requested->cores,
+					/* A library in pool mode holds no cores, and its calls run on the worker's cores, one per slot. */
+					p->task->library_pool ? MAX(1, p->task->function_slots_total) : (int)p->task->resources_requested->cores,
 					p->task->function_slots_total,
 					getppid());
 		}
