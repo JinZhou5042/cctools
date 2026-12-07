@@ -2,6 +2,7 @@ include ../../config.mk
 include ../../rules.mk
 
 SOURCES = \
+	thread_pool.c \
 	address.c \
 	auth.c \
 	auth_address.c \
@@ -82,6 +83,7 @@ SOURCES = \
 	jx_function.c \
 	link.c \
 	link_auth.c \
+	link_writer.c \
 	list.c \
 	load_average.c \
 	md5.c \
@@ -105,6 +107,7 @@ SOURCES = \
 	rmonitor.c \
 	rmonitor_poll.c \
 	rmsummary.c \
+	round_timer.c \
 	set.c \
 	semaphore.c \
 	sha1.c \
@@ -172,6 +175,7 @@ HEADERS_PUBLIC = \
 	jx.h \
 	jx_match.h \
 	link.h \
+	link_writer.h \
 	list.h \
 	load_average.h \
 	md5.h \
@@ -181,6 +185,7 @@ HEADERS_PUBLIC = \
 	progress_bar.h \
 	rmonitor_poll.h \
 	rmsummary.h \
+	round_timer.h \
 	skip_list.h \
 	stringtools.h \
 	text_array.h \
