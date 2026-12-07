@@ -378,6 +378,20 @@ is returned with VINE_RESULT_MAX_RETRIES.
 
 void vine_task_set_retries(struct vine_task *t, int64_t max_retries);
 
+/** Carry the worker losses of earlier tasks for the same work into a task before it is submitted, so that the bound on
+losses holds across them. A frontend that submits a new task after an earlier one returned passes the earlier task's
+"worker_losses_charged" and "worker_losses_excused" metrics (see @ref vine_task_get_metric). The charged losses count
+as tries already used: the task returns with VINE_RESULT_MAX_RETRIES once charged losses and its own tries exceed its
+retries, it is quarantined from its second charged loss, and it is excused at most max_retries + 1 losses in all. Since
+they are tries, they also shorten the retries of results that are retried, such as resource exhaustion. A task that
+was never given losses behaves as before.
+@param t A task object, not yet submitted.
+@param charged The number of worker losses charged to earlier tasks of the same work.
+@param excused The number of worker losses excused for earlier tasks of the same work.
+*/
+
+void vine_task_set_worker_losses(struct vine_task *t, int charged, int excused);
+
 /** Specify the total number of times this task can be return to the manager without being executed. If less than zero,
 the task is tried indefinitely (this the default). A task that did not succeed after the given number is returned with
 the result VINE_RESULT_FORSAKEN.
@@ -609,6 +623,8 @@ const char *vine_task_get_hostname(struct vine_task *t);
 - "bytes_received"
 - "bytes_sent"
 - "bytes_transferred"
+- "worker_losses_charged": the unexpected worker losses that counted as tries of the task
+- "worker_losses_excused": the unexpected worker losses that were excused for the task
 @return The metric value, or zero if an invalid name is given.
 */
 
@@ -1073,6 +1089,18 @@ This is a testing support hook, not a normal manager control operation.
 @return Non-zero if a worker was released.
 */
 int vine_manager_release_random_worker(struct vine_manager *m);
+
+/** Lose the state of a worker as its loss would, while it stays connected, for failure-injection experiments.
+The manager returns the worker's running tasks to the ready queue, forgets its file replicas, and fails the transfers
+to or from it, as when a worker is lost. The worker kills its tasks and libraries, ends the transfers that it serves,
+and removes its cached files of workflow level or less. It keeps its connection and identity, and takes new tasks
+once it has answered. Call it from the thread that calls @ref vine_wait.
+@param m A manager object.
+@param worker_id The id of a connected worker, as reported in the "workerid" field of @ref vine_get_status with
+"workers".
+@return 0 if the worker's state was lost, -1 if no connected worker has that id.
+*/
+int vine_lose_worker(struct vine_manager *m, const char *worker_id);
 
 /** Wait for a task to complete.
 This call will block until either a task has completed, the timeout has expired, or the manager is empty.

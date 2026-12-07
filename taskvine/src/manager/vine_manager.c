@@ -514,6 +514,7 @@ static vine_msg_code_t handle_manager_status(struct vine_manager *q, struct vine
 static vine_msg_code_t handle_resources(struct vine_manager *q, struct vine_worker_info *w, time_t stoptime);
 static vine_msg_code_t handle_feature(struct vine_manager *q, struct vine_worker_info *w, const char *line);
 static void handle_library_update(struct vine_manager *q, struct vine_worker_info *w, const char *line);
+static vine_msg_code_t handle_lost(struct vine_manager *q, struct vine_worker_info *w, const char *line);
 static void log_manager_start_timezone();
 
 static struct jx *manager_to_jx(struct vine_manager *q);
@@ -1459,6 +1460,20 @@ static vine_msg_code_t vine_manager_recv_no_retry(struct vine_manager *q, struct
 		return VINE_MSG_PROCESSED;
 	}
 
+	/* A losing worker's reports of its earlier files are dropped, see vine_lose_worker(). The error message of a
+	 * cache-invalid follows it. */
+	if (string_prefix_is(line, "lost ")) {
+		return handle_lost(q, w, line);
+	} else if (w->losing && (string_prefix_is(line, "cache-update") || string_prefix_is(line, "cache-invalid"))) {
+		debug(D_VINE, "dropped a stale message from %s (%s), which is losing its state", w->hostname, w->addrport);
+		int message_length;
+		if (string_prefix_is(line, "cache-invalid") &&
+				(sscanf(line, "cache-invalid %*s %d", &message_length) != 1 || link_soak(w->link, message_length, stoptime) != message_length)) {
+			return VINE_MSG_FAILURE;
+		}
+		return VINE_MSG_PROCESSED;
+	}
+
 	char path[length];
 
 	// Check for status updates that can be consumed here, the most frequent first.
@@ -1830,14 +1845,18 @@ static int enforce_worker_eviction_interval(struct vine_manager *q)
 
 /* Whether the unexpected loss of a worker at time now is excused for task t, because another worker was lost shortly
  * before in a way that no task explains: it held tasks, none of which had been charged a loss. A loss of t itself never
- * excuses t, so a task that makes each worker it lands on exit cannot excuse itself with its own losses: its last two
- * losses, and the last unexplained one, which a task that kills a worker every second outlives by more than two. See
- * cleanup_worker(). */
+ * excuses t. Only the two most recent unexplained losses are consulted, and those of t are among its own two most
+ * recent unexplained losses, which t remembers. A task is excused at most max_retries + 1 losses, as many as it may be
+ * charged, because tasks that make their workers exit provide each other's evidence while none of them is charged:
+ * two of them, once another loss had excused their first losses, excused each other without end. See cleanup_worker(). */
 static int worker_loss_is_excused(struct vine_manager *q, struct vine_task *t, timestamp_t now)
 {
+	if (t->max_retries > 0 && t->worker_losses_excused > t->max_retries) {
+		return 0;
+	}
 	for (int i = 0; i < 2; i++) {
 		timestamp_t evidence = q->time_unexplained_worker_losses[i];
-		if (evidence && evidence != t->time_worker_lost[0] && evidence != t->time_worker_lost[1] && evidence != t->time_unexplained_loss && now - evidence <= VINE_WORKER_LOSS_EXCUSE_WINDOW) {
+		if (evidence && evidence != t->time_unexplained_losses[0] && evidence != t->time_unexplained_losses[1] && now - evidence <= VINE_WORKER_LOSS_EXCUSE_WINDOW) {
 			return 1;
 		}
 	}
@@ -1862,7 +1881,10 @@ static void cleanup_worker(struct vine_manager *q, struct vine_worker_info *w, v
 	 * with no such loss of another worker shortly before, then explains each later loss of its workers, which keep
 	 * being charged, and it returns once it is out of retries instead of taking every worker in turn. Losses during a
 	 * mass loss or a cascade of external removals are excused and give the try back, as forsaken tasks do, and the
-	 * tasks they excuse stay uncharged, so their later losses still count as evidence while the cascade continues. */
+	 * tasks they excuse stay uncharged, so their later losses still count as evidence while the cascade continues. A
+	 * task is excused at most max_retries + 1 losses, so it loses at most 2 * (max_retries + 1) workers. A task charged
+	 * once is quarantined only after a second charged loss (see vine_schedule.h), but it already explains the loss of
+	 * any worker that holds it: it is the suspect, so that loss excuses no other task, as before. */
 	timestamp_t now = timestamp_get();
 	int unexpected = reason == VINE_WORKER_DISCONNECT_FAILURE;
 	int unexplained = 0;
@@ -1871,7 +1893,7 @@ static void cleanup_worker(struct vine_manager *q, struct vine_worker_info *w, v
 		if (t->type == VINE_TASK_TYPE_LIBRARY) {
 			continue;
 		}
-		if (t->worker_loss_charged) {
+		if (t->worker_losses_charged) {
 			unexplained = 0;
 			break;
 		}
@@ -1895,23 +1917,22 @@ static void cleanup_worker(struct vine_manager *q, struct vine_worker_info *w, v
 		 * instead of going to another worker. */
 		vine_task_state_t new_state = VINE_TASK_READY;
 		if (t->type != VINE_TASK_TYPE_LIBRARY) {
-			if (!unexpected || worker_loss_is_excused(q, t, now)) {
+			if (!unexpected) {
 				t->try_count -= 1;
+			} else if (worker_loss_is_excused(q, t, now)) {
+				t->try_count -= 1;
+				t->worker_losses_excused += 1;
 			} else {
-				t->worker_loss_charged = 1;
+				t->worker_losses_charged += 1;
 				if (t->max_retries > 0 && t->try_count > t->max_retries) {
 					vine_task_set_result(t, VINE_RESULT_MAX_RETRIES);
 					new_state = VINE_TASK_RETRIEVED;
 				}
 			}
-			if (unexpected) {
-				t->time_worker_lost[1] = t->time_worker_lost[0];
-				t->time_worker_lost[0] = now;
-				/* The loss becomes evidence below. A task that loses workers faster than one every few seconds
-				 * outlives its last two losses within the excuse window, so it remembers this one too. */
-				if (unexplained) {
-					t->time_unexplained_loss = now;
-				}
+			if (unexpected && unexplained) {
+				/* The loss becomes evidence below, which never excuses this task. */
+				t->time_unexplained_losses[1] = t->time_unexplained_losses[0];
+				t->time_unexplained_losses[0] = now;
 			}
 			debug(D_VINE, "task %d lost worker %s (%s): %d of %d tries used", t->task_id, w->hostname, w->addrport, t->try_count, t->max_retries);
 		}
@@ -2036,6 +2057,79 @@ void vine_manager_remove_worker(struct vine_manager *q, struct vine_worker_info 
 	find_max_worker(q);
 
 	debug(D_VINE, "%d workers connected in total now", count_workers(q, VINE_WORKER_TYPE_WORKER));
+}
+
+/*
+Lose the state of a worker on request, as its loss would, while it stays connected.
+
+The manager forgets the worker's tasks, replicas, and transfers at once, as vine_manager_remove_worker() does, and
+sends "lose <n>", where n counts the losses of this worker. The worker kills its tasks and libraries, ends the
+transfers that it serves, removes its cached files of workflow level or less and every file not yet ready, and
+answers "lost <n>", followed by a cache-update for each file that it keeps.
+
+Until "lost <n>" arrives the worker is losing: it takes no task and no transfer, so the manager records nothing new on
+it. The link is ordered, so whatever the worker sent before "lost <n>" describes state from before the loss: a
+cache-update or cache-invalid is dropped, and a completion names a task that the worker no longer holds and is
+discarded as any unknown completion is. Receives from the worker into the vault are cancelled and reported as for a
+removed worker, and the worker answers its inline requests and copies before "lost <n>", so their answers are read
+as usual. Whatever follows "lost <n>" describes only the empty worker. A loss requested while the worker is still
+losing sends a new number, and only the answer to the latest one ends the loss.
+*/
+
+int vine_lose_worker(struct vine_manager *q, const char *worker_id)
+{
+	if (!q || !worker_id) {
+		return -1;
+	}
+
+	char *key;
+	struct vine_worker_info *w;
+	struct vine_worker_info *found = NULL;
+
+	/* The worker is found first and its state lost after the walk over worker_table. */
+	HASH_TABLE_ITERATE(q->worker_table, key, w)
+	{
+		if (w->type == VINE_WORKER_TYPE_WORKER && w->workerid && !strcmp(w->workerid, worker_id)) {
+			found = w;
+			break;
+		}
+	}
+
+	if (!found || found->pending_removal) {
+		return -1;
+	}
+
+	w = found;
+	debug(D_VINE | D_NOTICE, "Losing the state of worker %s (%s) on request", w->hostname, w->addrport);
+	q->stats->workers_lost++;
+
+	w->lose_sequence++;
+	w->losing = 1;
+	vine_manager_data_service_lose_worker(q->ds, w);
+	forget_worker_state(q, w, VINE_WORKER_DISCONNECT_FAILURE);
+	vine_manager_send(q, w, "lose %" PRId64 "\n", w->lose_sequence);
+
+	return 0;
+}
+
+/* The worker answered a loss of its state: the answer to the latest loss ends it. */
+
+static vine_msg_code_t handle_lost(struct vine_manager *q, struct vine_worker_info *w, const char *line)
+{
+	int64_t sequence;
+	if (sscanf(line, "lost %" SCNd64, &sequence) != 1) {
+		return VINE_MSG_FAILURE;
+	}
+
+	if (w->losing && sequence == w->lose_sequence) {
+		debug(D_VINE, "worker %s (%s) lost its state", w->hostname, w->addrport);
+		w->losing = 0;
+		count_worker_resources(q, w);
+		/* The worker takes tasks again, as a worker that connects does. */
+		vine_schedule_wake_all(q);
+	}
+
+	return VINE_MSG_PROCESSED;
 }
 
 /* Mark a worker for removal. The worker is taken out of worker_table, so it is not used for anything,
