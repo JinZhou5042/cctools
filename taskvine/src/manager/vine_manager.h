@@ -87,6 +87,8 @@ struct vine_manager {
 	int   port;          /* Port number on which this manager is listening for connections. */
 	int   priority;      /* Priority of this manager relative to other managers with the same name. */
 	char *catalog_hosts; /* List of catalogs to which this manager reports. */
+	struct vine_manager_catalog *catalog; /* Thread that sends catalog updates and factory queries, once one is sent. */
+	char *owner;         /* Name of the user running the manager, looked up once. */
 	char *manager_preferred_connection; /* Recommended method for connecting to this manager.  @ref vine_set_manager_preferred_connection */
 	char  workingdir[PATH_MAX];         /* Current working dir, for reporting to the catalog server. */
 	char *uuid;          /* Unique identifier of manager when reported to catalog. */
@@ -221,6 +223,7 @@ struct vine_manager {
 	FILE *txn_logfile;         /* Transaction logfile for recording every event of interest. */
 	FILE *graph_logfile;       /* Graph logfile for visualizing application structure. */
 	int perf_log_interval;	   /* Minimum interval for performance log entries in seconds. */
+	int perf_log_pending;      /* An event since the last performance log entry waits for the interval to pass. */
 	
 	/* Resource monitoring configuration. */
 
@@ -282,8 +285,10 @@ struct vine_manager {
 	int transfer_temps_recovery;  /* If true, attempt to recover temp files from lost worker to reach threshold required */
 	int transfer_replica_per_cycle;  /* Maximum number of replica to request per temp file per iteration */
 	int temp_replica_count;       /* Number of replicas per temp file */
+	int temp_replica_distinct_hosts; /* If true, place each replica of a temp file on a host without one when possible. */
 	int clean_redundant_replicas; /* If true, remove redundant replicas of temp files to save disk space. */
 	int shift_disk_load;          /* If true, shift storage burden to more available workers to minimize disk usage peaks. */
+	int external_recovery_handling; /* If true, recovery tasks are returned by vine_wait to the user. */
 
 	double resource_submit_multiplier; /* Factor to permit overcommitment of resources at each worker.  */
 	double bandwidth_limit;            /* Artificial limit on bandwidth of manager<->worker transfers. */

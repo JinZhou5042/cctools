@@ -2873,6 +2873,7 @@ change.
 | clean-redundant-replicas | Remove redundant temporary file replicas to save worker's local disk space. | 0 |
 | default-transfer-rate | The assumed network bandwidth used until sufficient data has been collected.  (1MB/s)
 | disconnect-slow-workers-factor | Set the multiplier of the average task time at which point to disconnect a worker; disabled if less than 1. (default=0)
+| enable-logs | If set to 0, keep only errors and notices in the debug log and close the performance, transactions, and taskgraph logs for the rest of the run, which spares a busy manager their writes. Logs turned off stay off. | 1 |
 | hungry-minimum          | Smallest number of waiting tasks in the manager before declaring it hungry | 10 |
 | hungry-minimum-factor   | Queue is hungry if number of waiting tasks is less than hungry-minumum-factor x (number of workers) | 2 |
 | immediate-recovery    | If set to 1, create recovery tasks for temporary files as soon as their worker disconnects. Otherwise, create recovery tasks only if the temporary files are used as input when trying to dispatch another task. | 0 |
@@ -2885,6 +2886,7 @@ change.
 | max-origin-failures | A task whose input URL or mini task could not be fetched from its origin more than this many times (failed copies from peer workers do not count) fails with the result input missing, instead of being returned to the workers without end. -1 is unlimited. | -1 |
 | min-transfer-timeout | Set the minimum number of seconds to wait for files to be transferred to or from a worker. | 10 |
 | monitor-interval        | Maximum number of seconds between resource monitor measurements. If less than 1, use default. | 5 |
+| perf-log-interval | Minimum number of seconds between performance log entries. Each entry takes a pass over every worker. | 1 |
 | prefer-dispatch | If 1, try to dispatch tasks even if there are retrieved tasks ready to be reportedas done. | 0 |
 | proportional-whole-tasks | Round up resource proportions such that only an integer number of tasks could be fit in the worker. The default is to use proportions. (See [task resources.](#task-resources) | 1 |
 | queue-stall-timeout | Seconds that the queue on the first connection of a worker judged by its probe link may take no data before the worker is removed, and that such a worker waits for a manager whose queue stalls. 0 means T + 372 s (see below). | 0 |
@@ -2895,6 +2897,7 @@ change.
 | shift-disk-load | Proactively shift temporary files away from the most disk-heavy worker to those with more available disk. | 0 |
 | short-timeout | Set the minimum timeout in seconds when sending a brief message to a single worker. | 5 |
 | temp-replica-count    | Number of temp file replicas created across workers | 0 |
+| temp-replica-distinct-hosts | Place each temp file replica on a host that holds no replica of the file when such a worker exists, since the workers of one host are often lost together. | 0 |
 | transfer-outlier-factor | Transfer that are this many times slower than the average will be terminated. | 10 |
 | transfer-replica-per-cycle | Number of replicas to schedule per file per iteration. | 1 |
 | transfer-temps-recovery | If 1, try to replicate temp files to reach threshold on worker removal. | 0 |

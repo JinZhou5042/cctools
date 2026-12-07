@@ -391,20 +391,6 @@ int set_insert(struct set *s, const void *element)
 		index = set_bucket(key, s->bucket_count);
 	}
 
-	/* A set that is never iterated is never compacted, so compact once removed entries outnumber the rest. A new
-	 * entry ends any iteration in progress, so no iterator is left on a freed entry. */
-	if (s->need_compact > s->size + s->bucket_count) {
-		set_compact(s);
-		index = set_bucket(key, s->bucket_count);
-	}
-
-	/* A set that is never iterated is never compacted, so compact once removed entries outnumber the rest. A new
-	 * entry ends any iteration in progress, so no iterator is left on a freed entry. */
-	if (s->need_compact > s->size + s->bucket_count) {
-		set_compact(s);
-		index = set_bucket(key, s->bucket_count);
-	}
-
 	e = (struct entry *)malloc(sizeof(struct entry));
 	if (!e)
 		return 0;

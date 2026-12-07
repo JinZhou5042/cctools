@@ -14,6 +14,7 @@ See the file COPYING for details.
 #include "vine_file.h"
 #include "vine_file_replica.h"
 #include "vine_file_replica_table.h"
+#include "vine_manager_catalog.h"
 #include "vine_manager_factory.h"
 #include "vine_manager_get.h"
 #include "vine_manager_put.h"
@@ -1679,67 +1680,60 @@ int vine_manager_transfer_time(struct vine_manager *q, struct vine_worker_info *
 	return timeout;
 }
 
-/* Read from the catalog if fetch_factory is enabled. */
-
-static void update_read_catalog(struct vine_manager *q)
+/* Apply the answer of the last factory query that the catalog updater completed, if one came. */
+static void apply_factory_answer(struct vine_manager *q)
 {
-	time_t stoptime = time(0) + 5; // Short timeout for query
-
-	if (q->fetch_factory) {
-		vine_manager_factory_update_all(q, stoptime);
+	struct list *names, *records;
+	if (q->catalog && vine_manager_catalog_take_factories(q->catalog, &names, &records)) {
+		vine_manager_factory_apply(q, names, records);
 	}
 }
 
 /*
-Send an update to the catalog describing the state of this manager.
+Send an update to the catalog describing the state of this manager, and query it for the factories that feed it, as
+needed. The manager builds the update and hands it to its catalog updater, whose thread looks up the catalog servers,
+connects, sends, and queries, so the manager never waits for a server, a name lookup, or a fork of its process.
 */
-
-static void update_write_catalog(struct vine_manager *q)
-{
-	// Only write if we have a name.
-	if (!q->name)
-		return;
-
-	// Generate the manager status in an jx, and print it to a buffer.
-
-	struct jx *j = manager_to_jx(q);
-	char *str = jx_print_string(j);
-
-	// Send the buffer.
-	debug(D_VINE, "Advertising manager status to the catalog server(s) at %s ...", q->catalog_hosts);
-	if (!catalog_query_send_update(q->catalog_hosts, str, CATALOG_UPDATE_BACKGROUND | CATALOG_UPDATE_CONDITIONAL)) {
-
-		// If the send failed b/c the buffer is too big, send the lean version instead.
-		struct jx *lj = manager_lean_to_jx(q);
-		char *lstr = jx_print_string(lj);
-		catalog_query_send_update(q->catalog_hosts, lstr, CATALOG_UPDATE_BACKGROUND);
-		free(lstr);
-		jx_delete(lj);
-	}
-
-	// Clean up.
-	free(str);
-	jx_delete(j);
-}
-
-/* Send and receive updates from the catalog server as needed. */
-
 static void update_catalog(struct vine_manager *q, int force_update)
 {
+	apply_factory_answer(q);
+
 	// Only update every last_update_time seconds.
 	if (!force_update && (time(0) - q->catalog_last_update_time) < q->update_interval)
+		return;
+
+	q->catalog_last_update_time = time(0);
+
+	// Only write if we have a name.
+	if (!q->name)
 		return;
 
 	// If host and port are not set, pick defaults.
 	if (!q->catalog_hosts)
 		q->catalog_hosts = xxstrdup(CATALOG_HOST);
 
-	// Update the catalog.
-	update_write_catalog(q);
+	if (!q->catalog) {
+		q->catalog = vine_manager_catalog_create();
+		if (!q->catalog) {
+			return;
+		}
+	}
 
-	update_read_catalog(q);
+	// Generate the manager status, and the lean version sent instead when the first is too big.
+	struct jx *j = manager_to_jx(q);
+	struct jx *lj = manager_lean_to_jx(q);
+	char *str = jx_print_string(j);
+	char *lstr = jx_print_string(lj);
+	jx_delete(j);
+	jx_delete(lj);
 
-	q->catalog_last_update_time = time(0);
+	char *factory_filter = 0;
+	struct list *factory_names = 0;
+	if (q->fetch_factory) {
+		factory_filter = vine_manager_factory_query(q, &factory_names);
+	}
+
+	vine_manager_catalog_post(q->catalog, q->catalog_hosts, str, lstr, factory_filter, factory_names);
 }
 
 void vine_update_catalog(struct vine_manager *m)
@@ -2899,7 +2893,8 @@ static vine_result_code_t get_stdout(struct vine_manager *q, struct vine_worker_
 	}
 
 	if (retrieved_output_length > 0) {
-		debug(D_VINE, "Receiving stdout of task %d (size: %" PRId64 " bytes) from %s (%s) ...", t->task_id, retrieved_output_length, w->addrport, w->hostname);
+		/* The message that announced the output (complete or stdout) was logged with its task and length, and the
+		 * end of the read is logged below, so its start is not logged. */
 
 		// First read the bytes we keep.
 		stoptime = time(0) + vine_manager_transfer_time(q, w, retrieved_output_length);
@@ -2910,7 +2905,7 @@ static vine_result_code_t get_stdout(struct vine_manager *q, struct vine_worker_
 			t->output[actual] = '\0';
 			return VINE_WORKER_FAILURE;
 		}
-		debug(D_VINE, "Retrieved %" PRId64 " bytes from %s (%s)", actual, w->hostname, w->addrport);
+		debug(D_VINE, "Retrieved %" PRId64 " bytes of stdout of task %d from %s (%s)", actual, t->task_id, w->hostname, w->addrport);
 
 		// Then read the bytes we need to throw away.
 		if (output_length > retrieved_output_length) {
@@ -3254,16 +3249,13 @@ static struct jx *manager_to_jx(struct vine_manager *q)
 	vine_get_stats(q, &info);
 
 	// Add special properties expected by the catalog server
-	char owner[USERNAME_MAX];
-	username_get(owner);
-
 	jx_insert_string(j, "type", "vine_manager");
 	if (q->name)
 		jx_insert_string(j, "project", q->name);
 	jx_insert_integer(j, "starttime",
 			(q->stats->time_when_started / 1000000)); // catalog expects time_t not timestamp_t
 	jx_insert_string(j, "working_dir", q->workingdir);
-	jx_insert_string(j, "owner", owner);
+	jx_insert_string(j, "owner", q->owner);
 	jx_insert_string(j, "version", CCTOOLS_VERSION);
 	jx_insert_integer(j, "port", vine_port(q));
 	jx_insert_integer(j, "priority", q->priority);
@@ -3420,9 +3412,7 @@ static struct jx *manager_lean_to_jx(struct vine_manager *q)
 #endif
 	jx_insert_boolean(j, "ssl", use_ssl);
 
-	char owner[USERNAME_MAX];
-	username_get(owner);
-	jx_insert_string(j, "owner", owner);
+	jx_insert_string(j, "owner", q->owner);
 
 	if (q->name)
 		jx_insert_string(j, "project", q->name);
@@ -5704,9 +5694,13 @@ struct vine_manager *vine_ssl_create(int port, const char *key, const char *cert
 	round_window_reset(&q->round_summary);
 
 	q->catalog_hosts = 0;
+	q->catalog = 0;
 
-	q->keepalive_interval = VINE_DEFAULT_KEEPALIVE_INTERVAL;
-	q->keepalive_timeout = VINE_DEFAULT_KEEPALIVE_TIMEOUT;
+	/* The owner goes into every status report and catalog update. Looking it up may ask a name service, so it is
+	 * looked up once. */
+	char owner[USERNAME_MAX];
+	username_get(owner);
+	q->owner = xxstrdup(owner);
 
 	/* Negative keepalive settings mean the defaults, which follow T while the timeout framework is on. */
 	q->keepalive_interval = -1;
@@ -5755,6 +5749,7 @@ struct vine_manager *vine_ssl_create(int port, const char *key, const char *cert
 	q->perf_log_interval = VINE_PERF_LOG_INTERVAL;
 
 	q->temp_replica_count = 1;
+	q->temp_replica_distinct_hosts = 0;
 	q->clean_redundant_replicas = 0;
 	q->shift_disk_load = 0;
 	q->transfer_temps_recovery = 0;
@@ -5859,6 +5854,20 @@ int vine_disable_peer_transfers(struct vine_manager *q)
 	fprintf(stderr, "warning: Peer Transfers disabled. Temporary files will be returned to the manager upon creation.");
 	q->peer_transfers_enabled = 0;
 	vine_schedule_wake_all(q);
+	return 1;
+}
+
+int vine_enable_external_recovery_handling(struct vine_manager *q)
+{
+	debug(D_VINE, "External recovery handling enabled");
+	q->external_recovery_handling = 1;
+	return 1;
+}
+
+int vine_disable_external_recovery_handling(struct vine_manager *q)
+{
+	debug(D_VINE, "External recovery handling disabled");
+	q->external_recovery_handling = 0;
 	return 1;
 }
 
@@ -6076,6 +6085,11 @@ void vine_delete(struct vine_manager *q)
 	if (q->name) {
 		update_catalog(q, 1);
 	}
+	/* The updater sends the last update in its own thread, which may outlive the manager if a catalog server does not
+	 * take it within the short timeout. */
+	vine_manager_catalog_delete(q->catalog, q->short_timeout);
+	q->catalog = 0;
+	free(q->owner);
 
 	/* we call this function here before any of the structures are freed. */
 	vine_disable_monitoring(q);
@@ -7124,6 +7138,10 @@ struct vine_task *find_task_to_return(struct vine_manager *q, const char *tag, i
 		if (type == VINE_TASK_TYPE_STANDARD) {
 			q->standard_tasks_count--;
 		}
+		if (type == VINE_TASK_TYPE_RECOVERY && q->external_recovery_handling) {
+			/* The application receives the table's reference and deletes the task when it is done. */
+			return t;
+		}
 		vine_task_delete(t);
 
 		/* CAREFUL: a non-standard task *may* no longer exist following vine_delete! */
@@ -7173,14 +7191,13 @@ struct vine_task *find_task_to_return(struct vine_manager *q, const char *tag, i
 	return NULL;
 }
 
-/* Free the removed entries of the integer tables that grow with tasks, so the memory around them can be reused.
- * An itable keeps removed entries until a later insert or walk compacts them, and after an application deletes most of
- * its tasks no insert may come, so those entries pinned the freed memory around them. A hash_table needs no such call:
- * it frees a removed entry at once, or at the end of the iteration that removed it.
- * A compaction must not run while a walk of its table is in progress. This runs at the top of a step of vine_wait(),
- * outside every walk and every operation of the manager, and the application cannot be inside a walk of a manager
- * table. Compaction costs O(removed entries), amortized O(1) per removal, plus a bounded part of each resize in
- * progress.
+/* Free the removed entries of the sets that grow with tasks and files, so the memory around them can be reused.
+ * A set keeps removed entries until a later insert or compaction frees them, and after an application deletes most of
+ * its tasks no insert may come. An itable or hash_table needs no such call: it frees a removed entry at once and
+ * shrinks itself.
+ * A compaction must not run while a walk of its set is in progress. This runs at the top of a step of vine_wait(),
+ * outside every walk and every operation of the manager. Compaction costs O(removed entries), amortized O(1) per
+ * removal, plus a bounded part of each resize in progress.
  * The heap is not trimmed: malloc_trim() walks every free chunk of every arena under the arena's lock, about 10-30 ms
  * per million chunks and over a second for an 8 GB heap, and from another thread it holds the manager's allocations for
  * as long. Freed memory stays with the allocator, which reuses it for later tasks and files. */
@@ -7317,7 +7334,7 @@ static struct vine_task *vine_wait_internal(struct vine_manager *q, int timeout,
 			struct list *keys = list_create();
 			struct vine_worker_info *w;
 			char *key;
-			HASH_TABLE_ITERATE(q->worker_table, key, w) // should this be workers_with_watched_file_updates?
+			HASH_TABLE_ITERATE(q->workers_with_watched_file_updates, key, w)
 			{
 				list_push_tail(keys, xxstrdup(key));
 			}
@@ -7513,8 +7530,10 @@ static struct vine_task *vine_wait_internal(struct vine_manager *q, int timeout,
 		}
 	}
 
-	if (events > 0) {
-		vine_perf_log_write_update(q, 1);
+	/* Events write a performance log entry at most once per interval, because computing the statistics takes a pass
+	 * over every worker. An event held back is written by a later wait once the interval passed. */
+	if (events > 0 || q->perf_log_pending) {
+		vine_perf_log_write_update(q, 0);
 	}
 
 	/* The time until the next wait is the application's. */
@@ -7530,7 +7549,7 @@ struct vine_task *vine_manager_no_wait(struct vine_manager *q, const char *tag, 
 	BEGIN_ACCUM_TIME(q, time_internal);
 	struct vine_task *t = find_task_to_return(q, tag, task_id);
 	if (t) {
-		vine_perf_log_write_update(q, 1);
+		vine_perf_log_write_update(q, 0);
 	}
 	END_ACCUM_TIME(q, time_internal);
 
@@ -7865,6 +7884,27 @@ void vine_set_manager_preferred_connection(struct vine_manager *q, const char *p
 	q->manager_preferred_connection = xxstrdup(preferred_connection);
 }
 
+/* Turn the debug log down to errors and notices, and close the performance, transactions, and taskgraph logs for the
+ * rest of the run. Their writers skip a log that is not open. */
+static void disable_logs(struct vine_manager *q)
+{
+	debug_flags_restore(D_NOTICE | D_ERROR | D_FATAL);
+	if (q->perf_logfile) {
+		fclose(q->perf_logfile);
+		q->perf_logfile = NULL;
+	}
+	if (q->txn_logfile) {
+		vine_txn_log_write_manager(q, "END");
+		fclose(q->txn_logfile);
+		q->txn_logfile = NULL;
+	}
+	if (q->graph_logfile) {
+		vine_taskgraph_log_write_footer(q);
+		fclose(q->graph_logfile);
+		q->graph_logfile = NULL;
+	}
+}
+
 /* The names that vine_tune() takes. vine_tune() refuses a name that is not listed before it looks at its branches, so
  * a name works only when it is both listed here and handled there, and the list stays complete. */
 static const char *const vine_tune_names[] = {
@@ -7997,6 +8037,9 @@ int vine_tune(struct vine_manager *q, const char *name, double value)
 	} else if (!strcmp(name, "temp-replica-count")) {
 		q->temp_replica_count = MAX(1, (int)value);
 
+	} else if (!strcmp(name, "temp-replica-distinct-hosts")) {
+		q->temp_replica_distinct_hosts = !!((int)value);
+
 	} else if (!strcmp(name, "transfer-outlier-factor")) {
 		q->transfer_outlier_factor = value;
 
@@ -8044,6 +8087,12 @@ int vine_tune(struct vine_manager *q, const char *name, double value)
 
 	} else if (!strcmp(name, "perf-log-interval")) {
 		q->perf_log_interval = MAX(1, (int)value);
+
+	} else if (!strcmp(name, "enable-logs")) {
+		/* Logs that were turned off stay off, because reopening them would lose what they recorded. */
+		if (!(int)value) {
+			disable_logs(q);
+		}
 
 	} else if (!strcmp(name, "update-interval")) {
 		q->update_interval = MAX(1, (int)value);

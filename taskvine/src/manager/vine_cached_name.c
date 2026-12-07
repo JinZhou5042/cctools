@@ -151,7 +151,7 @@ static vine_url_cache_t get_url_properties(const char *url, char *tag)
 	/* Otherwise, proceed to use curl to get the headers. */
 
 	char *quoted = string_escape_shell(url);
-	char *command = string_format("curl -IL --verbose --stderr /dev/stdout %s", quoted);
+	char *command = string_format("curl -IL --connect-timeout %d --max-time %d --verbose --stderr /dev/stdout %s", VINE_URL_HEADERS_CONNECT_TIMEOUT, VINE_URL_HEADERS_TIMEOUT, quoted);
 	free(quoted);
 
 	FILE *stream = popen(command, "r");
@@ -317,31 +317,34 @@ Returns a string that must be freed with free().
 
 char *vine_random_name(const struct vine_file *f)
 {
-	char *name;
-	char random[17];
-	string_cookie(random, 16);
-
+	const char *prefix;
 	switch (f->type) {
 	case VINE_FILE:
-		name = string_format("file-rnd-%s", random);
+		prefix = "file-rnd-";
 		break;
 	case VINE_MINI_TASK:
-		name = string_format("task-rnd-%s", random);
+		prefix = "task-rnd-";
 		break;
 	case VINE_URL:
-		name = string_format("url-rnd-%s", random);
+		prefix = "url-rnd-";
 		break;
 	case VINE_TEMP:
-		name = string_format("temp-rnd-%s", random);
+		prefix = "temp-rnd-";
 		break;
 	case VINE_BUFFER:
-		name = string_format("buffer-rnd-%s", random);
+		prefix = "buffer-rnd-";
 		break;
 	default:
 		fatal("invalid file type %d", f->type);
-		name = strdup("notreached");
-		break;
+		return strdup("notreached");
 	}
+
+	/* The prefix and 15 random letters, written in place: the manager names files of every task this way, and
+	 * formatting the name with printf took most of the time. */
+	size_t length = strlen(prefix);
+	char *name = xxmalloc(length + 16);
+	memcpy(name, prefix, length);
+	string_cookie(name + length, 16);
 	return name;
 }
 

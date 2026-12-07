@@ -524,6 +524,12 @@ int vine_task_set_monitor_output(struct vine_task *t, const char *monitor_output
 
 const char *vine_task_get_state(struct vine_task *t);
 
+/** Return the original task id that a recovery task is restoring.
+@param t A task object.
+@return The source task id for a recovery task, or zero for non-recovery tasks.
+*/
+int vine_task_get_recovery_source_task_id(struct vine_task *t);
+
 /** Get the command line of the task.
 @param t A task object.
 @return The command line set by @ref vine_task_create.
@@ -1246,6 +1252,15 @@ int vine_enable_peer_transfers(struct vine_manager *m);
 /** Disable taskvine peer transfers to be scheduled by the manager **/
 int vine_disable_peer_transfers(struct vine_manager *m);
 
+/** Enable external recovery handling by returning recovery tasks from vine_wait.
+The application deletes each returned recovery task with @ref vine_task_delete.
+By default, recovery tasks are handled internally by the manager. **/
+int vine_enable_external_recovery_handling(struct vine_manager *m);
+
+/** Disable external recovery handling.
+Recovery tasks will be handled internally by the manager. **/
+int vine_disable_external_recovery_handling(struct vine_manager *m);
+
 /** When enabled, resources to tasks in are assigned in proportion to the size
 of the worker. If a resource is specified (e.g. with @ref vine_task_set_cores),
 proportional resources never go below explicit specifications. This mode is most
@@ -1572,6 +1587,8 @@ worker is removed. (default=0, meaning T + 372 s)
  - "category-steady-n-tasks" Set the number of tasks considered when computing category buckets.
  - "hungry-minimum" Mimimum number of tasks to consider manager not hungry. (default=10)
  - "wait-for-workers" Mimimum number of workers to connect before starting dispatching tasks. (default=0)
+ - "enable-logs" If 0, keep only errors and notices in the debug log and close the performance, transactions, and
+taskgraph logs for the rest of the run, which spares a busy manager their writes. Logs turned off stay off. (default=1)
  - "attempt-schedule-depth" The amount of tasks to attempt scheduling on each pass of send_one_task in the main loop.
 (default=100)
  - "wait_retrieve_many" Parameter to alter how vine_wait works. If set to 0, vine_wait breaks out of the while loop
@@ -1582,6 +1599,8 @@ loop (wait_retrieve_many mode). (default=0)
 a times series, if this feature is enabled. See @ref vine_enable_monitoring.
  - "update_interval"  Seconds between updates to the catalog. (default=60)
  - "temp-replica-count" Degree of replication across workers for remote temp files (default=0)
+ - "temp-replica-distinct-hosts" If set to 1, place each replica of a temp file on a host that holds no replica of it
+when such a worker exists, since the workers of one host are often lost together. (default=0)
  - "transient-error-interval" Time to wait in seconds after a resource failure before attempting to use it again
 (default=15)
  - "resource_management_interval" Seconds between measurement of manager local resources. (default=30)
