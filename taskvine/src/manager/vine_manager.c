@@ -609,6 +609,13 @@ static int handle_transfer_hostport(struct vine_manager *q, struct vine_worker_i
 	return VINE_MSG_PROCESSED;
 }
 
+/* Return whether a task result is the task going over a limit of its own: its wall time, end time, resources, or
+ * sandbox. */
+static int task_result_is_own_limit(int result)
+{
+	return result == VINE_RESULT_MAX_WALL_TIME || result == VINE_RESULT_MAX_END_TIME || result == VINE_RESULT_RESOURCE_EXHAUSTION || result == VINE_RESULT_SANDBOX_EXHAUSTION;
+}
+
 static vine_result_code_t get_completion_result(struct vine_manager *q, struct vine_worker_info *w, const char *line)
 {
 	if (!q || !w || !line)
@@ -656,8 +663,12 @@ static vine_result_code_t get_completion_result(struct vine_manager *q, struct v
 	}
 
 	if (task_status != VINE_RESULT_SUCCESS) {
-		w->last_failure_time = timestamp_get();
-		t->time_when_last_failure = w->last_failure_time;
+		t->time_when_last_failure = timestamp_get();
+		/* A task that went over its own time or resource limits says nothing about the worker, which stays open to
+		 * other tasks. Any other failure keeps tasks off the worker for the transient error interval. */
+		if (!task_result_is_own_limit(task_status)) {
+			w->last_failure_time = t->time_when_last_failure;
+		}
 	}
 
 	/* If the task was forsaken by the worker or couldn't exeute, it didn't really complete.*/
@@ -1002,11 +1013,15 @@ static void cleanup_worker_files(struct vine_manager *q, struct vine_worker_info
 
 	/* get the list of cached files before they are removed by worker disconnect */
 	char *cachename = NULL;
-	struct vine_file *f;
+	struct vine_file_replica *replica;
 
-	HASH_TABLE_ITERATE_SNAPSHOT(w->current_files, cachename, f)
+	HASH_TABLE_ITERATE_SNAPSHOT(w->current_files, cachename, replica)
 	{
-		delete_worker_file(q, w, cachename, f->cache_level, VINE_CACHE_LEVEL_WORKFLOW);
+		/* The table of a worker holds replicas, so the file comes from the manager's file table. */
+		struct vine_file *f = hash_table_lookup(q->file_table, cachename);
+		if (f) {
+			delete_worker_file(q, w, cachename, f->cache_level, VINE_CACHE_LEVEL_WORKFLOW);
+		}
 
 		/* clean up worker replicas from the replica table, because deleting a CREATING replica will result in its
 		 * state being DELETING, and deleting a DELETING replica does not change its state, so we need to manually
@@ -3508,7 +3523,10 @@ static void vine_manager_create_recovery_tasks(struct vine_manager *q, struct vi
 				recovery_task->type = VINE_TASK_TYPE_RECOVERY;
 			}
 
+			/* A new task that writes the same file (such as a rerun) replaces the earlier recovery task. */
+			struct vine_task *previous = m->file->recovery_task;
 			m->file->recovery_task = vine_task_addref(recovery_task);
+			vine_task_delete(previous);
 			m->file->original_producer_task_id = t->task_id;
 		}
 	}
@@ -6638,12 +6656,23 @@ int vine_prune_file(struct vine_manager *m, struct vine_file *f)
 		if (workers_array) {
 			for (int i = 0; workers_array[i] != NULL; i++) {
 				struct vine_worker_info *w = (struct vine_worker_info *)workers_array[i];
+
+				/* A replica that is still being created, such as one whose put was sent, gets a
+				 * cache-update or cache-invalid that the worker sent before it read the unlink. The
+				 * unlink makes it DELETING, and it stays until that message deletes it. Removing it now
+				 * would let a late cache-update create a READY replica of a file that the unlink then
+				 * removed from the worker. Other replicas are removed at once. */
+				struct vine_file_replica *replica = vine_file_replica_table_lookup(w, f->cached_name);
+				int creating = replica && replica->state == VINE_FILE_REPLICA_STATE_CREATING;
+
 				delete_worker_file(m, w, f->cached_name, 0, 0);
 
 				/* update replica table for the worker */
-				struct vine_file_replica *removed_replica = vine_file_replica_table_remove(m, w, f->cached_name);
-				if (removed_replica) {
-					vine_file_replica_delete(removed_replica);
+				if (!creating) {
+					struct vine_file_replica *removed_replica = vine_file_replica_table_remove(m, w, f->cached_name);
+					if (removed_replica) {
+						vine_file_replica_delete(removed_replica);
+					}
 				}
 
 				pruned_replica_count++;
