@@ -1191,6 +1191,9 @@ void vine_manager_remove_worker(struct vine_manager *q, struct vine_worker_info 
 
 	vine_txn_log_write_worker(q, w, 1, reason);
 
+	/* Workers that receive files from this one would wait for the peer transfer timeout, so they abandon them now. */
+	vine_current_transfers_abandon_source(q, w);
+
 	hash_table_remove(q->worker_table, w->hashkey);
 	hash_table_remove(q->workers_with_watched_file_updates, w->hashkey);
 	hash_table_remove(q->workers_idle_disconnecting, w->hashkey);
@@ -3403,6 +3406,34 @@ static int should_resubmit_task(struct vine_manager *q, struct vine_worker_info 
 	}
 }
 
+/* Put a task at the head of waiting_retrieval_list and keep its position, so that removing it, also when its worker is
+ * removed, does not search the list. */
+static void retrieval_list_push(struct vine_manager *q, struct vine_task *t)
+{
+	if (t->retrieval) {
+		return;
+	}
+	t->retrieval = list_cursor_create(q->waiting_retrieval_list);
+	if (list_seek(t->retrieval, 0)) {
+		list_insert(t->retrieval, t);
+		list_prev(t->retrieval);
+	} else {
+		list_insert(t->retrieval, t);
+		list_seek(t->retrieval, 0);
+	}
+}
+
+/* Take a task out of waiting_retrieval_list. A task that is not there is left alone. */
+static void retrieval_list_remove(struct vine_task *t)
+{
+	if (!t->retrieval) {
+		return;
+	}
+	list_drop(t->retrieval);
+	list_cursor_delete(t->retrieval);
+	t->retrieval = NULL;
+}
+
 /*
 Remove a running or completed task from a worker, and then update
 all auxiliary data structures to remove the association
@@ -3453,7 +3484,7 @@ static void reap_task_from_worker(struct vine_manager *q, struct vine_worker_inf
 		itable_remove(q->running_table, t->task_id);
 		break;
 	case VINE_TASK_WAITING_RETRIEVAL:
-		list_remove(q->waiting_retrieval_list, t);
+		retrieval_list_remove(t);
 		break;
 	default:
 		assert(t->state > VINE_TASK_READY);
@@ -3553,12 +3584,32 @@ int vine_manager_transfer_capacity_available(struct vine_manager *q, struct vine
 			if (!vine_manager_transfer_capacity_available(q, w, m->file->mini_task)) {
 				return 0;
 			}
+		} else if (vine_manager_limits_sends(q, m->file) && m->file->manager_sends >= q->file_source_max_transfers) {
+			/* The manager is already sending as many copies of this file as it sends at once. */
+			return 0;
 		} else {
 			/* keep going */
 		}
 	}
 
 	return 1;
+}
+
+/*
+A local file that peers may share is sent by the manager itself to at most file-source-max-transfers workers at a time,
+like a URL source, and the other workers get it from peers once a copy is ready. Without the bound, a large file read
+by tasks on many workers went from the manager to every worker, before any worker held a copy that a peer could serve,
+and every copy went through the manager's link. Each send counts in manager_sends until its replica becomes ready or
+is deleted, so a send to a worker that is lost ends when the worker is removed. A small file is not limited. Without peer transfers, no other worker can serve the copies that wait, so the manager
+sends every one.
+*/
+
+/* A file of at most this size goes with its task like a message, and the manager sends it to every worker that needs it. */
+#define VINE_MANAGER_SEND_UNLIMITED_BYTES (64 * 1024)
+
+int vine_manager_limits_sends(struct vine_manager *q, struct vine_file *f)
+{
+	return q->peer_transfers_enabled && f->type == VINE_FILE && f->size > VINE_MANAGER_SEND_UNLIMITED_BYTES && !(f->flags & VINE_PEER_NOSHARE) && f->cache_level > VINE_CACHE_LEVEL_TASK;
 }
 
 /*
@@ -4120,7 +4171,7 @@ static void reset_task_to_state(struct vine_manager *q, struct vine_task *t, vin
 
 	case VINE_TASK_WAITING_RETRIEVAL:
 		/* do the same for run vs waiting retrieval, only difference is waiting_retrieval_list */
-		list_remove(q->waiting_retrieval_list, t);
+		retrieval_list_remove(t);
 		/* fall through */
 	case VINE_TASK_RUNNING:
 		/* t->worker must be set if in RUNNING state */
@@ -4906,7 +4957,7 @@ static vine_task_state_t change_task_state(struct vine_manager *q, struct vine_t
 		c->vine_stats->tasks_running++;
 		break;
 	case VINE_TASK_WAITING_RETRIEVAL:
-		list_push_head(q->waiting_retrieval_list, t);
+		retrieval_list_push(q, t);
 		c->vine_stats->tasks_with_results++;
 		break;
 	case VINE_TASK_RETRIEVED:
