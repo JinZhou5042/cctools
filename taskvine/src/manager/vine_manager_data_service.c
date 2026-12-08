@@ -19,9 +19,11 @@ See the file COPYING for details.
 #include "link_auth.h"
 #include "link_writer.h"
 #include "list.h"
+#include "priority_queue.h"
 #include "set.h"
 #include "macros.h"
 #include "random.h"
+#include "path.h"
 #include "stringtools.h"
 #include "thread_pool.h"
 #include "url_encode.h"
@@ -58,10 +60,33 @@ See the file COPYING for details.
 /* Writes of checkpoints held in memory to disk that run at once, when the memory limit is exceeded. */
 #define VINE_DATA_SPILLS 8U
 
+/* Tiers of the vault: the top tier, which is memory and the vault directory, and the lower tiers below it. */
+#define VINE_DATA_TIERS_MAX 8
+
+/* Copies of entries from one tier into a lower one that run at once, when a tier's limit leaves no room for a smaller
+ * file. */
+#define VINE_DATA_DISPLACEMENTS 8U
+
+/* Failures of a lower tier's directory in a row, with no success between them, after which the vault stops using it. */
+#define VINE_DATA_TIER_FAILURES 8
+
+/* The rank of an entry that may leave its tier for a lower one: its size in units of 64 KiB, and among equal sizes
+ * the entry that became displaceable last. A double holds both exactly, 27 bits of size and 26 of order. */
+#define VINE_DATA_RANK_UNIT ((int64_t)65536)
+#define VINE_DATA_RANK_SIZES ((int64_t)1 << 27)
+#define VINE_DATA_RANK_ORDERS ((uint64_t)1 << 26)
+
+/* Stale items that the queue of displaceable entries may hold before it is rebuilt without them, once they outnumber
+ * the live ones. */
+#define VINE_DATA_RANK_STALE 64
+
+/* Bytes that a copy into a lower tier moves between two looks at its cancellation. */
+#define VINE_DATA_COPY_PIECE ((size_t)1 << 20)
+
 /* Executors for both directions. A cancelled receive releases its slot before its executor returns, so each receive
- * slot has a spare executor. One more deletes removed directory entries, and the rest write checkpoints held in memory
- * to disk. */
-#define VINE_DATA_THREADS (VINE_DATA_REQUEST_SLOTS + 2 * VINE_DATA_RECEIVE_SLOTS + 1 + VINE_DATA_SPILLS)
+ * slot has a spare executor. Each tier has one more that deletes its removed entries, and the rest write checkpoints
+ * held in memory to disk and copy entries into lower tiers. */
+#define VINE_DATA_THREADS (VINE_DATA_REQUEST_SLOTS + 2 * VINE_DATA_RECEIVE_SLOTS + VINE_DATA_TIERS_MAX + VINE_DATA_SPILLS + VINE_DATA_DISPLACEMENTS)
 
 /* Bytes of checkpoints that the vault holds in memory by default. */
 #define VINE_DATA_MEMORY_LIMIT ((int64_t)1000000000)
@@ -70,47 +95,95 @@ See the file COPYING for details.
  * Workers, before it leaves from the least loaded as from any host (find_checkpoint_source()). */
 #define VINE_DATA_SLOW_HOST_WAIT ((timestamp_t)10000000)
 
+/* Paths that one executor deletes one after another, off the Manager thread. Every tier has a queue of its own, so a
+ * slow file system of one tier never delays the deletions of another. The lock of the service protects every member. */
+struct removal_queue {
+	struct vine_manager_data_service *owner; /* Borrow the service whose lock protects the queue. */
+	struct list *items;			 /* The removal items to delete, oldest first. */
+	int running;				 /* Set while an executor deletes the items. */
+	int stops;				 /* Set for a queue whose executor leaves its items when the service stops. */
+	int64_t count;				 /* Items not deleted yet, including the one being deleted. */
+	int64_t bytes;				 /* Bytes of vault entries among them. */
+};
+
+/* One path to delete, with the bytes it frees. */
+struct removal {
+	char *path;    /* Own the path. */
+	int64_t bytes; /* Bytes of the vault entry at the path, or zero for a link or a partial item. */
+};
+
+/* One tier of the vault. The top tier, tiers[0], is memory and the vault directory, bounded by the vault limit. Each
+ * lower tier is a run directory inside a directory that vine_manager_data_service_vault_add_tier() was given, such as
+ * one on a local disk and one on a shared file system. A checkpoint that a tier has no room for goes to the next tier,
+ * itself or in exchange for the tier's largest entry (see tier_place()). Only executors touch a lower tier's files. */
+struct vault_tier {
+	char *directory;		     /* Own the run directory of a lower tier. NULL for the top tier. */
+	int64_t limit;			     /* Maximum of used + reserved, never exceeded in a lower tier. Zero means unlimited. */
+	int64_t used;			     /* Bytes of published checkpoint entries whose data is in the tier. */
+	int64_t reserved;		     /* Bytes reserved by receives and displacements in progress into the tier. */
+	int64_t evicting;		     /* Bytes of used that displacements in progress are copying to a lower tier. */
+	int64_t entries;		     /* Entries whose data is in a lower tier. Not counted for the top tier. */
+	int disabled;			     /* Set once the directory of a lower tier failed too often. Its entries stay, and no new one enters. */
+	int failures;			     /* Failures of the directory since its last success. */
+	struct priority_queue *displaceable; /* Entries that may leave the tier, largest first, each with a reference. */
+	int stale;			     /* Items of that queue whose entry was removed, dropped when they reach the top. */
+	unsigned displacing;		     /* Displacements in progress out of the tier, including cancelled ones that have not ended. */
+	int64_t displaced_entries;	     /* Entries that displacements moved out of the tier to a lower one. */
+	int64_t displaced_bytes;	     /* Their bytes. */
+	int64_t displacements_failed;	     /* Displacements out of the tier that failed. */
+	struct removal_queue removals;	     /* Paths to delete in the tier: removed entries and the old copies of displaced ones. */
+};
+
 /* Own the data listener, bounded jobs, the index of vault entries, and the vault disk budget. */
 struct vine_manager_data_service {
-	char *vault_directory;		   /* Own the fixed directory of published cache names. */
-	struct hash_table *vault_table;	   /* Maps cache name -> vault_entry of a complete vault entry. */
-	int64_t vault_limit;		   /* Maximum bytes of checkpoint entries. Zero means unlimited. */
-	int64_t vault_used;		   /* Bytes of published checkpoint entries, in memory or on disk. */
-	int64_t vault_reserved;		   /* Bytes reserved by checkpoint receives in progress. */
-	int64_t memory_limit;		   /* Maximum bytes of checkpoints held in memory. Zero writes every checkpoint to disk. */
-	int64_t memory_used;		   /* Bytes of checkpoints held in memory, including those being written to disk. */
-	int64_t memory_spilling;	   /* Bytes of memory_used that executors are writing to disk. */
-	unsigned spills;		   /* Executors writing checkpoints held in memory to disk, at most VINE_DATA_SPILLS. */
-	struct vault_entry *memory_oldest; /* The list of entries held in memory and not being written, oldest first. */
-	struct vault_entry *memory_newest; /* The newest entry of that list. */
-	struct link *listener;		   /* Accept incoming Worker data connections. */
-	struct link *notification;	   /* Wake the Manager when an executor finishes a step. */
-	int notify_fd;			   /* Write completion notifications to this pipe. */
-	struct thread_pool *threads;	   /* Execute both transfer directions. */
-	struct set *jobs;		   /* Own all admitted jobs until the Manager releases them. */
-	struct hash_table *file_jobs;	   /* Maps cache name -> newest job of that file, chained through next_file_job. */
-	struct itable *source_jobs;	   /* Maps source Worker -> newest receive from it, chained through next_source_job. */
-	unsigned requests_active;	   /* Worker requests, each holding a request slot. */
-	unsigned receives_active;	   /* Receives over connections that are not cancelled, each holding a receive slot. */
-	int64_t inline_flight;		   /* Counted bytes of inline receives that are not cancelled. */
-	struct list *ready;		   /* Queue jobs returned by executors. */
-	pthread_mutex_t lock;		   /* Protect the ready queue, cancellation, completion, active links, and removals. */
-	int stopping;			   /* Prevent new connections while executors are being stopped. */
-	struct itable *waiting;		   /* Maps token -> receive waiting for its Worker to connect back. */
-	uint64_t next_token;		   /* Token of the next receive from a Worker that connects back. Never zero. */
-	time_t next_expiry;		   /* Earliest time to look for receives whose Worker did not connect back. */
-	struct itable *inline_requests;	   /* Maps source Worker -> list of inline_request, in the order they were sent. */
-	struct list *removals;		   /* Paths to delete: removed entries, renamed out of the vault's names. */
-	int removing;			   /* Set while an executor deletes the paths in removals. */
-	uint64_t next_removal;		   /* Number that makes the name of the next renamed entry unique. */
+	char *vault_directory;			      /* Own the fixed directory of published cache names. */
+	struct hash_table *vault_table;		      /* Maps cache name -> vault_entry of a complete vault entry. */
+	struct vault_tier tiers[VINE_DATA_TIERS_MAX]; /* The tiers in order: the top tier, then the lower tiers as they were added. */
+	int tier_count;				      /* Tiers in use, at least one: the top tier. */
+	uint64_t next_lower;			      /* Number that names the next file in a lower tier. */
+	int64_t memory_entries;			      /* Entries held in memory. */
+	unsigned displacements;			      /* Executors copying entries into lower tiers, at most VINE_DATA_DISPLACEMENTS. */
+	uint64_t next_rank;			      /* Order of the next entry that becomes displaceable. */
+	int64_t memory_limit;			      /* Maximum bytes of checkpoints held in memory. Zero writes every checkpoint to disk. */
+	int64_t memory_used;			      /* Bytes of checkpoints held in memory, including those being written to disk. */
+	int64_t memory_spilling;		      /* Bytes of memory_used that executors are writing to disk. */
+	unsigned spills;			      /* Executors writing checkpoints held in memory to disk, at most VINE_DATA_SPILLS. */
+	struct vault_entry *memory_oldest;	      /* The list of entries held in memory and not being written, oldest first. */
+	struct vault_entry *memory_newest;	      /* The newest entry of that list. */
+	struct link *listener;			      /* Accept incoming Worker data connections. */
+	struct link *notification;		      /* Wake the Manager when an executor finishes a step. */
+	int notify_fd;				      /* Write completion notifications to this pipe. */
+	struct thread_pool *threads;		      /* Execute both transfer directions. */
+	struct set *jobs;			      /* Own all admitted jobs until the Manager releases them. */
+	struct hash_table *file_jobs;		      /* Maps cache name -> newest job of that file, chained through next_file_job. */
+	struct itable *source_jobs;		      /* Maps source Worker -> newest receive from it, chained through next_source_job. */
+	unsigned requests_active;		      /* Worker requests, each holding a request slot. */
+	unsigned receives_active;		      /* Receives over connections that are not cancelled, each holding a receive slot. */
+	int64_t inline_flight;			      /* Counted bytes of inline receives that are not cancelled. */
+	struct list *ready;			      /* Queue jobs returned by executors. */
+	pthread_mutex_t lock;			      /* Protect the ready queue, cancellation, completion, active links, and removals. */
+	int stopping;				      /* Prevent new connections while executors are being stopped. */
+	struct itable *waiting;			      /* Maps token -> receive waiting for its Worker to connect back. */
+	uint64_t next_token;			      /* Token of the next receive from a Worker that connects back. Never zero. */
+	time_t next_expiry;			      /* Earliest time to look for receives whose Worker did not connect back. */
+	struct itable *inline_requests;		      /* Maps source Worker -> list of inline_request, in the order they were sent. */
+	uint64_t next_removal;			      /* Number that makes the name of the next renamed entry unique. */
 };
 
 /* Index one complete vault entry, a published checkpoint. A checkpoint that came inline is held in memory, and is
  * written to its vault path only when the memory limit is exceeded or a caller asks for its path. Workers' queues send such a small checkpoint by reference, in memory or from its vault path, so a file
- * that many tasks read is held once however many sends wait in queues. */
+ * that many tasks read is held once however many sends wait in queues. A checkpoint whose data is in a lower tier
+ * has a link to it at its vault path, so every reader of the vault path reads it as any other entry. */
 struct vault_entry {
-	struct vine_file *file;		    /* Hold a reference to the file whose data the entry holds. */
-	int64_t size;			    /* Bytes counted in vault_used: the received bytes of the checkpoint. */
+	struct vine_file *file;		    /* Hold a reference to the file whose data the entry holds. NULL once removed. */
+	int64_t size;			    /* Bytes counted in the use of its tier: the received bytes of the checkpoint. */
+	int tier;			    /* The tier that holds the data: zero for memory and the vault directory. */
+	char *lower_path;		    /* Own the path of the data in a lower tier, or NULL for data in the top tier. */
+	int regular;			    /* Set for a checkpoint that is one regular file, which may be displaced. */
+	struct transfer_job *displace;	    /* The job copying the data to a lower tier, or NULL. */
+	int refs;			    /* References: one of the vault table, and one of the queue of displaceable entries. */
+	int queued;			    /* Set while the queue of displaceable entries of its tier holds an item of the entry. */
+	int removed;			    /* Set once the entry left the vault table. Only the queue's item still refers to it. */
 	int small;			    /* Set for a checkpoint that came inline: a regular file of at most VINE_DATA_INLINE_BYTES. */
 	struct link_writer_shared *data;    /* Hold the bytes of a checkpoint held in memory, which queues share, or NULL. */
 	struct link_writer_shared *on_disk; /* Hold a small checkpoint on disk as queues send it, from its first send, or NULL. */
@@ -149,6 +222,14 @@ struct transfer_job {
 	int64_t data_length;				   /* Bytes of data. */
 	int data_mode;					   /* Permission bits of the received file. */
 	int spill;					   /* Set for a job that writes an entry held in memory to disk. No slot. */
+	int displace;					   /* Set for a job that copies an entry to a lower tier. No slot. */
+	int tier;					   /* The tier that a receive or a displacement writes to, whose reservation it holds. */
+	int from;					   /* The tier that a displacement copies an entry out of. */
+	char *lower_path;				   /* Own the path in a lower tier that a receive or a displacement writes. */
+	char *source_path;				   /* Own the path that a displacement copies. */
+	int tier_error;					   /* Set when the directory of the tier being written failed the job. */
+	int source_failed;				   /* Set when a displacement could not read its source. */
+	int regular;					   /* Set by a receive over a connection that received a regular file. */
 	int held;					   /* Set for an inline receive whose data the vault holds in memory. */
 	int64_t inline_counted;				   /* Bytes counted in inline_flight while the receive comes inline, else 0. */
 	char *transfer_id;				   /* Own the record that counts a receive over a connection against its source. */
@@ -170,15 +251,29 @@ struct inline_request {
 	int mode;		  /* Permission bits that the reply reports. */
 };
 
+/* Drop one reference to an entry, and free it with its last one. */
+static void vault_entry_unref(struct vault_entry *entry)
+{
+	if (--entry->refs <= 0) {
+		free(entry->lower_path);
+		free(entry);
+	}
+}
+
+/* Release what an entry that left the vault table holds. The entry itself stays while the queue of displaceable
+ * entries has an item of it, marked as removed, so that item never refers to freed memory. */
 static void vault_entry_delete(struct vault_entry *entry)
 {
 	if (entry->file->vault_entry == entry) {
 		entry->file->vault_entry = NULL;
 	}
 	vine_file_delete(entry->file);
+	entry->file = NULL;
 	link_writer_shared_release(entry->data);
 	link_writer_shared_release(entry->on_disk);
-	free(entry);
+	entry->data = entry->on_disk = NULL;
+	entry->removed = 1;
+	vault_entry_unref(entry);
 }
 
 static void job_delete(struct transfer_job *job)
@@ -193,6 +288,8 @@ static void job_delete(struct transfer_job *job)
 	free(job->name);
 	free(job->ip);
 	free(job->path);
+	free(job->lower_path);
+	free(job->source_path);
 	free(job->transfer_id);
 	if (job->spilled) {
 		link_writer_shared_release(job->spilled);
@@ -221,12 +318,69 @@ static int job_set_connection(struct vine_manager_data_service *ds, struct trans
 	return job->ip && job_set_path(ds, job);
 }
 
+/* The tier of a checkpoint, and the use of a lower tier, appended to the log lines of a receive only while the vault
+ * has lower tiers, so those lines are unchanged without one. */
+#define VINE_DATA_TIER_MAX 128
+static const char *tier_text(struct vine_manager_data_service *ds, int tier, char *text)
+{
+	text[0] = 0;
+	if (ds->tier_count > 1 && tier > 0) {
+		snprintf(text, VINE_DATA_TIER_MAX, " tier=%d tier_used=%" PRId64 " tier_reserved=%" PRId64, tier, ds->tiers[tier].used, ds->tiers[tier].reserved);
+	} else if (ds->tier_count > 1) {
+		snprintf(text, VINE_DATA_TIER_MAX, " tier=0");
+	}
+	return text;
+}
+
 /* Return the reservation of a receive that ended, and log its outcome. Every admitted receive logs exactly one such
  * line after its "checkpoint started" line: when the Manager releases it, or when the service is deleted first. */
 static void log_receive_end(struct vine_manager_data_service *ds, struct transfer_job *job, const char *outcome, int in_memory)
 {
-	ds->vault_reserved -= job->reserved;
-	debug(D_VINE, "checkpoint %s: %s vault_used=%" PRId64 " vault_reserved=%" PRId64 " memory=%d memory_used=%" PRId64, outcome, job->name, ds->vault_used, ds->vault_reserved, in_memory, ds->memory_used);
+	ds->tiers[job->tier].reserved -= job->reserved;
+	char tier[VINE_DATA_TIER_MAX];
+	debug(D_VINE, "checkpoint %s: %s vault_used=%" PRId64 " vault_reserved=%" PRId64 " memory=%d memory_used=%" PRId64 "%s", outcome, job->name, ds->tiers[0].used, ds->tiers[0].reserved, in_memory, ds->memory_used, tier_text(ds, job->tier, tier));
+}
+
+/* Return the next tier below a tier that takes new checkpoints, or -1 when there is none. A tier whose directory
+ * failed too often is skipped. */
+static int tier_below(struct vine_manager_data_service *ds, int tier)
+{
+	for (int k = tier + 1; k < ds->tier_count; k++) {
+		if (!ds->tiers[k].disabled) {
+			return k;
+		}
+	}
+	return -1;
+}
+
+/* Return non-zero when a tier has room for a file of the size beside what it holds and reserves. */
+static int tier_has_room(struct vault_tier *tier, int64_t size)
+{
+	return tier->limit <= 0 || tier->used + tier->reserved + size <= tier->limit;
+}
+
+/* Return a newly allocated path for the next file in a lower tier. Consecutive files go to different subdirectories,
+ * because a shared file system may bound the writes into one directory. */
+static char *tier_next_path(struct vine_manager_data_service *ds, int tier)
+{
+	uint64_t number = ds->next_lower++;
+	return string_format("%s/%02x/%" PRIu64, ds->tiers[tier].directory, (unsigned)(number % 256), number);
+}
+
+/* Count a success or a failure of the directory of a lower tier. After VINE_DATA_TIER_FAILURES failures in a row the
+ * vault stops using the tier, so placement skips it, and the tiers above it are bounded by what the others take. */
+static void tier_count_result(struct vine_manager_data_service *ds, int tier, int success)
+{
+	struct vault_tier *t = &ds->tiers[tier];
+	if (tier <= 0) {
+		return;
+	}
+	if (success) {
+		t->failures = 0;
+	} else if (++t->failures >= VINE_DATA_TIER_FAILURES && !t->disabled) {
+		t->disabled = 1;
+		debug(D_NOTICE, "the vault's tier %d in %s failed %d times in a row, so the vault stops using it and places new checkpoints in its other tiers", tier, t->directory, t->failures);
+	}
 }
 
 static void inline_request_delete(struct inline_request *request)
@@ -240,7 +394,7 @@ static void inline_request_delete(struct inline_request *request)
  * cancellation flag, and the file is fixed at admission, so this needs no lock on the Manager thread. */
 static int job_is_active_receive(struct transfer_job *job)
 {
-	return job->file && !job->spill && !job->cancelled;
+	return job->file && !job->spill && !job->displace && !job->cancelled;
 }
 
 /* Count the jobs of one direction that hold a slot: Worker requests, or receives over connections. A cancelled receive
@@ -341,8 +495,123 @@ static void job_untrack(struct vine_manager_data_service *ds, struct transfer_jo
 	job->next_file_job = NULL;
 }
 
+/* Return non-zero for an error of a file system that cannot take or keep data, as opposed to a failed connection. */
+static int storage_errno(int error)
+{
+	return error == ENOSPC || error == EIO || error == EDQUOT || error == EROFS || error == EACCES || error == ESTALE;
+}
+
+/* Publish the data that a job wrote to its path in a lower tier: make a link to it under a temporary name in
+ * the vault directory and rename the link to the vault path, which replaces an entry there atomically, so a reader
+ * finds the old data or the new at every moment, and one that holds the old file open keeps reading it. Called with
+ * the lock held, and touches only the vault directory. Return non-zero on success. */
+static int link_shared_entry(struct transfer_job *job)
+{
+	char *link = string_format("%s.link.%s", job->path, path_basename(job->lower_path));
+	if (!link) {
+		return 0;
+	}
+	int linked = symlink(job->lower_path, link) == 0;
+	if (linked && rename(link, job->path) != 0) {
+		unlink(link);
+		linked = 0;
+	}
+	free(link);
+	return linked;
+}
+
+/* Copy the vault entry of a job from its tier into a lower one, and point the entry's link at the copy unless the job
+ * was cancelled meanwhile, as when the entry is removed. The copy looks at the cancellation after every piece, so a
+ * removed entry costs at most one more piece. Buffered writes: the copy is not synced. The Manager thread queues the
+ * old copy in a lower tier for deletion afterwards. */
+static int displace_entry(struct transfer_job *job)
+{
+	struct vine_manager_data_service *ds = job->owner;
+	char *temporary = string_format("%s.tmp", job->lower_path);
+	char *kept = string_format("%s.displaced.%s", job->path, path_basename(job->lower_path));
+	char *buffer = malloc(VINE_DATA_COPY_PIECE);
+	if (!temporary || !kept || !buffer) {
+		free(temporary);
+		free(kept);
+		free(buffer);
+		return 0;
+	}
+	struct stat info;
+	int source = open(job->source_path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+	int valid = source >= 0 && fstat(source, &info) == 0 && S_ISREG(info.st_mode);
+	job->source_failed = !valid;
+	int target = -1;
+	if (valid) {
+		target = open(temporary, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+		if (target < 0) {
+			valid = 0;
+			job->tier_error = 1;
+		}
+	}
+	int64_t copied = 0;
+	while (valid) {
+		pthread_mutex_lock(&ds->lock);
+		int stop = job->cancelled || ds->stopping;
+		pthread_mutex_unlock(&ds->lock);
+		if (stop) {
+			valid = 0;
+			break;
+		}
+		ssize_t piece = full_read(source, buffer, VINE_DATA_COPY_PIECE);
+		if (piece < 0) {
+			valid = 0;
+			job->source_failed = 1;
+		} else if (piece == 0) {
+			break;
+		} else if (full_write(target, buffer, piece) != piece) {
+			valid = 0;
+			job->tier_error = 1;
+		} else {
+			copied += piece;
+		}
+	}
+	if (target >= 0) {
+		if (valid && fchmod(target, info.st_mode & 0777) != 0) {
+			valid = 0;
+			job->tier_error = 1;
+		}
+		if (close(target) != 0 && valid) {
+			valid = 0;
+			job->tier_error = 1;
+		}
+	}
+	if (source >= 0) {
+		close(source);
+	}
+	if (valid && rename(temporary, job->lower_path) != 0) {
+		valid = 0;
+		job->tier_error = 1;
+	}
+	if (valid) {
+		/* Data in the vault directory keeps a second name until the lock is released, so the rename that replaces the
+		 * entry frees no blocks while it holds the lock. Data in a lower tier is not at the vault path. */
+		int has_kept = job->from == 0 && link(job->path, kept) == 0;
+		pthread_mutex_lock(&ds->lock);
+		valid = !job->cancelled && link_shared_entry(job);
+		pthread_mutex_unlock(&ds->lock);
+		if (has_kept) {
+			unlink(kept);
+		}
+	}
+	if (!valid) {
+		unlink(temporary);
+		unlink(job->lower_path);
+	}
+	free(temporary);
+	free(kept);
+	free(buffer);
+	job->received = copied;
+	return valid;
+}
+
 /* Receive a file or a directory with the Worker transfer protocol into a temporary directory beside the destination,
- * and rename only a complete item of the requested name into the vault, so a failed transfer never publishes. */
+ * and rename only a complete item of the requested name into the vault, so a failed transfer never publishes. A
+ * receive into a lower tier does the same there, and then links the item from its vault path. */
 static int receive_file(struct transfer_job *job)
 {
 	char encoded[VINE_DATA_LINE_MAX];
@@ -358,15 +627,19 @@ static int receive_file(struct transfer_job *job)
 	if (!sent) {
 		return 0;
 	}
-	char *temporary = string_format("%s.XXXXXX", job->path);
-	if (!mkdtemp(temporary)) {
+	/* A receive into a lower tier writes there from the start, so its bytes never enter the tiers above it. */
+	char *temporary = job->lower_path ? string_format("%s.tmp", job->lower_path) : string_format("%s.XXXXXX", job->path);
+	if (job->lower_path ? mkdir(temporary, 0700) != 0 : !mkdtemp(temporary)) {
+		job->tier_error = job->lower_path != NULL;
 		free(temporary);
 		return 0;
 	}
 	int64_t size = 0;
 	int mode, mtime;
 	char *error = NULL;
+	errno = 0;
 	int got = vine_transfer_get_any(job->link, temporary, &size, &mode, &mtime, job->timeout, &error);
+	int get_errno = errno;
 	/* The source cannot send an item of the file, such as one it cannot read, which a retry cannot change. */
 	job->source_error = got < 0;
 	int valid = got == 1;
@@ -375,9 +648,29 @@ static int receive_file(struct transfer_job *job)
 		free(error);
 	}
 	char *received = string_format("%s/%s", temporary, job->name);
-	pthread_mutex_lock(&job->owner->lock);
-	valid = valid && !job->cancelled && rename(received, job->path) == 0;
-	pthread_mutex_unlock(&job->owner->lock);
+	/* Only a regular file may later leave its tier for a lower one. */
+	struct stat info;
+	job->regular = valid && lstat(received, &info) == 0 && S_ISREG(info.st_mode);
+	if (job->lower_path) {
+		/* The item takes its name in the lower tier outside the lock, because a shared file system may answer slowly,
+		 * and only its link in the vault directory is made under it. */
+		if (valid && rename(received, job->lower_path) != 0) {
+			valid = 0;
+			job->tier_error = 1;
+		} else if (!got && storage_errno(get_errno)) {
+			job->tier_error = 1;
+		}
+		pthread_mutex_lock(&job->owner->lock);
+		valid = valid && !job->cancelled && link_shared_entry(job);
+		pthread_mutex_unlock(&job->owner->lock);
+		if (!valid) {
+			unlink_recursive(job->lower_path);
+		}
+	} else {
+		pthread_mutex_lock(&job->owner->lock);
+		valid = valid && !job->cancelled && rename(received, job->path) == 0;
+		pthread_mutex_unlock(&job->owner->lock);
+	}
 	unlink_recursive(temporary);
 	free(received);
 	free(temporary);
@@ -524,6 +817,8 @@ static void transfer_run(void *argument)
 	pthread_mutex_unlock(&ds->lock);
 	if (stopping) {
 		job->success = 0;
+	} else if (job->displace) {
+		job->success = displace_entry(job);
 	} else if (job->data) {
 		job->success = write_data(job);
 	} else if (job->file && connected) {
@@ -649,7 +944,10 @@ struct vine_manager_data_service *vine_manager_data_service_create(const char *r
 	ds->jobs = set_create(0);
 	ds->file_jobs = hash_table_create(0, 0);
 	ds->source_jobs = itable_create(0);
-	ds->removals = list_create();
+	ds->tier_count = 1;
+	ds->tiers[0].removals.owner = ds;
+	ds->tiers[0].removals.items = list_create();
+	ds->tiers[0].displaceable = priority_queue_create(0);
 	ds->ready = list_create();
 	ds->vault_table = hash_table_create(0, 0);
 	ds->inline_requests = itable_create(0);
@@ -686,11 +984,26 @@ struct vine_manager_data_service *vine_manager_data_service_create(const char *r
 	}
 	/* Cancelled receives release their slots before their executors return, so allow one spare executor per slot. */
 	ds->threads = thread_pool_create(VINE_DATA_THREADS);
-	if (!ds->listener || !ds->notification || !ds->threads || !ds->vault_table || !ds->inline_requests || !ds->waiting || !ds->source_jobs) {
+	if (!ds->listener || !ds->notification || !ds->threads || !ds->vault_table || !ds->waiting || !ds->inline_requests || !ds->source_jobs || !ds->tiers[0].displaceable) {
 		vine_manager_data_service_delete(ds);
 		return NULL;
 	}
 	return ds;
+}
+
+/* Free the items of a removal queue that no executor took. */
+static void removal_queue_clear(struct removal_queue *queue)
+{
+	if (!queue->items) {
+		return;
+	}
+	struct removal *item;
+	while ((item = list_pop_head(queue->items))) {
+		free(item->path);
+		free(item);
+	}
+	list_delete(queue->items);
+	queue->items = NULL;
 }
 
 void vine_manager_data_service_delete(struct vine_manager_data_service *ds)
@@ -716,7 +1029,7 @@ void vine_manager_data_service_delete(struct vine_manager_data_service *ds)
 	 * for its Worker to connect back or for an inline reply, or ready but not yet taken by a Manager step, ends here as
 	 * cancelled. Nothing is published or reported, because the Manager and the callers' contexts are going away. */
 	while ((job = set_pop(ds->jobs))) {
-		if (job->file && !job->spill) {
+		if (job->file && !job->spill && !job->displace) {
 			log_receive_end(ds, job, "cancelled", 0);
 		}
 		job_delete(job);
@@ -728,9 +1041,10 @@ void vine_manager_data_service_delete(struct vine_manager_data_service *ds)
 	if (ds->source_jobs) {
 		itable_delete(ds->source_jobs);
 	}
-	/* Paths that no executor took are inside the vault, which is deleted below. */
-	list_clear(ds->removals, free);
-	list_delete(ds->removals);
+	/* Paths that no executor took are inside the vault or the run directory of a lower tier, which are deleted below. */
+	for (int k = 0; k < ds->tier_count; k++) {
+		removal_queue_clear(&ds->tiers[k].removals);
+	}
 	list_delete(ds->ready);
 	if (ds->inline_requests) {
 		uint64_t worker;
@@ -754,6 +1068,13 @@ void vine_manager_data_service_delete(struct vine_manager_data_service *ds)
 	if (ds->notify_fd >= 0) {
 		close(ds->notify_fd);
 	}
+	for (int k = 0; k < ds->tier_count; k++) {
+		struct vault_entry *entry;
+		while ((entry = priority_queue_pop(ds->tiers[k].displaceable))) {
+			vault_entry_unref(entry);
+		}
+		priority_queue_delete(ds->tiers[k].displaceable);
+	}
 	if (ds->vault_table) {
 		hash_table_clear(ds->vault_table, (void *)vault_entry_delete);
 		hash_table_delete(ds->vault_table);
@@ -761,6 +1082,16 @@ void vine_manager_data_service_delete(struct vine_manager_data_service *ds)
 	if (ds->vault_directory) {
 		unlink_recursive(ds->vault_directory);
 		free(ds->vault_directory);
+	}
+	for (int k = 1; k < ds->tier_count; k++) {
+		/* A run directory holds only this vault's files, so it goes with the vault. This is the one place where the
+		 * Manager thread waits for the file system of a lower tier, when the Manager ends. */
+		char *directory = ds->tiers[k].directory;
+		unlink_recursive(directory);
+		if (access(directory, F_OK) == 0) {
+			debug(D_NOTICE, "could not remove the run directory %s of the vault's tier %d: %s", directory, k, strerror(errno));
+		}
+		free(directory);
 	}
 	pthread_mutex_destroy(&ds->lock);
 	free(ds);
@@ -784,7 +1115,7 @@ void vine_manager_data_service_poll(struct vine_manager_data_service *ds, struct
 }
 
 /* Index a complete vault entry so the Manager thread can query it without touching the filesystem, and count its size
- * in vault_used. A small entry came inline and goes to Workers inline (vine_manager_data_service_vault_small_file()).
+ * in the use of the top tier. A small entry came inline and goes to Workers inline (vine_manager_data_service_vault_small_file()).
  * Return the new entry, or NULL when the name already had one. */
 static struct vault_entry *vault_insert(struct vine_manager_data_service *ds, struct vine_file *file, int64_t size, int small)
 {
@@ -798,9 +1129,10 @@ static struct vault_entry *vault_insert(struct vine_manager_data_service *ds, st
 	entry->file = vine_file_addref(file);
 	entry->size = size;
 	entry->small = small;
+	entry->refs = 1;
 	hash_table_insert(ds->vault_table, file->cached_name, entry);
 	file->vault_entry = entry;
-	ds->vault_used += size;
+	ds->tiers[0].used += size;
 	return entry;
 }
 
@@ -866,6 +1198,7 @@ static void memory_release(struct vine_manager_data_service *ds, struct vault_en
 	}
 	entry->data = NULL;
 	ds->memory_used -= entry->size;
+	ds->memory_entries--;
 }
 
 /* While checkpoints held in memory exceed the memory limit, write the oldest ones to disk on executors, at most
@@ -926,6 +1259,232 @@ static void finish_spill(struct vine_manager_data_service *ds, struct transfer_j
 	}
 }
 
+static void queue_removal(struct removal_queue *queue, char *path, int64_t bytes);
+
+/* Add a regular checkpoint file to the queue of entries that may leave its tier for a lower one. The queue holds a
+ * reference, so its item stays valid after the entry is removed. Costs O(log entries). */
+static void displaceable_push(struct vine_manager_data_service *ds, struct vault_entry *entry)
+{
+	int64_t sizes = MIN(entry->size / VINE_DATA_RANK_UNIT, VINE_DATA_RANK_SIZES - 1);
+	double rank = (double)((uint64_t)sizes * VINE_DATA_RANK_ORDERS + ds->next_rank++ % VINE_DATA_RANK_ORDERS);
+	if (priority_queue_push(ds->tiers[entry->tier].displaceable, entry, rank) >= 0) {
+		entry->queued = 1;
+		entry->refs++;
+	}
+}
+
+/* Return the largest entry that may leave a tier, the newest among those of one size, or NULL. Items of removed
+ * entries are dropped as they reach the top, so the cost is O(log entries) for each. */
+static struct vault_entry *displaceable_top(struct vine_manager_data_service *ds, int tier)
+{
+	struct vault_tier *t = &ds->tiers[tier];
+	struct vault_entry *entry;
+	while ((entry = priority_queue_peek_top(t->displaceable))) {
+		if (!entry->removed) {
+			return entry;
+		}
+		priority_queue_pop(t->displaceable);
+		t->stale--;
+		vault_entry_unref(entry);
+	}
+	return NULL;
+}
+
+/* Rebuild a tier's queue of displaceable entries without the items of removed entries once those outnumber the live
+ * ones, so the queue is never more than twice the entries it serves. A rebuild visits every item, and at least half of
+ * them are items that removals left since the last one, so a removal costs O(log entries) amortized. */
+static void displaceable_compact(struct vine_manager_data_service *ds, int tier)
+{
+	struct vault_tier *t = &ds->tiers[tier];
+	int size = priority_queue_size(t->displaceable);
+	if (t->stale < VINE_DATA_RANK_STALE || 2 * t->stale <= size) {
+		return;
+	}
+	struct priority_queue *live = priority_queue_create(0);
+	if (!live) {
+		return;
+	}
+	for (int i = 0; i < size; i++) {
+		struct vault_entry *entry = priority_queue_peek_at(t->displaceable, i);
+		if (entry->removed) {
+			vault_entry_unref(entry);
+		} else if (priority_queue_push(live, entry, priority_queue_get_priority_at(t->displaceable, i)) < 0) {
+			entry->queued = 0;
+			vault_entry_unref(entry);
+		}
+	}
+	priority_queue_delete(t->displaceable);
+	t->displaceable = live;
+	t->stale = 0;
+}
+
+/* Record that the data of an entry is now in a lower tier at the path, which the entry takes, and count its bytes
+ * there instead of in the tier it leaves. The caller owns the path that the entry had. */
+static void entry_enter_tier(struct vine_manager_data_service *ds, struct vault_entry *entry, int tier, char *path)
+{
+	struct vault_tier *old = &ds->tiers[entry->tier];
+	old->used -= MIN(old->used, entry->size);
+	if (entry->tier > 0) {
+		old->entries--;
+	}
+	entry->tier = tier;
+	entry->lower_path = path;
+	ds->tiers[tier].used += entry->size;
+	ds->tiers[tier].entries++;
+}
+
+/* Queue an entry that came to rest in a tier as displaceable, when it is one regular file larger than an inline
+ * transfer and a tier lies below its own. */
+static void displaceable_offer(struct vine_manager_data_service *ds, struct vault_entry *entry)
+{
+	if (entry->regular && entry->size > VINE_DATA_INLINE_BYTES && tier_below(ds, entry->tier) > 0) {
+		displaceable_push(ds, entry);
+	}
+}
+
+static vine_manager_checkpoint_result_t displace_start(struct vine_manager_data_service *ds, struct vault_entry *entry);
+
+/* Plan where a file of the size goes, from the tier first downwards, by one rule at every tier. A tier with room takes
+ * it. A tier without room whose displacements in progress free enough refuses with BUSY and chooses no further victim.
+ * Otherwise, when the file is smaller than the tier's largest displaceable entry, that entry is displaced to the tiers
+ * below by this same rule and the file is refused with BUSY, to be requested again. The
+ * freed room is reserved for no file. A file at least as large as that entry, or with none to displace, is tried in
+ * the next tier. A chain of displacements so completes from the bottom up over successive requests. With single set
+ * only the first tier is tried, as for a file that comes inline, which never enters a lower tier. Return the tier that
+ * takes the file, or -1 and the refusal: BUSY, or FULL when no tier takes it or makes room. Costs O(tiers * log entries). */
+static int tier_place(struct vine_manager_data_service *ds, int first, int64_t size, int single, vine_manager_checkpoint_result_t *refused)
+{
+	*refused = VINE_CHECKPOINT_FULL;
+	for (int k = first; k >= 0; k = single ? -1 : tier_below(ds, k)) {
+		struct vault_tier *t = &ds->tiers[k];
+		if (tier_has_room(t, size)) {
+			return k;
+		}
+		if (t->used + t->reserved - t->evicting + size <= t->limit) {
+			*refused = VINE_CHECKPOINT_BUSY;
+			return -1;
+		}
+		struct vault_entry *victim = displaceable_top(ds, k);
+		if (victim && size < victim->size && displace_start(ds, victim) == VINE_CHECKPOINT_BUSY) {
+			*refused = VINE_CHECKPOINT_BUSY;
+			return -1;
+		}
+		if (single && t->evicting > 0) {
+			/* Displacements in progress may still make room for it. */
+			*refused = VINE_CHECKPOINT_BUSY;
+		}
+	}
+	return -1;
+}
+
+/* Displace the largest displaceable entry of a tier: place it in the tiers below by the rule of tier_place(), and copy
+ * it there on an executor when one of them has room, which is reserved until the copy ends. The entry stays readable
+ * at its vault path throughout, and its bytes count in its tier's evicting until then. Return BUSY when the copy
+ * started, or when it waits for room that tiers below are making, and FULL when no tier below can take the entry. */
+static vine_manager_checkpoint_result_t displace_start(struct vine_manager_data_service *ds, struct vault_entry *entry)
+{
+	int from = entry->tier;
+	int below = tier_below(ds, from);
+	if (below < 0) {
+		return VINE_CHECKPOINT_FULL;
+	}
+	vine_manager_checkpoint_result_t refused;
+	int to = tier_place(ds, below, entry->size, 0, &refused);
+	if (to < 0) {
+		return refused;
+	}
+	if (ds->displacements >= VINE_DATA_DISPLACEMENTS) {
+		return VINE_CHECKPOINT_BUSY;
+	}
+	struct transfer_job *job = calloc(1, sizeof(*job));
+	if (!job) {
+		return VINE_CHECKPOINT_BUSY;
+	}
+	job->owner = ds;
+	job->displace = 1;
+	job->from = from;
+	job->tier = to;
+	job->file = vine_file_addref(entry->file);
+	job->name = strdup(entry->file->cached_name);
+	job->path = string_format("%s/%s", ds->vault_directory, entry->file->cached_name);
+	job->source_path = from > 0 ? strdup(entry->lower_path) : string_format("%s/%s", ds->vault_directory, entry->file->cached_name);
+	job->lower_path = tier_next_path(ds, to);
+	if (!job->name || !job->path || !job->source_path || !job->lower_path) {
+		job_delete(job);
+		return VINE_CHECKPOINT_BUSY;
+	}
+	job_track(ds, job);
+	if (!thread_pool_submit(ds->threads, transfer_run, job)) {
+		job_untrack(ds, job);
+		job_delete(job);
+		return VINE_CHECKPOINT_BUSY;
+	}
+	/* The entry is the top of its tier's queue, and leaves it while it is being copied. */
+	priority_queue_pop(ds->tiers[from].displaceable);
+	entry->queued = 0;
+	entry->refs--;
+	entry->displace = job;
+	ds->displacements++;
+	ds->tiers[from].displacing++;
+	ds->tiers[from].evicting += entry->size;
+	job->reserved = entry->size;
+	ds->tiers[to].reserved += job->reserved;
+	debug(D_VINE, "vault entry %s: displacing %" PRId64 " bytes from tier %d to tier %d used=%" PRId64 " reserved=%" PRId64 " evicting=%" PRId64, job->name, entry->size, from, to, ds->tiers[from].used, ds->tiers[from].reserved, ds->tiers[from].evicting);
+	return VINE_CHECKPOINT_BUSY;
+}
+
+/* Release a finished displacement and return its reservation. An entry that still refers to the job has its data in
+ * the lower tier now, and its old copy in a lower tier is queued for deletion there, or it stays in its tier when the
+ * copy failed, and may be chosen again. An entry removed during the copy is gone with its link, and a copy that was
+ * completed for it is deleted. */
+static void finish_displace(struct vine_manager_data_service *ds, struct transfer_job *job)
+{
+	struct vault_tier *from = &ds->tiers[job->from];
+	struct vault_tier *to = &ds->tiers[job->tier];
+	ds->displacements--;
+	from->displacing--;
+	to->reserved -= job->reserved;
+	struct vault_entry *entry = job->removed ? NULL : hash_table_lookup(ds->vault_table, job->name);
+	int live = entry && entry->displace == job;
+	/* A copy that failed while its entry stayed is tried again with the next file that needs room, so each such
+	 * failure counts against a tier, whatever failed, and a copy that can never succeed ends them: against the tier
+	 * it could not read, or else the tier it wrote. */
+	if (job->success) {
+		tier_count_result(ds, job->tier, 1);
+		tier_count_result(ds, job->from, 1);
+	} else if (job->source_failed && job->from > 0) {
+		tier_count_result(ds, job->from, 0);
+	} else if (job->tier_error || live) {
+		tier_count_result(ds, job->tier, 0);
+	}
+	if (!live) {
+		if (job->success) {
+			queue_removal(&to->removals, job->lower_path, job->received);
+			job->lower_path = NULL;
+		}
+		debug(D_VINE, "vault entry %s: displacement cancelled", job->name);
+		return;
+	}
+	entry->displace = NULL;
+	from->evicting -= entry->size;
+	if (job->success) {
+		char *old = entry->lower_path;
+		entry_enter_tier(ds, entry, job->tier, job->lower_path);
+		job->lower_path = NULL;
+		if (old) {
+			queue_removal(&from->removals, old, entry->size);
+		}
+		from->displaced_entries++;
+		from->displaced_bytes += entry->size;
+		displaceable_offer(ds, entry);
+		debug(D_VINE, "vault entry %s: displaced from tier %d to tier %d used=%" PRId64 " reserved=%" PRId64 " evicting=%" PRId64 " tier_used=%" PRId64, job->name, job->from, job->tier, from->used, from->reserved, from->evicting, to->used);
+	} else {
+		from->displacements_failed++;
+		displaceable_push(ds, entry);
+		debug(D_VINE, "vault entry %s: could not be displaced from tier %d to tier %d, so it stays", job->name, job->from, job->tier);
+	}
+}
+
 /* Release a finished receive: return its reservation, publish its file, and report the result.
  * Success means the file was renamed into the vault before any cancellation, or that the data of an inline reply is
  * held in memory. A removed receive, whose name vault removal already freed, never publishes. */
@@ -944,6 +1503,9 @@ static void finish_receive(struct vine_manager *manager, struct transfer_job *jo
 			published = 0;
 		}
 	}
+	if (job->tier > 0 && (job->success || job->tier_error)) {
+		tier_count_result(ds, job->tier, job->success);
+	}
 	if (published) {
 		manager->stats->bytes_checkpointed += job->received;
 		struct vault_entry *entry = vault_insert(ds, job->file, job->received, job->data != NULL || held);
@@ -955,8 +1517,24 @@ static void finish_receive(struct vine_manager *manager, struct transfer_job *jo
 			held = NULL;
 			memory_list_push(ds, entry);
 			ds->memory_used += entry->size;
+			ds->memory_entries++;
 			in_memory = 1;
 		}
+		if (entry && job->lower_path) {
+			entry_enter_tier(ds, entry, job->tier, job->lower_path);
+			job->lower_path = NULL;
+		}
+		if (entry) {
+			/* A large regular file may leave its tier for a lower one later. Without lower tiers no entry is queued,
+			 * so the vault does no work for them. */
+			entry->regular = job->regular;
+			displaceable_offer(ds, entry);
+		}
+	}
+	if (job->success && job->lower_path) {
+		/* The data reached the lower tier, and its entry was removed before it was indexed. */
+		queue_removal(&ds->tiers[job->tier].removals, job->lower_path, job->received);
+		job->lower_path = NULL;
 	}
 	link_writer_shared_release(held);
 	/* A receive withdrawn by vault removal, such as the pruning of its file, is cancelled, not failed. */
@@ -989,6 +1567,8 @@ void vine_manager_data_service_handle(struct vine_manager *manager)
 		job_untrack(ds, job);
 		if (job->spill) {
 			finish_spill(ds, job);
+		} else if (job->displace) {
+			finish_displace(ds, job);
 		} else if (job->file) {
 			finish_receive(manager, job);
 		}
@@ -1350,7 +1930,11 @@ vine_manager_checkpoint_result_t vine_manager_data_service_checkpoint(struct vin
 	if (inline_receive ? ds->inline_flight + counted > VINE_DATA_INLINE_FLIGHT : slots_in_use(ds, 1) >= VINE_DATA_RECEIVE_SLOTS) {
 		return VINE_CHECKPOINT_BUSY;
 	}
-	if (ds->vault_limit > 0 && ds->vault_used + ds->vault_reserved + size > ds->vault_limit) {
+	/* The vault limit bounds what memory and the vault directory hold and reserve. A file beyond it is refused, or,
+	 * while a lower tier takes checkpoints, placed in one or given room by a displacement. */
+	int over = !tier_has_room(&ds->tiers[0], size);
+	int beyond = over && tier_below(ds, 0) > 0;
+	if (over && !beyond) {
 		return VINE_CHECKPOINT_FULL;
 	}
 	int busy;
@@ -1360,6 +1944,15 @@ vine_manager_checkpoint_result_t vine_manager_data_service_checkpoint(struct vin
 	}
 	if (!worker || strlen(file->cached_name) >= VINE_DATA_LINE_MAX / 3) {
 		return VINE_CHECKPOINT_NO_SOURCE;
+	}
+	/* The tier is planned here, where the size is known and a source exists, before the get is sent. */
+	int tier = 0;
+	if (beyond) {
+		vine_manager_checkpoint_result_t refused;
+		tier = tier_place(ds, 0, size, inline_receive, &refused);
+		if (tier < 0) {
+			return refused;
+		}
 	}
 	job = calloc(1, sizeof(*job));
 	if (!job) {
@@ -1374,6 +1967,14 @@ vine_manager_checkpoint_result_t vine_manager_data_service_checkpoint(struct vin
 	if (!job->name || (!inline_receive && !job_set_connection(ds, job, worker))) {
 		job_delete(job);
 		return VINE_CHECKPOINT_BUSY;
+	}
+	job->tier = tier;
+	if (tier > 0) {
+		job->lower_path = tier_next_path(ds, tier);
+		if (!job->lower_path) {
+			job_delete(job);
+			return VINE_CHECKPOINT_BUSY;
+		}
 	}
 	job->reserved = size;
 	job->complete = complete;
@@ -1395,12 +1996,13 @@ vine_manager_checkpoint_result_t vine_manager_data_service_checkpoint(struct vin
 	if (!job_submit(manager, job)) {
 		return VINE_CHECKPOINT_BUSY;
 	}
-	ds->vault_reserved += size;
+	ds->tiers[tier].reserved += size;
 	if (file->checkpoint_deferred) {
 		debug(D_VINE, "checkpoint of %s waited %.3f s for the transfers to workers of the hosts that hold it", file->cached_name, (timestamp_get() - file->checkpoint_deferred) / 1000000.0);
 		file->checkpoint_deferred = 0;
 	}
-	debug(D_VINE, "checkpoint started: %s from %s:%d size=%" PRId64 " connect_back=%d inline=%d vault_used=%" PRId64 " vault_reserved=%" PRId64 " vault_limit=%" PRId64, file->cached_name, worker->transfer_host, worker->transfer_port, size, worker->transfer_connect_back, inline_receive, ds->vault_used, ds->vault_reserved, ds->vault_limit);
+	char tier_line[VINE_DATA_TIER_MAX];
+	debug(D_VINE, "checkpoint started: %s from %s:%d size=%" PRId64 " connect_back=%d inline=%d vault_used=%" PRId64 " vault_reserved=%" PRId64 " vault_limit=%" PRId64 "%s", file->cached_name, worker->transfer_host, worker->transfer_port, size, worker->transfer_connect_back, inline_receive, ds->tiers[0].used, ds->tiers[0].reserved, ds->tiers[0].limit, tier_text(ds, tier, tier_line));
 	if (inline_receive) {
 		send_inline_request(manager, job, worker);
 	} else {
@@ -1409,37 +2011,49 @@ vine_manager_checkpoint_result_t vine_manager_data_service_checkpoint(struct vin
 	return VINE_CHECKPOINT_ADMITTED;
 }
 
-/* Delete the entries that vault removal renamed, one after another, on one executor. */
+/* Delete the items of one removal queue, one after another, on one executor. */
 static void delete_removed_entries(void *argument)
 {
-	struct vine_manager_data_service *ds = argument;
+	struct removal_queue *queue = argument;
+	struct vine_manager_data_service *ds = queue->owner;
 	pthread_mutex_lock(&ds->lock);
-	char *path;
-	while ((path = list_pop_head(ds->removals))) {
+	struct removal *item;
+	while (!(queue->stops && ds->stopping) && (item = list_pop_head(queue->items))) {
 		pthread_mutex_unlock(&ds->lock);
-		unlink_recursive(path);
-		free(path);
+		unlink_recursive(item->path);
 		pthread_mutex_lock(&ds->lock);
+		queue->count--;
+		queue->bytes -= item->bytes;
+		free(item->path);
+		free(item);
 	}
-	ds->removing = 0;
+	queue->running = 0;
 	pthread_mutex_unlock(&ds->lock);
 }
 
 /* Delete a path, which the queue takes, on one executor after the paths queued before it, off the Manager thread. A path
- * that no executor takes is inside the vault, which is deleted when the service ends. */
-static void queue_removal(struct vine_manager_data_service *ds, char *path)
+ * that no executor takes is inside the vault or the run directory of a lower tier, which are deleted when the
+ * service ends. The Manager thread only queues the path, and never touches the file system for it. */
+static void queue_removal(struct removal_queue *queue, char *path, int64_t bytes)
 {
-	if (!path) {
+	struct vine_manager_data_service *ds = queue->owner;
+	struct removal *item = path ? malloc(sizeof(*item)) : NULL;
+	if (!item) {
+		free(path);
 		return;
 	}
+	item->path = path;
+	item->bytes = bytes;
 	pthread_mutex_lock(&ds->lock);
-	list_push_tail(ds->removals, path);
-	int start = !ds->removing;
-	ds->removing = 1;
+	list_push_tail(queue->items, item);
+	queue->count++;
+	queue->bytes += bytes;
+	int start = !queue->running;
+	queue->running = 1;
 	pthread_mutex_unlock(&ds->lock);
-	if (start && !thread_pool_submit(ds->threads, delete_removed_entries, ds)) {
+	if (start && !thread_pool_submit(ds->threads, delete_removed_entries, queue)) {
 		pthread_mutex_lock(&ds->lock);
-		ds->removing = 0;
+		queue->running = 0;
 		pthread_mutex_unlock(&ds->lock);
 	}
 }
@@ -1448,7 +2062,7 @@ static void queue_removal(struct vine_manager_data_service *ds, char *path)
  * takes, so the name is free for a new entry at once, and an executor deletes it. The Manager thread never unlinks an
  * item itself: unlink() of a file waits for the pages of the file that the kernel is writing to disk, which a file
  * received moments ago often has, and a directory may hold many entries. The rename changes only the directory. */
-static void remove_entry_path(struct vine_manager_data_service *ds, const char *path)
+static void remove_entry_path(struct vine_manager_data_service *ds, const char *path, int64_t bytes)
 {
 	char *removed = string_format("%s.removed.%" PRIu64, path, ds->next_removal++);
 	if (!removed) {
@@ -1461,7 +2075,7 @@ static void remove_entry_path(struct vine_manager_data_service *ds, const char *
 		free(removed);
 		return;
 	}
-	queue_removal(ds, removed);
+	queue_removal(&ds->tiers[0].removals, removed, bytes);
 }
 
 void vine_manager_data_service_vault_remove(struct vine_manager_data_service *ds, struct vine_file *file)
@@ -1499,14 +2113,34 @@ void vine_manager_data_service_vault_remove(struct vine_manager_data_service *ds
 		debug(D_NOTICE, "could not read vault entry %s for the sends that wait for it", file->cached_name);
 	}
 	if ((held && (!held->data || held->spill)) || retrieving) {
+		/* The name in the vault directory is the data itself, or a link to it in a lower tier, which frees no bytes. */
 		char *path = string_format("%s/%s", ds->vault_directory, file->cached_name);
-		remove_entry_path(ds, path);
+		remove_entry_path(ds, path, held && !held->data && held->tier == 0 ? held->size : 0);
 		free(path);
 	}
 	if (held) {
+		struct vault_tier *tier = &ds->tiers[held->tier];
 		memory_release(ds, held, NULL);
-		ds->vault_used -= MIN(ds->vault_used, held->size);
+		if (held->displace) {
+			/* The copy was cancelled above, and its job deletes whatever it wrote. */
+			held->displace = NULL;
+			tier->evicting -= held->size;
+		}
+		if (held->lower_path) {
+			/* The data in a lower tier is deleted by the executor of that tier, after the entries queued before it, so
+			 * the Manager thread and the deletions in other tiers never wait for the file system of this one. */
+			queue_removal(&tier->removals, held->lower_path, held->size);
+			held->lower_path = NULL;
+			tier->entries--;
+		}
+		tier->used -= MIN(tier->used, held->size);
+		int queued = held->queued;
+		int index = held->tier;
 		vault_entry_delete(held);
+		if (queued) {
+			tier->stale++;
+			displaceable_compact(ds, index);
+		}
 	}
 }
 
@@ -1614,7 +2248,7 @@ char *vine_manager_data_service_vault_path(struct vine_manager *manager, struct 
 void vine_manager_data_service_vault_set_limit(struct vine_manager_data_service *ds, int64_t bytes)
 {
 	if (ds) {
-		ds->vault_limit = MAX(0, bytes);
+		ds->tiers[0].limit = MAX(0, bytes);
 	}
 }
 
@@ -1628,5 +2262,106 @@ void vine_manager_data_service_vault_set_memory_limit(struct vine_manager_data_s
 
 int64_t vine_manager_data_service_vault_get_usage(struct vine_manager_data_service *ds)
 {
-	return ds ? ds->vault_used + ds->vault_reserved : 0;
+	return ds ? ds->tiers[0].used + ds->tiers[0].reserved : 0;
+}
+
+int vine_manager_data_service_vault_add_tier(struct vine_manager_data_service *ds, const char *path, int64_t limit)
+{
+	if (!ds || !path || limit < 0) {
+		errno = EINVAL;
+		return 0;
+	}
+	if (ds->tier_count >= VINE_DATA_TIERS_MAX) {
+		errno = ENOSPC;
+		return 0;
+	}
+	/* A tier below an unlimited one would never be reached. */
+	int last = ds->tier_count - 1;
+	if (last > 0 && ds->tiers[last].limit <= 0) {
+		errno = EINVAL;
+		return 0;
+	}
+	/* Links in the vault directory name the files, so the path must not depend on the working directory. */
+	char *resolved = realpath(path, NULL);
+	if (!resolved) {
+		return 0;
+	}
+	char *run = string_format("%s/vine-vault-XXXXXX", resolved);
+	free(resolved);
+	if (!run || !mkdtemp(run)) {
+		int saved_errno = run ? errno : ENOMEM;
+		free(run);
+		errno = saved_errno;
+		return 0;
+	}
+	/* A shared file system may bound the writes into one directory, so files spread over subdirectories. */
+	for (int i = 0; i < 256; i++) {
+		char *subdirectory = string_format("%s/%02x", run, i);
+		int made = subdirectory && mkdir(subdirectory, 0700) == 0;
+		int saved_errno = subdirectory ? errno : ENOMEM;
+		free(subdirectory);
+		if (!made) {
+			unlink_recursive(run);
+			free(run);
+			errno = saved_errno;
+			return 0;
+		}
+	}
+	struct vault_tier *tier = &ds->tiers[ds->tier_count];
+	memset(tier, 0, sizeof(*tier));
+	tier->displaceable = priority_queue_create(0);
+	tier->removals.owner = ds;
+	tier->removals.items = list_create();
+	tier->removals.stops = 1;
+	if (!tier->displaceable || !tier->removals.items) {
+		priority_queue_delete(tier->displaceable);
+		removal_queue_clear(&tier->removals);
+		unlink_recursive(run);
+		free(run);
+		errno = ENOMEM;
+		return 0;
+	}
+	tier->directory = run;
+	tier->limit = limit;
+	debug(D_VINE, "vault: tier %d in %s, limit %" PRId64 " bytes", ds->tier_count, run, limit);
+	ds->tier_count++;
+	return 1;
+}
+
+int vine_manager_data_service_vault_tiers(struct vine_manager_data_service *ds)
+{
+	return ds ? ds->tier_count : 0;
+}
+
+int vine_manager_data_service_vault_get_tier_stats(struct vine_manager_data_service *ds, int tier, struct vine_manager_data_service_tier_stats *stats)
+{
+	memset(stats, 0, sizeof(*stats));
+	if (!ds || tier < 0 || tier >= ds->tier_count) {
+		return 0;
+	}
+	struct vault_tier *t = &ds->tiers[tier];
+	stats->limit = t->limit;
+	stats->bytes = t->used;
+	stats->reserved = t->reserved;
+	stats->evicting = t->evicting;
+	stats->state = t->disabled ? -1 : 1;
+	if (tier == 0) {
+		stats->entries = hash_table_size(ds->vault_table);
+		for (int k = 1; k < ds->tier_count; k++) {
+			stats->entries -= ds->tiers[k].entries;
+		}
+		stats->memory_bytes = ds->memory_used;
+		stats->memory_entries = ds->memory_entries;
+	} else {
+		stats->entries = t->entries;
+	}
+	stats->displacing = t->displacing;
+	stats->displaced_entries = t->displaced_entries;
+	stats->displaced_bytes = t->displaced_bytes;
+	stats->displacements_failed = t->displacements_failed;
+	pthread_mutex_lock(&ds->lock);
+	stats->removal_entries = t->removals.count;
+	stats->removal_bytes = t->removals.bytes;
+	pthread_mutex_unlock(&ds->lock);
+	return 1;
 }

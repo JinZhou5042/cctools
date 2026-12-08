@@ -5267,6 +5267,15 @@ int vine_data_port(struct vine_manager *q)
 	return q ? vine_manager_data_service_port(q->ds) : 0;
 }
 
+int vine_add_vault_tier(struct vine_manager *q, const char *path, int64_t limit_bytes)
+{
+	if (!q) {
+		errno = EINVAL;
+		return 0;
+	}
+	return vine_manager_data_service_vault_add_tier(q->ds, path, limit_bytes);
+}
+
 void vine_set_scheduler(struct vine_manager *q, vine_schedule_t algorithm)
 {
 	q->worker_selection_algorithm = algorithm;
