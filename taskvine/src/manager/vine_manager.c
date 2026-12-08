@@ -688,16 +688,27 @@ static vine_result_code_t get_completion_result(struct vine_manager *q, struct v
 		debug(D_VINE, "Task %d library %s failed", t->task_id, t->provides_library);
 		struct vine_task *original = hash_table_lookup(q->library_templates, t->provides_library);
 		if (original) {
-			original->library_failed_count++;
+			/* The template retires after max_library_retries instances in a row fail to start. An instance that
+			 * completed a function call had started, so its death, such as a kill during a long run, starts the count
+			 * again instead of adding to it. */
+			if (t->library_ran_function) {
+				original->library_failed_count = 0;
+			} else {
+				original->library_failed_count++;
+			}
 			original->time_when_last_failure = timestamp_get();
 		}
-		debug(D_VINE | D_NOTICE, "Library %s failed on worker %s (%s)", t->provides_library, w->hostname, w->addrport);
 		if (q->watch_library_logfiles) {
-			debug(D_VINE | D_NOTICE, ", check the library log file %s\n", t->library_log_path);
+			debug(D_VINE | D_NOTICE, "Library %s failed on worker %s (%s), check the library log file %s", t->provides_library, w->hostname, w->addrport, t->library_log_path);
 		} else {
-			debug(D_VINE | D_NOTICE, ", enable watch-library-logfiles for debug\n");
+			debug(D_VINE | D_NOTICE, "Library %s failed on worker %s (%s), enable watch-library-logfiles for debug", t->provides_library, w->hostname, w->addrport);
 		}
 	} else {
+		/* A function call that completed, whatever its result, shows that its library instance started. */
+		if (t->needs_library && t->library_task) {
+			t->library_task->library_ran_function = 1;
+		}
+
 		/* Update task stats for this completion. */
 		observed_execution_time = timestamp_get() - t->time_when_commit_end;
 
@@ -3398,8 +3409,13 @@ static void reap_task_from_worker(struct vine_manager *q, struct vine_worker_inf
 	/* if t is a function task, t->library_task should not be invalidated, and we decrement the reference count of the library task.
 	 * if t->library_task is NULL or it had been released before, then something is going wrong. */
 	if (t->needs_library && t->library_task) {
-		t->library_task->function_slots_inuse = MAX(0, t->library_task->function_slots_inuse - 1);
-		vine_task_delete(t->library_task);
+		struct vine_task *library = t->library_task;
+		library->function_slots_inuse = MAX(0, library->function_slots_inuse - 1);
+		/* The last function of an instance whose library was removed ends the instance. */
+		if (library->library_retired && library->function_slots_inuse == 0 && library->worker) {
+			vine_cancel_by_task_id(q, library->task_id);
+		}
+		vine_task_delete(library);
 		t->library_task = NULL;
 	}
 
@@ -5089,6 +5105,13 @@ struct vine_task *send_library_to_worker(struct vine_manager *q, struct vine_wor
 		return t;
 	} else {
 		/* if failure, tasks was handled by handle_failure(...) according to result. */
+		if (result == VINE_APP_FAILURE) {
+			/* The instance could not be sent because of the library itself, such as an input file that no longer
+			 * exists. That is a failure to start: it counts toward max_library_retries and waits for the transient
+			 * error interval, so the template is not sent again at once by every scheduling attempt. */
+			original->library_failed_count++;
+			original->time_when_last_failure = timestamp_get();
+		}
 		return 0;
 	}
 }
@@ -5103,10 +5126,12 @@ void vine_manager_install_library(struct vine_manager *q, struct vine_task *t, c
 	t->time_when_submitted = timestamp_get();
 }
 
+/* End every instance of a library and delete its template. An idle instance is cancelled at once. A busy one is
+ * retired: it takes no new function calls and is cancelled when its last call ends, so running calls complete. Idle
+ * instances are collected before any is cancelled, because a task state change can iterate the worker table, for
+ * example to write the performance log, and that would break an iteration in progress. */
 void vine_manager_remove_library(struct vine_manager *q, const char *name)
 {
-	/* Cancelling a task can iterate the worker table, for example to write the performance log, so the instances
-	 * are collected before any is cancelled. */
 	struct list *instances = list_create();
 	char *worker_key;
 	struct vine_worker_info *w;
@@ -5118,7 +5143,13 @@ void vine_manager_remove_library(struct vine_manager *q, const char *name)
 		struct vine_task *library;
 		ITABLE_ITERATE(w->current_libraries, task_id, library)
 		{
-			if (!strcmp(library->provides_library, name)) {
+			if (strcmp(library->provides_library, name)) {
+				continue;
+			}
+			if (library->function_slots_inuse > 0) {
+				/* A busy instance finishes its running functions and ends with the last one. */
+				library->library_retired = 1;
+			} else {
 				list_push_tail(instances, library);
 			}
 		}
