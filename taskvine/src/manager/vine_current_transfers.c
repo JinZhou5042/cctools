@@ -10,6 +10,7 @@ See the file COPYING for details.
 #include "vine_file_replica_table.h"
 #include "vine_blocklist.h"
 #include "vine_manager.h"
+#include "vine_schedule.h"
 #include "xxmalloc.h"
 
 #include <string.h>
@@ -170,6 +171,20 @@ int vine_current_transfers_remove_success(struct vine_manager *q, const char *id
 static void remove_pair(struct vine_manager *q, struct vine_transfer_pair *p)
 {
 	update_url_count(q, p->source_url, -1);
+	/* A source that leaves its limit of transfers, or now has room for the smallest file it refused for its bytes in
+	 * flight, can serve another one, so ready tasks that wait for one of its files may run. Other ends of transfers
+	 * change nothing for them. */
+	if (p->source_worker) {
+		struct vine_worker_info *w = p->source_worker;
+		int64_t remaining = w->outgoing_xfer_bytes - p->bytes;
+		int64_t refused = w->outgoing_refused_bytes;
+		if (w->outgoing_xfer_counter == q->worker_source_max_transfers || (refused >= 0 && (remaining == 0 || remaining + refused <= VINE_WORKER_SOURCE_MAX_BYTES))) {
+			w->outgoing_refused_bytes = -1;
+			vine_schedule_wake_worker(q, w);
+		}
+	} else if (p->source_url && vine_current_transfers_url_in_use(q, p->source_url) == q->file_source_max_transfers - 1) {
+		vine_schedule_wake_file(q, p->source_url);
+	}
 	vine_transfer_pair_delete(p);
 }
 
@@ -247,7 +262,13 @@ int vine_current_transfers_source_has_room(struct vine_manager *q, struct vine_w
 	}
 	/* A size that is not known counts as none, so the count alone limits such a file. */
 	size = MAX(size, 0);
-	return w->outgoing_xfer_bytes == 0 || w->outgoing_xfer_bytes + size <= VINE_WORKER_SOURCE_MAX_BYTES;
+	if (w->outgoing_xfer_bytes == 0 || w->outgoing_xfer_bytes + size <= VINE_WORKER_SOURCE_MAX_BYTES) {
+		return 1;
+	}
+	if (w->outgoing_refused_bytes < 0 || size < w->outgoing_refused_bytes) {
+		w->outgoing_refused_bytes = size;
+	}
+	return 0;
 }
 
 int vine_current_transfers_set_failure(struct vine_manager *q, char *id, const char *cachename)

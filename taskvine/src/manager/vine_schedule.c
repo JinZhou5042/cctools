@@ -11,6 +11,7 @@ See the file COPYING for details.
 #include "vine_file_replica.h"
 #include "vine_file_replica_table.h"
 #include "vine_mount.h"
+#include "vine_temp.h"
 
 #include "debug.h"
 #include "hash_table.h"
@@ -272,6 +273,220 @@ int vine_schedule_any_worker_accepts_tasks(struct vine_manager *q)
 	return accepts;
 }
 
+/* Return true if the input exists but cannot be transferred to a worker that lacks it now, so only the workers that
+ * hold it can run a task that reads it. A temporary file that exists nowhere is not such an input, because a full
+ * check of the task must start its recovery. */
+static int input_held_without_source(struct vine_manager *q, struct vine_file *f)
+{
+	if (vine_manager_transfer_source_available(q, f)) {
+		return 0;
+	}
+	return f->type != VINE_TEMP || vine_temp_exists_somewhere(q, f);
+}
+
+/* Return true if no worker that holds file f can take a task now: none has room, or, when other is given, none also
+ * holds other. */
+static int input_holders_cannot_run(struct vine_manager *q, struct vine_file *f, struct vine_file *other)
+{
+	struct set *holders = hash_table_lookup(q->file_worker_table, f->cached_name);
+	if (!holders) {
+		return 1;
+	}
+	struct vine_worker_info *w;
+	int iteration;
+	SET_ITERATE(holders, iteration, w)
+	{
+		if (other ? hash_table_lookup(w->current_files, other->cached_name) != NULL : check_worker_accepts_tasks(q, w)) {
+			return 0;
+		}
+	}
+	return 1;
+}
+
+/* Return true if input f, recorded as blocking, keeps a task from every worker on its own: it is held without a transfer
+ * source and no holder has room. The answer is computed once per dispatch pass and blocking serial of the file, so the
+ * tasks that wait for the same input share one check. */
+static int input_blocks_alone(struct vine_manager *q, struct vine_file *f, int *held)
+{
+	if (f->blocked_memo_pass != q->blocked_pass || f->blocked_memo_serial != f->blocked_serial) {
+		f->blocked_memo_pass = q->blocked_pass;
+		f->blocked_memo_serial = f->blocked_serial;
+		f->blocked_memo_held = input_held_without_source(q, f);
+		f->blocked_memo_alone = f->blocked_memo_held && input_holders_cannot_run(q, f, NULL);
+	}
+	*held = f->blocked_memo_held;
+	return f->blocked_memo_alone;
+}
+
+/* Return true if the inputs that kept this ready task from every worker at its last scheduling attempt still keep it
+ * from every worker. An input without a transfer source can reach no worker that lacks it, so the task cannot run
+ * when no holder of such an input has room, or when no worker holds both recorded inputs. The check costs one lookup
+ * per holder of the recorded inputs instead of a pass over all inputs and workers. */
+static int blocking_inputs_still_block(struct vine_manager *q, struct vine_task *t)
+{
+	struct vine_file *first = t->blocking_inputs[0];
+	struct vine_file *second = t->blocking_inputs[1];
+
+	int first_held = 0;
+	int second_held = 0;
+	if (input_blocks_alone(q, first, &first_held)) {
+		return 1;
+	}
+	if (second && input_blocks_alone(q, second, &second_held)) {
+		return 1;
+	}
+	return first_held && second_held && input_holders_cannot_run(q, first, second);
+}
+
+/* Register blocking input f with the events that can change whether it blocks, once per blocking serial: the file's
+ * own events find it by name, a transfer from its URL source by that URL (blocked_sources), and the events of each of
+ * its holders through the holder's set of blocking files. Each entry holds a reference to the file. */
+static int register_blocking_input(struct vine_manager *q, struct vine_file *f)
+{
+	if (f->blocked_registered == f->blocked_serial + 1) {
+		return 1;
+	}
+	if (f->type == VINE_URL && f->source) {
+		struct set *files = hash_table_lookup(q->blocked_sources, f->source);
+		if (!files) {
+			files = set_create(0);
+			if (!files) {
+				return 0;
+			}
+			hash_table_insert(q->blocked_sources, f->source, files);
+		}
+		if (!set_lookup(files, f) && set_insert(files, f)) {
+			vine_file_addref(f);
+		}
+	}
+	struct set *holders = hash_table_lookup(q->file_worker_table, f->cached_name);
+	if (holders) {
+		struct vine_worker_info *w;
+		int iteration;
+		SET_ITERATE(holders, iteration, w)
+		{
+			if (!w->blocked_files) {
+				w->blocked_files = set_create(0);
+				if (!w->blocked_files) {
+					return 0;
+				}
+			}
+			if (!set_lookup(w->blocked_files, f) && set_insert(w->blocked_files, f)) {
+				vine_file_addref(f);
+			}
+		}
+	}
+	f->blocked_registered = f->blocked_serial + 1;
+	q->blocked_files_registered++;
+	return 1;
+}
+
+int vine_schedule_task_waits(struct vine_manager *q, struct vine_task *t)
+{
+	struct vine_file *first = t->blocking_inputs[0];
+	struct vine_file *second = t->blocking_inputs[1];
+	return q->peer_transfers_enabled && first && t->blocked_epoch == q->blocked_epoch && first->blocked_serial == t->blocked_serials[0] && (!second || second->blocked_serial == t->blocked_serials[1]);
+}
+
+int vine_schedule_task_is_blocked(struct vine_manager *q, struct vine_task *t)
+{
+	if (!t->blocking_inputs[0] || !q->peer_transfers_enabled) {
+		return 0;
+	}
+	if (vine_schedule_task_waits(q, t)) {
+		return 1;
+	}
+	t->blocked_epoch = 0;
+	if (!blocking_inputs_still_block(q, t)) {
+		return 0;
+	}
+
+	/* The answer can change only on an event of the recorded inputs or of their holders, so the task waits for one.
+	 * A task whose inputs cannot be registered for every such event is checked again in the next pass. */
+	for (int i = 0; i < 2; i++) {
+		struct vine_file *f = t->blocking_inputs[i];
+		if (f && !register_blocking_input(q, f)) {
+			return 1;
+		}
+		t->blocked_serials[i] = f ? f->blocked_serial : 0;
+	}
+	t->blocked_epoch = q->blocked_epoch;
+	return 1;
+}
+
+/* Advance the blocking serial of file f, which ends the wait of the tasks blocked by it. Only a file registered at its
+ * current serial can have tasks that wait for it, so only its wake counts as an event for the dispatch pass. */
+static void wake_one_file(struct vine_manager *q, struct vine_file *f)
+{
+	if (f->blocked_registered == f->blocked_serial + 1) {
+		q->schedule_wakes++;
+		if (q->blocked_files_registered > 0) {
+			q->blocked_files_registered--;
+		}
+	}
+	f->blocked_serial++;
+}
+
+/* Advance the blocking serial of each file in files and empty the set, dropping its references. */
+static void wake_files(struct vine_manager *q, struct set *files)
+{
+	struct vine_file *f;
+	while ((f = set_pop(files))) {
+		wake_one_file(q, f);
+		vine_file_delete(f);
+	}
+}
+
+void vine_schedule_wake_file(struct vine_manager *q, const char *key)
+{
+	if (!key) {
+		return;
+	}
+	/* Only a file registered at its current serial has tasks that wait for its next event: a task records the serial
+	 * of each input it finds blocking, and registers the input at that serial. While no file is registered, which is
+	 * the common case, the event needs no lookup of the file. A registered file that is freed before its next event
+	 * stays counted, which costs only lookups. */
+	if (q->blocked_files_registered > 0) {
+		struct vine_file *f = hash_table_lookup(q->file_table, key);
+		if (f) {
+			wake_one_file(q, f);
+		}
+	}
+	if (q->blocked_sources && hash_table_size(q->blocked_sources) > 0) {
+		struct set *files = hash_table_remove(q->blocked_sources, key);
+		if (files) {
+			wake_files(q, files);
+			set_delete(files);
+		}
+	}
+}
+
+void vine_schedule_wake_worker(struct vine_manager *q, struct vine_worker_info *w)
+{
+	if (w->blocked_files) {
+		wake_files(q, w->blocked_files);
+	}
+}
+
+void vine_schedule_wake_all(struct vine_manager *q)
+{
+	q->blocked_epoch++;
+	q->schedule_wakes++;
+}
+
+void vine_schedule_delete_blocked_sources(struct vine_manager *q)
+{
+	char *source;
+	struct set *files;
+	HASH_TABLE_ITERATE(q->blocked_sources, source, files)
+	{
+		wake_files(q, files);
+	}
+	hash_table_clear(q->blocked_sources, (void *)set_delete);
+	hash_table_delete(q->blocked_sources);
+	q->blocked_sources = NULL;
+}
+
 /* Check if this task is compatible with this given worker by considering
  * resources availability, features, blocklist, and all other relevant factors.
  * Used by all scheduling methods for basic compatibility.
@@ -438,6 +653,8 @@ static void capacity_index_unlink(struct vine_manager *q, struct vine_worker_inf
 
 void vine_schedule_capacity_index_remove(struct vine_manager *q, struct vine_worker_info *w)
 {
+	/* A holder that leaves may leave a file without a replica, whose readers must then start its recovery. */
+	vine_schedule_wake_worker(q, w);
 	if (!w->schedule_serial) {
 		return;
 	}
@@ -447,6 +664,11 @@ void vine_schedule_capacity_index_remove(struct vine_manager *q, struct vine_wor
 
 void vine_schedule_capacity_index_update(struct vine_manager *q, struct vine_worker_info *w)
 {
+	/* Each change of the worker's room for a task is followed by an update, also one that keeps its place. A worker
+	 * with room may let a ready task that waits for one of its files run. */
+	if (w->blocked_files && set_size(w->blocked_files) > 0 && check_worker_accepts_tasks(q, w)) {
+		vine_schedule_wake_worker(q, w);
+	}
 	if (!w->schedule_serial) {
 		return;
 	}
@@ -471,7 +693,7 @@ void vine_schedule_capacity_index_update_all(struct vine_manager *q)
 
 /* Return true if a worker of worker_table is a candidate for the task before the full check of
  * check_worker_against_task(). The inputs of the task were counted in the worker's scratch space under stamp. */
-static int worker_is_candidate(struct vine_manager *q, struct vine_worker_info *w, uint64_t stamp, int64_t input_size)
+static int worker_is_candidate(struct vine_manager *q, struct vine_worker_info *w, uint64_t stamp, struct vine_file *unsourced, int64_t input_size)
 {
 	/* briefly skip uninitialized workers, more detailed checks are performed in @check_worker_against_task */
 	if (!w || !w->resources || w->type != VINE_WORKER_TYPE_WORKER || w->draining) {
@@ -488,6 +710,11 @@ static int worker_is_candidate(struct vine_manager *q, struct vine_worker_info *
 				return 0;
 			}
 		}
+	}
+
+	/* skip this worker if it lacks an input that has no transfer source now */
+	if (unsourced && (w->schedule_stamp != stamp || !w->schedule_holds_unsourced)) {
+		return 0;
 	}
 
 	/* skip this worker if the available cache space drops below 0 after the task is dispatched */
@@ -542,7 +769,7 @@ static struct vine_worker_info *next_capacity_candidate(struct vine_manager *q, 
 	struct vine_worker_info *w;
 	while (skip_list_get(cur, (void **)&w)) {
 		skip_list_next(cur);
-		if (w->schedule_stamp != stamp && worker_is_candidate(q, w, stamp, input_size)) {
+		if (w->schedule_stamp != stamp && worker_is_candidate(q, w, stamp, NULL, input_size)) {
 			return w;
 		}
 	}
@@ -553,8 +780,9 @@ static struct vine_worker_info *next_capacity_candidate(struct vine_manager *q, 
  * holds no input of the task has priority free_capacity_priority(), the order of the capacity index, so only the
  * holders are ranked here, with their cached bytes, and the two orders are merged. Workers are thus tried in the same
  * order as a ranking of every worker, at a cost of O(holders) plus O(log W) per worker tried instead of O(W). A holder
- * may have left worker_table while it is pending removal, which its serial of zero shows. */
-static struct vine_worker_info *find_worker_by_files(struct vine_manager *q, struct vine_task *t, struct list *holders, uint64_t stamp, int64_t input_size)
+ * may have left worker_table while it is pending removal, which its serial of zero shows. When an input has no transfer
+ * source now, only the holders of that input are candidates. */
+static struct vine_worker_info *find_worker_by_files(struct vine_manager *q, struct vine_task *t, struct list *holders, uint64_t stamp, struct vine_file *unsourced, int64_t input_size)
 {
 	/* The queue ranks only holders, so it is created for them when the first one is a candidate. A task whose inputs no
 	 * worker holds then allocates none. */
@@ -562,7 +790,7 @@ static struct vine_worker_info *find_worker_by_files(struct vine_manager *q, str
 	struct vine_worker_info *w;
 	LIST_ITERATE(holders, w)
 	{
-		if (w->schedule_serial && worker_is_candidate(q, w, stamp, input_size)) {
+		if (w->schedule_serial && worker_is_candidate(q, w, stamp, unsourced, input_size)) {
 			if (!ranked) {
 				ranked = priority_queue_create(list_size(holders));
 				if (!ranked) {
@@ -573,15 +801,20 @@ static struct vine_worker_info *find_worker_by_files(struct vine_manager *q, str
 		}
 	}
 
-	struct skip_list_cursor *cur = skip_list_cursor_create(q->workers_by_capacity);
-	if (!cur) {
-		if (ranked) {
-			priority_queue_delete(ranked);
+	/* Workers that hold no input are not candidates when an input has no source, so the index is not walked. */
+	struct skip_list_cursor *cur = NULL;
+	struct vine_worker_info *next = NULL;
+	if (!unsourced) {
+		cur = skip_list_cursor_create(q->workers_by_capacity);
+		if (!cur) {
+			if (ranked) {
+				priority_queue_delete(ranked);
+			}
+			return NULL;
 		}
-		return NULL;
+		skip_list_seek(cur, 0);
+		next = next_capacity_candidate(q, cur, stamp, input_size);
 	}
-	skip_list_seek(cur, 0);
-	struct vine_worker_info *next = next_capacity_candidate(q, cur, stamp, input_size);
 
 	struct vine_worker_info *best_worker = NULL;
 	while (1) {
@@ -599,15 +832,17 @@ static struct vine_worker_info *find_worker_by_files(struct vine_manager *q, str
 		}
 	}
 
-	skip_list_cursor_delete(cur);
+	if (cur) {
+		skip_list_cursor_delete(cur);
+	}
 	if (ranked) {
 		priority_queue_delete(ranked);
 	}
 	return best_worker;
 }
 
-/* The number of holders from which an input is not ranked holder by holder when it is the only input with holders
- * (find_worker_by_wide_input()). Below it, ranking the holders costs little. */
+/* The number of holders from which an input with a transfer source is not ranked holder by holder when it is the only
+ * input with holders (find_worker_by_wide_input()). Below it, ranking the holders costs little. */
 #define VINE_SCHEDULE_WIDE_HOLDERS 32
 
 /* Return the first worker that passes check_worker_against_task() in the order of VINE_SCHEDULE_FILES for a task whose
@@ -634,8 +869,9 @@ static struct vine_worker_info *find_worker_by_wide_input(struct vine_manager *q
 			if (holding) {
 				w->schedule_stamp = stamp;
 				w->schedule_cached_bytes = wide->size;
+				w->schedule_holds_unsourced = 0;
 			}
-			if (worker_is_candidate(q, w, stamp, input_size) && check_worker_against_task(q, w, t)) {
+			if (worker_is_candidate(q, w, stamp, NULL, input_size) && check_worker_against_task(q, w, t)) {
 				best_worker = w;
 				break;
 			}
@@ -645,9 +881,12 @@ static struct vine_worker_info *find_worker_by_wide_input(struct vine_manager *q
 	return best_worker;
 }
 
-/* Count an input of size bytes in the scratch space of each of its holders under stamp, and list each holder once. */
-static void count_holders(struct set *input_holders, struct list *holders, uint64_t stamp, int64_t size)
+/* Count an input of size bytes in the scratch space of each of its holders under stamp, and list each holder once.
+ * When unsourced is set, the input is the first one without a transfer source, and its holders are marked. Return true
+ * if some holder was marked before, that is, holds the first input without a source as well as this one. */
+static int count_holders(struct set *input_holders, struct list *holders, uint64_t stamp, int64_t size, int unsourced)
 {
+	int held_with_unsourced = 0;
 	struct vine_worker_info *holder;
 	int holder_iteration;
 	SET_ITERATE(input_holders, holder_iteration, holder)
@@ -655,10 +894,14 @@ static void count_holders(struct set *input_holders, struct list *holders, uint6
 		if (holder->schedule_stamp != stamp) {
 			holder->schedule_stamp = stamp;
 			holder->schedule_cached_bytes = 0;
+			holder->schedule_holds_unsourced = 0;
 			list_push_tail(holders, holder);
 		}
 		holder->schedule_cached_bytes += size;
+		held_with_unsourced |= holder->schedule_holds_unsourced;
+		holder->schedule_holds_unsourced |= unsourced;
 	}
+	return held_with_unsourced;
 }
 
 /* Select the best worker for this task, based on the current scheduling mode. */
@@ -682,11 +925,23 @@ struct vine_worker_info *vine_schedule_task_to_worker(struct vine_manager *q, st
 
 	/* Add up the cached bytes of the task's inputs per worker from the workers that hold each input, which costs one
 	 * lookup per input instead of one per input and worker. file_worker_table lists a worker for every replica that
-	 * the worker's current_files holds, in any state. Each holder is listed once in holders. */
+	 * the worker's current_files holds, in any state. Each holder is listed once in holders.
+	 *
+	 * An input without a transfer source now, such as a temporary file whose holders all reached
+	 * worker-source-max-transfers, cannot reach a worker that lacks it, whatever the worker. Only the workers that hold
+	 * the first such input are considered, and check_worker_against_task() finds any other such input for them. When the
+	 * first such input has no holder, or a later one is held by no holder of the first, no worker can take the task.
+	 * The task records these inputs, and the dispatch pass skips it while vine_schedule_task_is_blocked() finds that
+	 * they still block it. */
+	t->blocking_inputs[0] = NULL;
+	t->blocking_inputs[1] = NULL;
+	t->blocked_epoch = 0;
+
 	uint64_t stamp = ++q->schedule_stamp;
 	int64_t input_size = 0;
-	/* The first input with at least VINE_SCHEDULE_WIDE_HOLDERS holders, whose holders are visited only if another input
-	 * has holders (find_worker_by_wide_input()). */
+	struct vine_file *unsourced = NULL;
+	/* The first input with a transfer source and at least VINE_SCHEDULE_WIDE_HOLDERS holders, whose holders are
+	 * visited only if another input has holders or no source (find_worker_by_wide_input()). */
 	struct vine_file *wide = NULL;
 	struct set *wide_holders = NULL;
 	struct vine_mount *m;
@@ -696,28 +951,46 @@ struct vine_worker_info *vine_schedule_task_to_worker(struct vine_manager *q, st
 			continue;
 		}
 		input_size += m->file->size;
-		struct set *input_holders = hash_table_lookup(q->file_worker_table, m->file->cached_name);
-		if (!input_holders) {
-			continue;
+		int first_unsourced = 0;
+		int other_unsourced = 0;
+		if (q->peer_transfers_enabled && !vine_manager_transfer_source_available(q, m->file)) {
+			if (!unsourced) {
+				unsourced = m->file;
+				first_unsourced = 1;
+			} else {
+				other_unsourced = 1;
+			}
 		}
-		if (a == VINE_SCHEDULE_FILES && !wide && m->file->size > 0 && set_size(input_holders) >= VINE_SCHEDULE_WIDE_HOLDERS) {
+		struct set *input_holders = hash_table_lookup(q->file_worker_table, m->file->cached_name);
+		if (a == VINE_SCHEDULE_FILES && !wide && !first_unsourced && !other_unsourced && m->file->size > 0 && input_holders && set_size(input_holders) >= VINE_SCHEDULE_WIDE_HOLDERS) {
 			wide = m->file;
 			wide_holders = input_holders;
 			continue;
 		}
-		count_holders(input_holders, holders, stamp, m->file->size);
+		int held_with_unsourced = 0;
+		if (input_holders) {
+			held_with_unsourced = count_holders(input_holders, holders, stamp, m->file->size, first_unsourced);
+		}
+		/* Each worker lacks the first input without a source when it has no holder, or lacks one of two such inputs
+		 * when no holder of the first holds the second. */
+		if ((first_unsourced && (!input_holders || set_size(input_holders) < 1)) || (other_unsourced && !held_with_unsourced)) {
+			t->blocking_inputs[0] = unsourced;
+			t->blocking_inputs[1] = first_unsourced ? NULL : m->file;
+			list_delete(holders);
+			return NULL;
+		}
 	}
 
 	struct vine_worker_info *best_worker = NULL;
 
-	if (wide && list_size(holders) == 0) {
+	if (wide && list_size(holders) == 0 && !unsourced) {
 		best_worker = find_worker_by_wide_input(q, t, wide, wide_holders, stamp, input_size);
 	} else if (a == VINE_SCHEDULE_FILES) {
 		if (wide) {
-			/* Another input has holders, so the wide input's holders are ranked with theirs. */
-			count_holders(wide_holders, holders, stamp, wide->size);
+			/* Another input has holders or no source, so the wide input's holders are ranked with theirs. */
+			count_holders(wide_holders, holders, stamp, wide->size, 0);
 		}
-		best_worker = find_worker_by_files(q, t, holders, stamp, input_size);
+		best_worker = find_worker_by_files(q, t, holders, stamp, unsourced, input_size);
 	} else {
 		/* Other algorithms rank every worker by the strategy-specific criterion, then run @check_worker_against_task
 		 * on the sorted list. */
@@ -727,7 +1000,7 @@ struct vine_worker_info *vine_schedule_task_to_worker(struct vine_manager *q, st
 			struct vine_worker_info *w;
 			HASH_TABLE_ITERATE(q->worker_table, key, w)
 			{
-				if (worker_is_candidate(q, w, stamp, input_size)) {
+				if (worker_is_candidate(q, w, stamp, unsourced, input_size)) {
 					priority_queue_push(workers, w, worker_priority(q, w, a, stamp, input_size));
 				}
 			}
@@ -742,6 +1015,11 @@ struct vine_worker_info *vine_schedule_task_to_worker(struct vine_manager *q, st
 	}
 
 	list_delete(holders);
+
+	/* Only holders of the input without a source were considered, and none could take the task. */
+	if (!best_worker && unsourced) {
+		t->blocking_inputs[0] = unsourced;
+	}
 
 	return best_worker;
 }
