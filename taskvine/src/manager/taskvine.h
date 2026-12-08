@@ -1000,6 +1000,9 @@ int vine_submit(struct vine_manager *m, struct vine_task *t);
 
 /** Indicate the library to be installed on all workers connected to the manager.
 The library is expected to run on all workers until they disconnect from the manager.
+The manager owns the task from now on, and deletes it when the library is removed,
+either by @ref vine_manager_remove_library or after the library fails too many times,
+or when the manager is deleted. The caller must not use the task afterwards.
 @param m A manager object
 @param t A task object.
 @param name The library to be installed
@@ -1469,7 +1472,7 @@ a times series, if this feature is enabled. See @ref vine_enable_monitoring.
  - "large_task_check_interval" How frequently to check for tasks that do not fit any worker. (default=180000000)
  - "option_blocklist_slow_workers_timeout" Timeout for slow workers to come back to the pool. (default=900)
  - "watch-library-logfiles" If 1, watch the output files produced by each of the library processes running on the remote workers, take them back the current logging directory. (default=0)
- - "max-library-retries" The number of times a library task can fail and be retried before it is permanently removed.
+ - "max-library-retries" The number of library instances in a row that can fail before any of their function calls completed, after which the library template is permanently removed.
 @param value The value to set the parameter to.
 @return 0 on succes, -1 on failure.
 */
