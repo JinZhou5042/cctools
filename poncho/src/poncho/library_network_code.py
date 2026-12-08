@@ -22,6 +22,7 @@ import time
 from datetime import datetime
 import socket
 from threadpoolctl import threadpool_limits
+from ndcctools.taskvine import utils as library_utils
 from ndcctools.taskvine.utils import load_variable_from_library
 
 # self-pipe to turn a sigchld signal when a child finishes execution
@@ -42,8 +43,13 @@ pid_to_stdout = {}
 failed_imports = set()
 learning_imports = True
 
-# The spare process for the next function call in fork mode, as (pid, write end of its invocation pipe, number of
-# modules loaded when it was forked), or None. A spare is kept once a call arrived in fork mode (`spare_wanted`).
+# Whether the library still passes the notes of calls to its note handler (library_utils.set_library_note_handler()),
+# and how many times the handler changed what forked calls inherit.
+passing_notes = True
+library_changes = 0
+
+# The spare process for the next function call in fork mode, as (pid, write end of its invocation pipe, state of the
+# library when it was forked: the number of modules loaded and the changes of the note handler), or None. A spare is kept once a call arrived in fork mode (`spare_wanted`).
 # Spares that were discarded without running a call are in `discarded_spares` until they are reaped.
 spare = None
 spare_wanted = False
@@ -106,6 +112,28 @@ def sigchld_handler(signum, frame):
     os.write(w, b"a")
 
 
+# The number of modules loaded and the limit when the native thread pools were last limited.
+limited_state = None
+
+
+# Limit the native thread pools (BLAS, OpenMP) of the libraries loaded so far, which forked functions inherit.
+# Limiting them costs about 0.7 ms, which every function call paid in the library's only thread, so it runs again only
+# after modules were imported, which may have loaded another such library, or for another limit.
+def limit_thread_pools(thread_limit):
+    global limited_state
+    if (len(sys.modules), thread_limit) != limited_state:
+        threadpool_limits(limits=thread_limit)
+        limited_state = (len(sys.modules), thread_limit)
+
+
+# Load the arguments of a function call from its infile. A function call without an infile takes no arguments.
+def load_function_infile(in_file_path):
+    if not os.path.exists(in_file_path):
+        return {}
+    with open(in_file_path, "rb") as f:
+        return cloudpickle.load(f)
+
+
 # Read a message from worker: a function invocation, or the cancellation of one.
 def read_message(in_pipe_fd):
     # read length of buffer to read
@@ -120,7 +148,7 @@ def read_message(in_pipe_fd):
         else:
             buffer_len += c
     buffer_len = int(buffer_len)
-    # now read the buffer to get invocation details, which the worker may write in several pieces
+    # now read the buffer to get invocation details, which the worker may write in parts
     data = b""
     while len(data) < buffer_len:
         chunk = os.read(in_pipe_fd, buffer_len - len(data))
@@ -129,20 +157,6 @@ def read_message(in_pipe_fd):
             exit(1)
         data += chunk
     return str(data, encoding="utf-8")
-
-
-# The number of modules loaded and the limit when the native thread pools were last limited.
-limited_state = None
-
-
-# Limit the native thread pools (BLAS, OpenMP) of the libraries loaded so far, which forked functions inherit.
-# Limiting them costs about 0.7 ms, which every function call paid in the library's only thread, so it runs again only
-# after modules were imported, which may have loaded another such library, or for another limit.
-def limit_thread_pools(thread_limit):
-    global limited_state
-    if (len(sys.modules), thread_limit) != limited_state:
-        threadpool_limits(limits=thread_limit)
-        limited_state = (len(sys.modules), thread_limit)
 
 
 # Split an invocation into its function id, name, sandbox, stdout file, number of slots, and key=value options. The
@@ -196,6 +210,14 @@ def start_function(line, thread_limit=1):
         stdout_timed_message(f"error: invalid function name, malformed message {line} from worker")
         exit(1)
 
+    if exec_method == "fork":
+        # A call runs in the spare process, forked before it arrived, when there is one that can run it.
+        spare_wanted = True
+        p = start_in_spare(line)
+        if p > 0:
+            pid_to_stdout[p] = os.path.join(function_sandbox, function_stdout_filename)
+            return p, function_id
+
     call_thread_limit = thread_limit * function_slots
     if exec_method == "direct":
         limit_thread_pools(call_thread_limit)
@@ -204,8 +226,7 @@ def start_function(line, thread_limit=1):
             os.chdir(function_sandbox)
 
             # parameters are represented as infile.
-            with open("infile", "rb") as f:
-                event = cloudpickle.load(f)
+            event = load_function_infile("infile")
 
             # output of execution should be dumped to outfile.
             result = globals()[function_name](event)
@@ -228,19 +249,13 @@ def start_function(line, thread_limit=1):
             sys.exit(1)
         finally:
             os.chdir(library_sandbox)
+            # notes tell the library about forked calls, and this call ran in the library itself.
+            library_utils.library_notes.clear()
         return -1, function_id
     elif exec_method == "fork":
-        # A call runs in the spare process, forked before it arrived, when there is one that can run it.
-        spare_wanted = True
-        p = start_in_spare(line)
-        if p > 0:
-            pid_to_stdout[p] = os.path.join(function_sandbox, function_stdout_filename)
-            return p, function_id
-
         try:
             arg_infile = os.path.join(function_sandbox, "infile")
-            with open(arg_infile, "rb") as f:
-                event = cloudpickle.load(f)
+            event = load_function_infile(arg_infile)
         except Exception:
             stdout_timed_message(f"TASK {function_id} error: can't load the arguments from {arg_infile}")
             return -1, function_id
@@ -281,8 +296,7 @@ def run_function(function_id, function_name, function_sandbox, function_stdout_f
         if event is None:
             arg_infile = os.path.join(function_sandbox, "infile")
             try:
-                with open(arg_infile, "rb") as f:
-                    event = cloudpickle.load(f)
+                event = load_function_infile(arg_infile)
             except Exception:
                 stdout_timed_message(f"TASK {function_id} error: can't load the arguments from {arg_infile}")
                 raise
@@ -339,12 +353,13 @@ def run_function(function_id, function_name, function_sandbox, function_stdout_f
         stdout_timed_message(f"TASK {function_id} error: execution failed due to {e}")
     finally:
         # Report the status that waitpid() would return before exiting, because tearing down a copy of the library
-        # takes longer than most functions, then the modules the call imported, which the library then imports once
-        # for later calls. The report is one write shorter than PIPE_BUF, so reports of different processes never
-        # interleave.
+        # takes longer than most functions, then the notes the call left for the library, or "-", and the modules the
+        # call imported, which the library then imports once for later calls. The report is one write shorter than
+        # PIPE_BUF, so reports of different processes never interleave, and notes take at most half of it.
         try:
             report = f"{os.getpid()} {exit_status << 8}"
             if exit_status == 0:
+                report += " " + joined_notes(library_utils.library_notes, select.PIPE_BUF // 2)
                 report += imported_modules(inherited_modules, select.PIPE_BUF - len(report) - 2)
             os.write(report_w, f"{report}\n".encode())
         except Exception:
@@ -366,7 +381,8 @@ def rehearse_call():
 
 # Fork the spare process, which waits for the invocation of the next call and runs it, so that call does not wait for
 # the fork. The spare reads the invocation until the library closes the pipe, and exits without running anything when
-# the pipe ends empty because the library discarded it or exited.
+# the pipe ends empty because the library discarded it or exited. The spare is forked with the thread limit of one
+# slot, and a call of k slots raises it to k times that when it starts.
 def fork_spare(thread_limit):
     global spare
     limit_thread_pools(thread_limit)
@@ -393,20 +409,21 @@ def fork_spare(thread_limit):
         finally:
             os._exit(exit_status)
     os.close(read_fd)
-    spare = (p, write_fd, len(sys.modules))
+    spare = (p, write_fd, (len(sys.modules), library_changes))
 
 
 # Hand an invocation to the spare process and return its pid, or -1 without a spare that can run it. A spare forked
-# before the library imported more modules lacks them, so it is discarded.
+# before the library imported more modules, or before its note handler changed what calls inherit, lacks them, so it
+# is discarded.
 def start_in_spare(line):
     global spare
     if not spare:
         return -1
-    pid, write_fd, modules = spare
+    pid, write_fd, state = spare
     spare = None
     started = False
     try:
-        if modules == len(sys.modules):
+        if state == (len(sys.modules), library_changes):
             data = line.encode()
             while data:
                 data = data[os.write(write_fd, data):]
@@ -437,6 +454,38 @@ def imported_modules(count, limit):
             break
         names.append(name)
     return " " + ",".join(names) if names else ""
+
+
+# Return the notes a call left for the library, joined by commas, within limit characters, or "-" when there are none.
+# A note that does not fit is dropped.
+def joined_notes(notes, limit):
+    kept = []
+    length = 0
+    for note in notes:
+        if length + len(note) + 1 > limit:
+            break
+        kept.append(note)
+        length += len(note) + 1
+    return ",".join(kept) if kept else "-"
+
+
+# Pass the notes that calls left to the library's note handler, in the library process, so the calls forked afterwards
+# inherit what it loads. The handler is not called again once it raises or leaves a thread running.
+def pass_notes(notes):
+    global passing_notes, library_changes
+    handler = library_utils.library_note_handler
+    if not passing_notes or handler is None:
+        return
+    try:
+        if handler(notes):
+            library_changes += 1
+    except Exception:
+        passing_notes = False
+        stdout_timed_message(f"error: the library's note handler failed, so it is not called again: {traceback.format_exc()}")
+    threading_module = sys.modules.get("threading")
+    if passing_notes and threading_module and threading_module.active_count() > 1:
+        passing_notes = False
+        stdout_timed_message("the library's note handler started a thread, so it is not called again")
 
 
 # Import, in the library process, modules that a call imported, so the calls forked afterwards inherit them instead of
@@ -582,6 +631,7 @@ def main():
         report_buffer += os.read(report_r, 65536)
         *reports, report_buffer = report_buffer.split(b"\n")
         imported = []
+        notes = []
         for report in reports:
             fields = report.decode().split()
             c_pid, c_exit_status = int(fields[0]), int(fields[1])
@@ -593,11 +643,15 @@ def main():
                     c_exit_status,
                 )
                 reported.add(c_pid)
-            if len(fields) > 2:
-                imported.extend(fields[2].split(","))
-        # results go out first.
+            if len(fields) > 2 and fields[2] != "-":
+                notes.extend(fields[2].split(","))
+            if len(fields) > 3:
+                imported.extend(fields[3].split(","))
+        # results go out first, and notes may need the modules.
         if imported:
             learn_imports(imported)
+        if notes:
+            pass_notes(notes)
 
     # read in information about this library
     with open('library_info.clpk', 'rb') as f:

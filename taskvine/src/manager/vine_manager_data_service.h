@@ -65,13 +65,31 @@ void vine_manager_data_service_handle(struct vine_manager *manager);
  * VINE_DATA_INLINE_BYTES comes over the control connection of its Worker, which answers "inline-get" with
  * "inline-data" and the bytes, instead of over a connection of its own. Larger files, and files that the Worker does
  * not send inline, come with the native get over a connection.
- * When admitted, the Manager thread later calls complete, unless NULL, with one when the complete file is published,
- * with zero when the receive fails, or with -1 when it fails because the source answered that it cannot send the file
- * or an entry inside it, such as one it cannot read, which a retry from that source cannot change. An existing vault
- * entry completes immediately.
+ * When admitted, the Manager thread later calls complete with one when the complete file is published, with zero
+ * when the receive fails, or with -1 when it fails because the source answered that it cannot send the file or an
+ * entry inside it, such as one it cannot read, which a retry from that source cannot change. An existing vault entry
+ * completes immediately.
  * An in-progress request keeps its original callback. Removing the vault entry cancels the receive and drops
  * its callback. */
 vine_manager_checkpoint_result_t vine_manager_data_service_checkpoint(struct vine_manager *manager, struct vine_file *file, void (*complete)(void *, struct vine_file *, int), void *argument);
+/* Request a checkpoint of a temporary file that a submitted task reads. It behaves as a checkpoint, except that a file
+ * that comes inline is admitted beyond the bound of inline receives in flight, because the task waits for it: a ready
+ * task does not fetch a small input from a peer while the input comes inline into the vault, and the input goes with
+ * the task at dispatch once it is published (see vine_manager_data_service_receiving_inline()). A larger file is
+ * refused with VINE_CHECKPOINT_BUSY and keeps its place in the caller's checkpoint order. */
+vine_manager_checkpoint_result_t vine_manager_data_service_checkpoint_input(struct vine_manager *manager, struct vine_file *file, void (*complete)(void *, struct vine_file *, int), void *argument);
+/* Request a temporary file that the application needs now. It behaves as a checkpoint, except that it is admitted
+ * beyond the vault limit and the bound of inline receives in flight, so only slots and a ready Worker replica can
+ * refuse it. While a lower tier takes checkpoints, a file that the limit leaves no room for is received over a
+ * connection into the first lower tier with room instead, whatever its size, and it never waits for a displacement. */
+vine_manager_checkpoint_result_t vine_manager_data_service_fetch(struct vine_manager *manager, struct vine_file *file, void (*complete)(void *, struct vine_file *, int), void *argument);
+/* Return the admission order of a receive of the file that comes inline and is in progress, which starts at one, or
+ * zero when there is none. While a small file comes inline, a task that reads it waits for its publication instead of a
+ * transfer of its own from a peer, which costs a process on the source Worker and a connection: the vault holds it in
+ * a moment and sends it with the task over the control connection. The receive started last tends to end last, so a
+ * task that waits for several waits for that one. Publication, failure, and cancellation of the receive wake the
+ * tasks that wait for it (vine_schedule_wake_file()). Does not touch the filesystem. */
+uint64_t vine_manager_data_service_receiving_inline(struct vine_manager *manager, struct vine_file *file);
 
 /* Handle the header line of a Worker's reply to an inline request, "inline-data <name> <length> <mode>" or
  * "inline-error <name> <errno>", and read whatever of the data already arrived. Return zero for a reply that does not
@@ -84,19 +102,43 @@ int vine_manager_data_service_inline_pending(struct vine_manager *manager, struc
  * when no data remains, 0 when more is to come, and -1 when the link failed. */
 int vine_manager_data_service_inline_read(struct vine_manager *manager, struct vine_worker_info *w, time_t stoptime);
 
-/* Cancel checkpoint retrieval and remove the file's vault entry without waiting for queued work. */
+/* Declare a regular local file as a workflow-cached VINE_FILE served through the vault. Return NULL on failure.
+ * The caller keeps the local source unchanged until undeclaration. */
+struct vine_file *vine_manager_data_service_declare_file(struct vine_manager *manager, const char *source_path);
+/* Install a stored file or directory at path as the vault checkpoint of the temporary file temp, under temp's cache
+ * name, as if a checkpoint had received it: tasks that read temp get it from the vault, a small one with the task over
+ * the control link, and it survives the loss of every Worker. temp becomes created, with the size of path, so its
+ * readers need no producer to run. The entry is a link to path, which the caller keeps unchanged until the entry is
+ * removed, as when temp is pruned or undeclared. Removing the entry never deletes path. A regular file of at most
+ * VINE_DATA_INLINE_BYTES counts against the vault limit as a checkpoint that came inline does, and a larger entry does
+ * not, since the vault only links to it. Return 1 on success, or 0 with errno set when temp is not a VINE_TEMP, already
+ * has a vault entry or a receive in progress (EEXIST), or path is neither a regular file nor a directory. */
+int vine_manager_data_service_adopt(struct vine_manager *manager, struct vine_file *temp, const char *path);
+/* A declared file up to this many bytes travels with its task over the control link, like any local input, instead of
+ * through the data port, and a checkpoint up to this many bytes comes back over the control link. A connection of its own costs more than such a file, and every connection occupies an entry
+ * of the host's connection tracking table for minutes after it closes. */
+#define VINE_DATA_INLINE_BYTES 65536
+/* Cancel checkpoint retrieval and remove the file's vault entry without waiting for queued work.
+ * Only a connected receive is joined. Open sends retain their descriptors. */
 void vine_manager_data_service_vault_remove(struct vine_manager_data_service *ds, struct vine_file *file);
 
+/* Cancel every receive from a Worker that loses its state but stays connected (vine_lose_worker()). Each reports
+ * failure at once. Its inline and copy requests stay, because the Worker answers them before it answers the loss. */
+void vine_manager_data_service_lose_worker(struct vine_manager_data_service *ds, struct vine_worker_info *w);
+
 /* Cancel every receive from a Worker that is being removed. Each reports failure at once, so its file is tried again
- * from another source, instead of waiting on a connection that may never answer. */
+ * from another source or recreated, instead of waiting on a connection that may never answer. */
 void vine_manager_data_service_remove_worker(struct vine_manager_data_service *ds, struct vine_worker_info *w);
 
+/* Free the removed entries of the vault index and the job indexes, which grow with files, and return how many were
+ * freed. Call it on the Manager thread outside any walk of these tables, see compact_tables() in vine_manager.c. */
+int vine_manager_data_service_compact(struct vine_manager_data_service *ds);
 /* Return non-zero when the vault holds a complete entry for this file. Does not touch the filesystem. */
 int vine_manager_data_service_vault_contains(struct vine_manager *manager, struct vine_file *file);
 /* Return non-zero when the vault holds a checkpoint of the file that came inline from its Worker: a regular file of at
  * most VINE_DATA_INLINE_BYTES. The Manager sends such a file at dispatch over the control connection, like a small
- * local file, instead of a transfer from a peer or the data port, so such an entry is never served from the data port.
- * Does not touch the filesystem. */
+ * local file, instead of a transfer from a peer or the data port, so such an entry is never served from the data port,
+ * which serves only entries on disk. Does not touch the filesystem. */
 int vine_manager_data_service_vault_small_file(struct vine_manager *manager, struct vine_file *file);
 /* Return the bytes of a checkpoint that the vault holds in memory, and set length and, unless NULL, mode to its size and
  * permission bits. Return NULL when the vault holds no entry of the file in memory. The bytes stay valid until the

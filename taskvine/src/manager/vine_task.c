@@ -358,6 +358,14 @@ void vine_task_set_retries(struct vine_task *t, int64_t max_retries)
 	}
 }
 
+void vine_task_set_worker_losses(struct vine_task *t, int charged, int excused)
+{
+	t->worker_losses_charged = MAX(0, charged);
+	t->worker_losses_excused = MAX(0, excused);
+	/* Charged losses are tries used, so the task has max_retries + 1 - charged tries left. */
+	t->try_count = t->worker_losses_charged;
+}
+
 void vine_task_set_max_forsaken(struct vine_task *t, int64_t max_forsaken)
 {
 	if (max_forsaken < 0) {
@@ -844,6 +852,27 @@ const char *vine_task_get_hostname(struct vine_task *t)
 const char *vine_task_get_state(struct vine_task *t)
 {
 	return vine_task_state_to_string(t->state);
+}
+
+int vine_task_get_recovery_source_task_id(struct vine_task *t)
+{
+	if (!t || t->type != VINE_TASK_TYPE_RECOVERY) {
+		return 0;
+	}
+
+	/*
+	Recovery tasks are copies of original tasks and keep the same output file objects.
+	The file records the original producer so the task does not need duplicate state.
+	*/
+	struct vine_mount *m;
+	LIST_ITERATE(t->output_mounts, m)
+	{
+		if (m && m->file && m->file->original_producer_task_id > 0) {
+			return m->file->original_producer_task_id;
+		}
+	}
+
+	return 0;
 }
 
 #define METRIC(x) \
