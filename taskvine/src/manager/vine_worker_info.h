@@ -128,6 +128,9 @@ struct vine_worker_info {
 
 	int incoming_xfer_counter;
 	int outgoing_xfer_counter;
+
+	/* Stores into the Manager's shared vault tier that this worker is writing, at most VINE_DATA_SHARED_STORES_PER_WORKER. */
+	int shared_stores;
 };
 
 struct vine_worker_info * vine_worker_create( struct link * lnk );

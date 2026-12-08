@@ -56,6 +56,10 @@ struct vine_file {
 	 * not returned, and writes of its vault entry to disk. A vault removal of a file with no entry and no job, such as
 	 * the second pruning of an output when it is undeclared, then costs no lookup by name. */
 	int vault_jobs;
+
+	/* Set once a Worker answered that the file cannot be stored in the shared vault tier because it is a directory, so
+	 * its checkpoint is received by the Manager instead. */
+	int vault_store_refused;
 };
 
 struct vine_file * vine_file_create( const char *source, const char *cached_name, const char *data, size_t size, vine_file_type_t type, struct vine_task *mini_task, vine_cache_level_t cache_level, vine_file_flags_t flags);

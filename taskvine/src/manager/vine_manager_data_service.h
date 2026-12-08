@@ -39,7 +39,8 @@ struct link_writer_shared;
 typedef enum {
 	VINE_CHECKPOINT_ADMITTED = 1,	/* Started, already in progress, or already in the vault. */
 	VINE_CHECKPOINT_BUSY = 0,	/* Every receive slot is in use, or, for a file that comes inline, the bound of inline
-					 * bytes in flight, or an entry is being copied to a lower tier to make room for the file. */
+					 * bytes in flight, or an entry is being copied to a lower tier to make room for the file, or no Worker
+					 * that holds the file may store it in the shared tier now. */
 	VINE_CHECKPOINT_NO_SOURCE = -1, /* The file is not a temporary file with a ready Worker replica. */
 	VINE_CHECKPOINT_FULL = -2,	/* The vault limit leaves no room for the file, and no lower tier takes it or makes room for it. */
 } vine_manager_checkpoint_result_t;
@@ -140,9 +141,26 @@ int64_t vine_manager_data_service_vault_get_usage(struct vine_manager_data_servi
  * failures of a tier's directory in a row the vault stops using that tier, with one notice, and placement skips it.
  * Without lower tiers nothing changes.
  * Return 1 on success, or 0 with errno set: EINVAL for a negative limit or when the last tier is unlimited, so that
- * the new one could never be reached, and ENOSPC beyond seven lower tiers. Call it on the Manager thread. This call
+ * the new one could never be reached or for a second shared tier, and ENOSPC beyond seven lower tiers. Call it on the Manager thread. This call
  * and the deletion of the service are the only ones in which the Manager thread touches the directory. */
-int vine_manager_data_service_vault_add_tier(struct vine_manager_data_service *ds, const char *path, int64_t limit);
+int vine_manager_data_service_vault_add_tier(struct vine_manager_data_service *ds, const char *path, int64_t limit, int shared);
+/* A shared tier (shared non-zero, at most one) is a directory that every Worker and the Manager reach, such as one on a
+ * shared file system. Workers write its files themselves. A checkpoint of at least VINE_DATA_SHARED_MIN_BYTES (1 MiB)
+ * goes only there: while the tier has no room it is refused with VINE_CHECKPOINT_FULL, and while no Worker that holds
+ * a ready replica is free to store it (one store per Worker at a time, 256 in the Manager) with VINE_CHECKPOINT_BUSY,
+ * so it stays in Worker caches until asked again. A smaller checkpoint goes there only when the tiers of the Manager
+ * have no room for it. The Manager sends a holder "vault-store <name> <path>", and the Worker copies its cache file to
+ * a temporary name beside the path, renames it, and answers "vault-stored <name> <errno> <size>". The entry then has a
+ * link at its vault path as in a lower tier. Readers get it from the path on their own Worker (file://), and removal
+ * deletes it with the tier's removal queue. A shared tier is never displaced into or out of, and a directory is
+ * received by the Manager instead. */
+
+/* Handle a Worker's answer "vault-stored <name> <errno> <size>" to a store. Return zero for a malformed line. */
+int vine_manager_data_service_store_reply(struct vine_manager *manager, struct vine_worker_info *w, const char *line);
+
+/* Give the path of a file's data when its vault entry is in the shared tier, which Workers read directly. Return 1 and
+ * set path, borrowed from the entry until it is removed, or return 0. */
+int vine_manager_data_service_vault_shared_path(struct vine_manager *manager, struct vine_file *file, char **path);
 
 /* Return the number of tiers of the vault: one, plus the lower tiers that were added. */
 int vine_manager_data_service_vault_tiers(struct vine_manager_data_service *ds);
@@ -164,6 +182,10 @@ struct vine_manager_data_service_tier_stats {
 	int64_t displacements_failed; /* Displacements out of the tier that failed so far. */
 	int64_t removal_entries;      /* Removed files of the tier not deleted yet. */
 	int64_t removal_bytes;	      /* Their bytes. */
+	int shared;		      /* 1 for the shared tier, which Workers write. */
+	int64_t stored_bytes;	      /* Shared tier: bytes of the stores completed so far. */
+	double store_seconds;	      /* Shared tier: seconds of those stores, each from its message to its answer, summed. */
+	double store_rate;	      /* Shared tier: stored_bytes / store_seconds in bytes per second, a rough write rate, or zero. */
 };
 /* Fill stats for a tier, at O(tiers). Return 0 and zeros for a NULL service or a tier that does not exist. Does not
  * touch the filesystem. */

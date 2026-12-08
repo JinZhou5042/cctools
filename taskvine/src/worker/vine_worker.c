@@ -1606,6 +1606,97 @@ static int do_inline_get(struct link *manager, const char *cachename, int64_t li
 	return result;
 }
 
+/* A store of a cache file into the Manager's shared vault tier, which a forked process copies while the main loop
+ * goes on. Indexed by the pid of that process in vault_stores. */
+struct vault_store {
+	char *cachename; /* Own the cache name of the stored file. */
+	int64_t size;	 /* Bytes of the file when the store started, reported on success. */
+};
+
+/* Stores into the shared vault tier in progress, by pid. The Manager bounds their number per Worker. */
+static struct itable *vault_stores = NULL;
+
+/* Copy a cache file to a path in the Manager's shared vault tier, in a forked process: write a temporary name beside
+ * the path, then rename it in the same directory. reap_vault_stores() answers "vault-stored <name> <errno> <size>". */
+static int do_vault_store(struct link *manager, const char *cachename, const char *path)
+{
+	char cachename_encoded[VINE_LINE_MAX];
+	url_encode(cachename, cachename_encoded, sizeof(cachename_encoded));
+	int error = 0;
+	struct stat info;
+	char *source = NULL;
+	if (!cachename[0] || strchr(cachename, '/') || !strcmp(cachename, ".") || !strcmp(cachename, "..") || path[0] != '/') {
+		error = EACCES;
+	} else {
+		source = vine_cache_data_path(cache_manager, cachename);
+		if (stat(source, &info) < 0) {
+			error = errno;
+		} else if (!S_ISREG(info.st_mode)) {
+			error = EISDIR;
+		}
+	}
+	pid_t pid = error ? -1 : fork();
+	if (pid == 0) {
+		char *temporary = string_format("%s.tmp.%d", path, (int)getpid());
+		int result = copy_file_to_file(source, temporary) == info.st_size ? 0 : (errno ? errno : EIO);
+		if (!result && chmod(temporary, info.st_mode & 0777) < 0) {
+			result = errno;
+		}
+		if (!result && rename(temporary, path) < 0) {
+			result = errno;
+		}
+		if (result) {
+			unlink(temporary);
+		}
+		_exit(MIN(result, 255));
+	} else if (pid < 0 && !error) {
+		error = errno;
+	}
+	free(source);
+	if (error) {
+		debug(D_VINE, "cannot store %s in the vault: %s", cachename, strerror(error));
+		send_message(manager, "vault-stored %s %d 0\n", cachename_encoded, error);
+		return 1;
+	}
+	struct vault_store *store = xxmalloc(sizeof(*store));
+	store->cachename = xxstrdup(cachename);
+	store->size = info.st_size;
+	itable_insert(vault_stores, pid, store);
+	debug(D_VINE, "storing %s in the vault at %s (pid %d)", cachename, path, (int)pid);
+	return 1;
+}
+
+/* Answer the stores into the shared vault tier whose processes ended. They are few, at most the Manager's bound per
+ * Worker, so each round looks at each of them once without waiting. */
+static void reap_vault_stores(struct link *manager)
+{
+	if (!vault_stores || itable_size(vault_stores) < 1) {
+		return;
+	}
+	struct list *ended = list_create();
+	uint64_t pid;
+	struct vault_store *store;
+	ITABLE_ITERATE(vault_stores, pid, store)
+	{
+		int status;
+		if (waitpid((pid_t)pid, &status, WNOHANG) == (pid_t)pid) {
+			int error = WIFEXITED(status) ? WEXITSTATUS(status) : EINTR;
+			char cachename_encoded[VINE_LINE_MAX];
+			url_encode(store->cachename, cachename_encoded, sizeof(cachename_encoded));
+			debug(D_VINE, "stored %s in the vault: %s", store->cachename, error ? strerror(error) : "success");
+			send_message(manager, "vault-stored %s %d %" PRId64 "\n", cachename_encoded, error, error ? (int64_t)0 : store->size);
+			list_push_tail(ended, (void *)(uintptr_t)pid);
+		}
+	}
+	void *key;
+	while ((key = list_pop_head(ended))) {
+		store = itable_remove(vault_stores, (uintptr_t)key);
+		free(store->cachename);
+		free(store);
+	}
+	list_delete(ended);
+}
+
 /* Handle the next incoming message from the currently connected manager. */
 
 static int handle_manager(struct link *manager)
@@ -1633,6 +1724,10 @@ static int handle_manager(struct link *manager)
 		} else if (sscanf(line, "inline-get %s %" SCNd64, filename_encoded, &length) == 2) {
 			url_decode(filename_encoded, filename, sizeof(filename));
 			r = do_inline_get(manager, filename, length);
+		} else if (sscanf(line, "vault-store %s %s", filename_encoded, source_encoded) == 2) {
+			url_decode(filename_encoded, filename, sizeof(filename));
+			url_decode(source_encoded, source, sizeof(source));
+			r = do_vault_store(manager, filename, source);
 		} else if (sscanf(line, "put %s %d %" SCNd64, filename_encoded, &cache_level, &length) == 3) {
 			url_decode(filename_encoded, filename, sizeof(filename));
 			r = do_put(manager, filename, cache_level, length);
@@ -2302,6 +2397,7 @@ static void vine_worker_serve_manager(struct link *manager)
 
 		ok &= handle_completed_tasks(manager);
 		reap_killed_processes(0);
+		reap_vault_stores(manager);
 
 		continue_stageout(manager, &round);
 
@@ -2867,6 +2963,7 @@ void vine_worker_create_structures()
 	procs_waiting = list_create();
 	pending_async_messages = list_create();
 	procs_complete = itable_create(0);
+	vault_stores = itable_create(0);
 	procs_stageout = list_create();
 	procs_killed = itable_create(0);
 	disk_measurement_tasks = list_create();
