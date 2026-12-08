@@ -205,6 +205,109 @@ static int check_worker_have_committable_resources(struct vine_manager *q, struc
 	return 0;
 }
 
+/* Return true if a worker runs a task other than its libraries. */
+static int worker_runs_tasks(struct vine_worker_info *w)
+{
+	return itable_size(w->current_tasks) > itable_size(w->current_libraries);
+}
+
+/* Return true if worker w is reserved for a quarantined task other than t. A reservation whose task is no longer ready,
+ * or reserved another worker meanwhile, is dropped here. */
+static int worker_reserved_for_other(struct vine_manager *q, struct vine_worker_info *w, struct vine_task *t)
+{
+	if (!w->quarantine_reserved_id || w->quarantine_reserved_id == t->task_id) {
+		return 0;
+	}
+	struct vine_task *reserved = itable_lookup(q->tasks, w->quarantine_reserved_id);
+	if (reserved && reserved->state == VINE_TASK_READY && reserved->quarantine_worker == w) {
+		return 1;
+	}
+	w->quarantine_reserved_id = 0;
+	return 0;
+}
+
+/* Return true if task t is quarantined, that is, it was charged a second unexpected loss of a worker. */
+static int task_is_quarantined(struct vine_task *t)
+{
+	return t->worker_losses_charged >= 2;
+}
+
+/* Return true if worker w may take task t under the quarantine of tasks charged two lost workers. */
+static int check_worker_quarantine(struct vine_manager *q, struct vine_worker_info *w, struct vine_task *t)
+{
+	if (t->type == VINE_TASK_TYPE_LIBRARY) {
+		return 1;
+	}
+	if (w->quarantine_task_id || worker_reserved_for_other(q, w, t)) {
+		return 0;
+	}
+	if (task_is_quarantined(t) && worker_runs_tasks(w)) {
+		return 0;
+	}
+	return 1;
+}
+
+static int check_worker_is_available(struct vine_manager *q, struct vine_worker_info *w);
+
+/* Drop the reservation of a quarantined task, if any. */
+void vine_schedule_quarantine_release(struct vine_task *t)
+{
+	struct vine_worker_info *w = t->quarantine_worker;
+	if (w && w->quarantine_reserved_id == t->task_id) {
+		w->quarantine_reserved_id = 0;
+	}
+	t->quarantine_worker = NULL;
+}
+
+/* Reserve for a quarantined task that found no free worker the worker with the most free cores and slots that is not
+ * reserved and runs no quarantined task. It takes no new task until it runs nothing. */
+static void quarantine_reserve(struct vine_manager *q, struct vine_task *t)
+{
+	struct skip_list_cursor *cur = skip_list_cursor_create(q->workers_by_capacity);
+	if (!cur) {
+		return;
+	}
+	struct vine_worker_info *w;
+	skip_list_seek(cur, 0);
+	while (skip_list_get(cur, (void **)&w)) {
+		skip_list_next(cur);
+		if (!w->quarantine_task_id && !worker_reserved_for_other(q, w, t) && check_worker_is_available(q, w)) {
+			w->quarantine_reserved_id = t->task_id;
+			t->quarantine_worker = w;
+			debug(D_VINE, "task %d was charged a lost worker and waits for %s to run nothing else", t->task_id, w->addrport);
+			break;
+		}
+	}
+	skip_list_cursor_delete(cur);
+}
+
+void vine_schedule_quarantine_commit(struct vine_manager *q, struct vine_worker_info *w, struct vine_task *t)
+{
+	if (t->type == VINE_TASK_TYPE_LIBRARY || !task_is_quarantined(t)) {
+		return;
+	}
+	vine_schedule_quarantine_release(t);
+	w->quarantine_task_id = t->task_id;
+}
+
+void vine_schedule_quarantine_reap(struct vine_manager *q, struct vine_worker_info *w, struct vine_task *t)
+{
+	if (w->quarantine_task_id == t->task_id) {
+		w->quarantine_task_id = 0;
+	}
+}
+
+void vine_schedule_quarantine_remove_worker(struct vine_manager *q, struct vine_worker_info *w)
+{
+	if (w->quarantine_reserved_id) {
+		struct vine_task *t = itable_lookup(q->tasks, w->quarantine_reserved_id);
+		if (t && t->quarantine_worker == w) {
+			t->quarantine_worker = NULL;
+		}
+		w->quarantine_reserved_id = 0;
+	}
+}
+
 /* Check the conditions under which a worker accepts no task at all, apart from its free resources. */
 static int check_worker_is_available(struct vine_manager *q, struct vine_worker_info *w)
 {
@@ -517,6 +620,10 @@ int check_worker_against_task(struct vine_manager *q, struct vine_worker_info *w
 	/* Otherwise library templates are modified during the run. */
 
 	if (!check_worker_is_available(q, w)) {
+		return 0;
+	}
+
+	if (!check_worker_quarantine(q, w, t)) {
 		return 0;
 	}
 
@@ -952,6 +1059,33 @@ struct vine_worker_info *vine_schedule_task_to_worker(struct vine_manager *q, st
 	t->blocking_inputs[1] = NULL;
 	t->blocked_epoch = 0;
 
+	/* A quarantined task with a reservation waits for its worker until that worker runs nothing, or takes the worker at
+	 * the head of the capacity index if that one runs nothing first, so a long task on the reserved worker does not hold
+	 * it back while other workers are free. A reserved worker that runs nothing and still cannot take the task is
+	 * released, and the task searches again. */
+	if (task_is_quarantined(t) && t->quarantine_worker) {
+		struct vine_worker_info *reserved = t->quarantine_worker;
+		if (check_worker_against_task(q, reserved, t)) {
+			list_delete(holders);
+			return reserved;
+		}
+		if (worker_runs_tasks(reserved)) {
+			struct vine_worker_info *head = NULL;
+			struct skip_list_cursor *cur = skip_list_cursor_create(q->workers_by_capacity);
+			if (cur) {
+				skip_list_seek(cur, 0);
+				skip_list_get(cur, (void **)&head);
+				skip_list_cursor_delete(cur);
+			}
+			list_delete(holders);
+			if (head && head != reserved && !worker_runs_tasks(head) && check_worker_against_task(q, head, t)) {
+				return head;
+			}
+			return NULL;
+		}
+		vine_schedule_quarantine_release(t);
+	}
+
 	uint64_t stamp = ++q->schedule_stamp;
 	int64_t input_size = 0;
 	struct vine_file *unsourced = NULL;
@@ -1034,6 +1168,10 @@ struct vine_worker_info *vine_schedule_task_to_worker(struct vine_manager *q, st
 	/* Only holders of the input without a source were considered, and none could take the task. */
 	if (!best_worker && unsourced) {
 		t->blocking_inputs[0] = unsourced;
+	}
+
+	if (!best_worker && task_is_quarantined(t) && !t->quarantine_worker) {
+		quarantine_reserve(q, t);
 	}
 
 	return best_worker;
