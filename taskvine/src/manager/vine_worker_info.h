@@ -48,6 +48,16 @@ struct vine_worker_info {
 	int  transfer_port_active;
 	char *transfer_url;       /* worker(ip)?://transfer_addr:transfer_port */
 
+	/* Scratch space of vine_schedule_task_to_worker(): bytes of the task's inputs cached on this worker, valid only
+	 * while schedule_stamp equals the manager's schedule_stamp. */
+	int64_t schedule_cached_bytes;
+	uint64_t schedule_stamp;
+
+	/* Entry of the manager's capacity index (workers_by_capacity): the worker's free capacity priority when it was last
+	 * placed there, and its serial, which is unique among workers and zero while the worker is not in the index. */
+	double schedule_capacity;
+	uint64_t schedule_serial;
+
 	/* Worker condition that may affect task start or cancellation. */
 	int  draining;                          // if 1, worker does not accept anymore tasks. It is shutdown if no task running.
 	int  pending_removal;                   // if not 0, the vine_worker_disconnect_reason_t with which the worker will be removed
