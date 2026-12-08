@@ -938,6 +938,18 @@ but is still available on the manager's site, and can be recovered by submitting
 */
 int vine_prune_file(struct vine_manager *m, struct vine_file *f);
 
+/** Reset a temporary file to the state of a fresh declaration.
+A file has one creator. To let another task write a temporary file that an earlier task wrote, reset the file
+before the new task is submitted: its replicas are deleted from the workers, its recovery task and the metadata of
+earlier replicas (size, modification time) are dropped, and it is pending until the new task creates it.
+Tasks and declarations that refer to the file keep referring to it.
+A file that a task still being executed writes, or that a recovery task is creating, cannot be reset.
+@param m A manager object
+@param f A temporary file object.
+@return One if the file was reset, zero otherwise.
+*/
+int vine_reset_file(struct vine_manager *m, struct vine_file *f);
+
 //@}
 
 /** @name Functions - Managers */
