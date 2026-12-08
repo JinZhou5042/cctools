@@ -306,18 +306,21 @@ void send_complete_tasks(struct link *l)
 		p = itable_remove_any(procs_complete);
 		if (p->output_length <= 1024 && p->output_length > 0) {
 
-			char *output;
+			char *output = xxmalloc(p->output_length + 1);
 			int output_file = open(p->output_file_name, O_RDONLY);
-			output = malloc(p->output_length + 1);
-			full_read(output_file, output, p->output_length);
-			output[p->output_length] = '\0';
-			close(output_file);
+			ssize_t length = output_file >= 0 ? full_read(output_file, output, p->output_length) : -1;
+			if (output_file >= 0) {
+				close(output_file);
+			}
+			/* The manager reads exactly the length sent, so a short read or a NUL byte shortens the output. */
+			output[MAX(length, 0)] = '\0';
+			length = strlen(output);
 			send_async_message(l,
 					"complete %d %d %lld %lld %llu %llu %d %d\n%s",
 					p->result,
 					p->exit_code,
-					(long long)p->output_length,
-					(long long)p->output_length,
+					(long long)length,
+					(long long)length,
 					(unsigned long long)p->execution_start,
 					(unsigned long long)p->execution_end,
 					p->sandbox_size,
@@ -582,7 +585,7 @@ Send an asynchronous message to the manager indicating where the worker is liste
 static void send_transfer_address(struct link *manager)
 {
 	if (!vine_transfer_server_running()) {
-		send_async_message(manager, "info transfer_port_bind_failed\n");
+		send_async_message(manager, "info transfer_port_bind_failed %d-%d\n", options->transfer_port_min, options->transfer_port_max);
 		return;
 	}
 	char addr[LINK_ADDRESS_MAX];
@@ -2387,6 +2390,12 @@ int main(int argc, char *argv[])
 
 	/* Move to the workspace directory. */
 	chdir(workspace->workspace_dir);
+
+	/* A worker that was killed before it disconnected leaves its task sandboxes, partial transfers, and trash in a
+	 * workspace given with --workspace. A task of a later worker with the same task id would then find a sandbox that
+	 * holds the files of the earlier task, so everything but the cache, which vine_cache_load() checks, is removed. */
+	trash_setup(workspace->trash_dir);
+	vine_workspace_cleanup(workspace);
 
 	/* If the total number of cores was not set manually, fix it to the observed number of cores. */
 	if (options->cores_total < 1) {
