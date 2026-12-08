@@ -45,5 +45,6 @@ priority_queue_test
 progress_bar_test
 skip_list_test
 jx_print_number_test
+trash_budget_test
 hash_table_test
 itable_test

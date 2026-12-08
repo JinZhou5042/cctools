@@ -21,6 +21,7 @@ SOURCES = \
 	bucketing_exhaust_common.c \
 	bucketing_greedy_common.c \
 	bucketing_manager.c \
+	budget.c \
 	buffer.c \
 	catalog_query.c \
 	category.c \
@@ -149,6 +150,7 @@ HEADERS_PUBLIC = \
 	bucketing_exhaust_common.h \
 	bucketing_greedy_common.h \
 	bucketing_manager.h \
+	budget.h \
 	buffer.h \
 	category.h \
 	cctools.h \
@@ -208,7 +210,7 @@ PROGRAMS = $(MOST_PROGRAMS) catalog_query
 
 SCRIPTS = cctools_gpu_autodetect
 TARGETS = $(LIBRARIES) $(PRELOAD_LIBRARIES) $(PROGRAMS) $(TEST_PROGRAMS)
-TEST_PROGRAMS = auth_test disk_alloc_test jx_test microbench multirun jx_count_obj_test jx_canonicalize_test jx_merge_test hash_table_benchmark hash_table_test itable_test histogram_test category_test jx_binary_test bucketing_base_test bucketing_manager_test priority_queue_test progress_bar_test skip_list_test jx_print_number_test
+TEST_PROGRAMS = auth_test disk_alloc_test jx_test microbench multirun jx_count_obj_test jx_canonicalize_test jx_merge_test hash_table_benchmark hash_table_test itable_test histogram_test category_test jx_binary_test bucketing_base_test bucketing_manager_test priority_queue_test progress_bar_test skip_list_test jx_print_number_test trash_budget_test
 
 all: $(TARGETS) catalog_query
 
