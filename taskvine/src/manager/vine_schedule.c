@@ -14,6 +14,7 @@ See the file COPYING for details.
 
 #include "debug.h"
 #include "hash_table.h"
+#include "itable.h"
 #include "list.h"
 #include "priority_queue.h"
 #include "skip_list.h"
@@ -21,10 +22,11 @@ See the file COPYING for details.
 #include "random.h"
 #include "rmonitor_types.h"
 #include "rmsummary.h"
-#include "hash_table.h"
+#include "set.h"
 
 #include <limits.h>
 #include <math.h>
+#include <stdint.h>
 
 /* check whether worker has all fixed locations required for task */
 int check_fixed_location_worker(struct vine_manager *m, struct vine_worker_info *w, struct vine_task *t)
@@ -153,8 +155,9 @@ int check_worker_have_enough_disk_with_inputs(struct vine_manager *q, struct vin
  * If it returns true, the worker has either free slots for function calls or sufficient resources for regular tasks.
  * @param q         Manager info structure
  * @param w The worker info structure.
+ * @param count_gpus Whether free gpus count as resources for a regular task.
  */
-static int check_worker_have_committable_resources(struct vine_manager *q, struct vine_worker_info *w)
+static int check_worker_have_committable_resources(struct vine_manager *q, struct vine_worker_info *w, int count_gpus)
 {
 	/* Check if there are free slots on any of the running libraries */
 	if (w->current_libraries && itable_size(w->current_libraries) > 0) {
@@ -170,7 +173,7 @@ static int check_worker_have_committable_resources(struct vine_manager *q, struc
 
 	/* Check if there are free resources for tasks except function calls */
 	int cores_committable = w->resources->cores.total > 0 && (w->resources->cores.inuse < overcommitted_resource_total(q, w->resources->cores.total));
-	int gpus_committable = w->resources->gpus.total > 0 && (w->resources->gpus.inuse < overcommitted_resource_total(q, w->resources->gpus.total));
+	int gpus_committable = count_gpus && w->resources->gpus.total > 0 && (w->resources->gpus.inuse < overcommitted_resource_total(q, w->resources->gpus.total));
 	int memory_committable = w->resources->memory.total > 0 && (w->resources->memory.inuse < overcommitted_resource_total(q, w->resources->memory.total));
 	int disk_committable = w->resources->disk.total > 0 && (w->resources->disk.inuse < overcommitted_resource_total(q, w->resources->disk.total));
 
@@ -186,20 +189,9 @@ static int check_worker_have_committable_resources(struct vine_manager *q, struc
 	return 0;
 }
 
-/* Check if this task is compatible with this given worker by considering
- * resources availability, features, blocklist, and all other relevant factors.
- * Used by all scheduling methods for basic compatibility.
- * @param q The manager structure.
- * @param w The worker info structure.
- * @param t The task structure.
- * @return 0 if the task is not compatible with the worker, 1 otherwise.
- */
-
-int check_worker_against_task(struct vine_manager *q, struct vine_worker_info *w, struct vine_task *t)
+/* Check the conditions under which a worker accepts no task at all, apart from its free resources. */
+static int check_worker_is_available(struct vine_manager *q, struct vine_worker_info *w)
 {
-	/* THIS FUNCTION SHOULD NOT MODIFY t IN ANY WAY. */
-	/* Otherwise library templates are modified during the run. */
-
 	/* worker has not reported any resources yet */
 	if (w->resources->tag < 0 || w->resources->workers.total < 1 || w->end_time < 0) {
 		return 0;
@@ -235,8 +227,71 @@ int check_worker_against_task(struct vine_manager *q, struct vine_worker_info *w
 		return 0;
 	}
 
+	return 1;
+}
+
+/* Return true if this worker has room for a task now. */
+static int check_worker_accepts_tasks(struct vine_manager *q, struct vine_worker_info *w)
+{
+	return w->type == VINE_WORKER_TYPE_WORKER && check_worker_is_available(q, w) && check_worker_have_committable_resources(q, w, q->gpus_requested);
+}
+
+/* Return true if some worker has room for a task now. Otherwise no ready task can be dispatched, and the manager does
+ * not need to try each of them against each worker. Room needs a free function slot or a free core, unless idle GPUs
+ * count, so only workers whose capacity index priority is positive can have it, and the walk of the index stops at the
+ * first worker without free cores or slots. A busy run, where no worker has room, then costs O(1) per step instead of
+ * a pass over all workers. */
+int vine_schedule_any_worker_accepts_tasks(struct vine_manager *q)
+{
+	struct vine_worker_info *w;
+	if (q->gpus_requested) {
+		char *key;
+		HASH_TABLE_ITERATE(q->worker_table, key, w)
+		{
+			if (check_worker_accepts_tasks(q, w)) {
+				return 1;
+			}
+		}
+		return 0;
+	}
+
+	int accepts = 0;
+	struct skip_list_cursor *cur = skip_list_cursor_create(q->workers_by_capacity);
+	if (!cur) {
+		return 1;
+	}
+	skip_list_seek(cur, 0);
+	while (skip_list_get(cur, (void **)&w) && w->schedule_capacity > 0) {
+		if (check_worker_accepts_tasks(q, w)) {
+			accepts = 1;
+			break;
+		}
+		skip_list_next(cur);
+	}
+	skip_list_cursor_delete(cur);
+	return accepts;
+}
+
+/* Check if this task is compatible with this given worker by considering
+ * resources availability, features, blocklist, and all other relevant factors.
+ * Used by all scheduling methods for basic compatibility.
+ * @param q The manager structure.
+ * @param w The worker info structure.
+ * @param t The task structure.
+ * @return 0 if the task is not compatible with the worker, 1 otherwise.
+ */
+
+int check_worker_against_task(struct vine_manager *q, struct vine_worker_info *w, struct vine_task *t)
+{
+	/* THIS FUNCTION SHOULD NOT MODIFY t IN ANY WAY. */
+	/* Otherwise library templates are modified during the run. */
+
+	if (!check_worker_is_available(q, w)) {
+		return 0;
+	}
+
 	/* if worker has free resources to use */
-	if (!check_worker_have_committable_resources(q, w)) {
+	if (!check_worker_have_committable_resources(q, w, 1)) {
 		return 0;
 	}
 
@@ -350,6 +405,262 @@ static int count_worker_free_cores(struct vine_manager *q, struct vine_worker_in
 	return free_cores;
 }
 
+/* Return the part of a worker's VINE_SCHEDULE_FILES priority that does not depend on the task: a fraction below one
+ * byte that grows with the worker's free cores and function slots. */
+static double free_capacity_priority(struct vine_manager *q, struct vine_worker_info *w)
+{
+	int free_cores = count_worker_free_cores(q, w);
+	return (double)free_cores / (free_cores + 1);
+}
+
+/* The capacity index (q->workers_by_capacity) holds every worker of worker_table, ordered by free_capacity_priority(),
+ * highest first, and then by the order in which the workers connected. An entry is keyed by (schedule_capacity,
+ * -schedule_serial), so it is found and moved in O(log W) without a scan. */
+
+void vine_schedule_capacity_index_add(struct vine_manager *q, struct vine_worker_info *w)
+{
+	if (w->schedule_serial) {
+		return;
+	}
+	w->schedule_serial = ++q->worker_serial;
+	w->schedule_capacity = free_capacity_priority(q, w);
+	skip_list_insert(q->workers_by_capacity, w, w->schedule_capacity, -(double)w->schedule_serial);
+}
+
+/* Take a worker's entry out of the capacity index. */
+static void capacity_index_unlink(struct vine_manager *q, struct vine_worker_info *w)
+{
+	double priority[] = {w->schedule_capacity, -(double)w->schedule_serial};
+	if (!skip_list_remove_by_priority_arr(q->workers_by_capacity, priority)) {
+		fatal("worker %s is missing from the capacity index", w->addrport);
+	}
+}
+
+void vine_schedule_capacity_index_remove(struct vine_manager *q, struct vine_worker_info *w)
+{
+	if (!w->schedule_serial) {
+		return;
+	}
+	capacity_index_unlink(q, w);
+	w->schedule_serial = 0;
+}
+
+void vine_schedule_capacity_index_update(struct vine_manager *q, struct vine_worker_info *w)
+{
+	if (!w->schedule_serial) {
+		return;
+	}
+	double capacity = free_capacity_priority(q, w);
+	if (capacity == w->schedule_capacity) {
+		return;
+	}
+	capacity_index_unlink(q, w);
+	w->schedule_capacity = capacity;
+	skip_list_insert(q->workers_by_capacity, w, w->schedule_capacity, -(double)w->schedule_serial);
+}
+
+void vine_schedule_capacity_index_update_all(struct vine_manager *q)
+{
+	char *key;
+	struct vine_worker_info *w;
+	HASH_TABLE_ITERATE(q->worker_table, key, w)
+	{
+		vine_schedule_capacity_index_update(q, w);
+	}
+}
+
+/* Return true if a worker of worker_table is a candidate for the task before the full check of
+ * check_worker_against_task(). The inputs of the task were counted in the worker's scratch space under stamp. */
+static int worker_is_candidate(struct vine_manager *q, struct vine_worker_info *w, uint64_t stamp, int64_t input_size)
+{
+	/* briefly skip uninitialized workers, more detailed checks are performed in @check_worker_against_task */
+	if (!w || !w->resources || w->type != VINE_WORKER_TYPE_WORKER || w->draining) {
+		return 0;
+	}
+
+	/* if task groups are enabled, skip workers that are running a group task */
+	if (q->task_groups_enabled && w->tasks_committed > 0) {
+		uint64_t tidg;
+		struct vine_task *tg;
+		ITABLE_ITERATE(w->current_tasks, tidg, tg)
+		{
+			if (tg->group_id) {
+				return 0;
+			}
+		}
+	}
+
+	/* skip this worker if the available cache space drops below 0 after the task is dispatched */
+	int64_t cached_input_size = w->schedule_stamp == stamp ? w->schedule_cached_bytes : 0;
+	int64_t uncached_input_size = input_size - cached_input_size;
+	int64_t available_cache_space_after_task_dispatch = MEGABYTES_TO_BYTES(w->resources->disk.total) - (w->inuse_cache + uncached_input_size);
+	if (available_cache_space_after_task_dispatch <= 0) {
+		return 0;
+	}
+
+	return 1;
+}
+
+/* Return the priority of a candidate worker for the task under the selection algorithm a. */
+static double worker_priority(struct vine_manager *q, struct vine_worker_info *w, int a, uint64_t stamp, int64_t input_size)
+{
+	/* the size of cached and uncached input files on the worker */
+	int64_t cached_input_size = w->schedule_stamp == stamp ? w->schedule_cached_bytes : 0;
+	int64_t uncached_input_size = input_size - cached_input_size;
+
+	switch (a) {
+	case VINE_SCHEDULE_FILES:
+		/* Find the worker that has the largest quantity of cached data needed by this task,
+		 * so as to minimize transfer work that must be done by the manager. Among workers with equal cached
+		 * data, such as every worker for a task without cached inputs, the one with the most free cores or
+		 * function slots wins, through a fraction below one byte. Otherwise ties go to the same workers in
+		 * table order whenever they have room, which piles short tasks and their outputs onto a few workers. */
+		return cached_input_size + free_capacity_priority(q, w);
+	case VINE_SCHEDULE_DISK:
+		/* Find the worker that will be left with the most disk space if the task is finished there */
+		return MEGABYTES_TO_BYTES(w->resources->disk.total) - (w->inuse_cache + uncached_input_size);
+	case VINE_SCHEDULE_WORST:
+		/* Find the worker that is the "worst fit" for this task, meaning the worker with the most free cores.
+		 * We don't check on memory or disk because if there are no free cores, then the task will not fit anyway. */
+		return count_worker_free_cores(q, w);
+	case VINE_SCHEDULE_TIME:
+		/* Find the worker that produced the fastest runtime of prior tasks. */
+		return w->total_tasks_complete == 0 ? HUGE_VAL : -(double)(w->total_task_time + w->total_transfer_time) / w->total_tasks_complete;
+	case VINE_SCHEDULE_FCFS:
+		/* Deprecated, same as random */
+	case VINE_SCHEDULE_RAND:
+	default:
+		/* Default to random selection. */
+		return random_double();
+	}
+}
+
+/* Advance the cursor over the capacity index to the next candidate that holds no input of the task and return it, or
+ * return NULL at the end of the index. A worker that holds an input is ranked with its cached bytes instead. */
+static struct vine_worker_info *next_capacity_candidate(struct vine_manager *q, struct skip_list_cursor *cur, uint64_t stamp, int64_t input_size)
+{
+	struct vine_worker_info *w;
+	while (skip_list_get(cur, (void **)&w)) {
+		skip_list_next(cur);
+		if (w->schedule_stamp != stamp && worker_is_candidate(q, w, stamp, input_size)) {
+			return w;
+		}
+	}
+	return NULL;
+}
+
+/* Return the first worker that passes check_worker_against_task() in the order of VINE_SCHEDULE_FILES. A worker that
+ * holds no input of the task has priority free_capacity_priority(), the order of the capacity index, so only the
+ * holders are ranked here, with their cached bytes, and the two orders are merged. Workers are thus tried in the same
+ * order as a ranking of every worker, at a cost of O(holders) plus O(log W) per worker tried instead of O(W). A holder
+ * may have left worker_table while it is pending removal, which its serial of zero shows. */
+static struct vine_worker_info *find_worker_by_files(struct vine_manager *q, struct vine_task *t, struct list *holders, uint64_t stamp, int64_t input_size)
+{
+	/* The queue ranks only holders, so it is created for them when the first one is a candidate. A task whose inputs no
+	 * worker holds then allocates none. */
+	struct priority_queue *ranked = NULL;
+	struct vine_worker_info *w;
+	LIST_ITERATE(holders, w)
+	{
+		if (w->schedule_serial && worker_is_candidate(q, w, stamp, input_size)) {
+			if (!ranked) {
+				ranked = priority_queue_create(list_size(holders));
+				if (!ranked) {
+					return NULL;
+				}
+			}
+			priority_queue_push(ranked, w, worker_priority(q, w, VINE_SCHEDULE_FILES, stamp, input_size));
+		}
+	}
+
+	struct skip_list_cursor *cur = skip_list_cursor_create(q->workers_by_capacity);
+	if (!cur) {
+		if (ranked) {
+			priority_queue_delete(ranked);
+		}
+		return NULL;
+	}
+	skip_list_seek(cur, 0);
+	struct vine_worker_info *next = next_capacity_candidate(q, cur, stamp, input_size);
+
+	struct vine_worker_info *best_worker = NULL;
+	while (1) {
+		if (ranked && priority_queue_size(ranked) > 0 && (!next || priority_queue_get_top_priority(ranked) >= next->schedule_capacity)) {
+			w = priority_queue_pop(ranked);
+		} else if (next) {
+			w = next;
+			next = next_capacity_candidate(q, cur, stamp, input_size);
+		} else {
+			break;
+		}
+		if (check_worker_against_task(q, w, t)) {
+			best_worker = w;
+			break;
+		}
+	}
+
+	skip_list_cursor_delete(cur);
+	if (ranked) {
+		priority_queue_delete(ranked);
+	}
+	return best_worker;
+}
+
+/* The number of holders from which an input is not ranked holder by holder when it is the only input with holders
+ * (find_worker_by_wide_input()). Below it, ranking the holders costs little. */
+#define VINE_SCHEDULE_WIDE_HOLDERS 32
+
+/* Return the first worker that passes check_worker_against_task() in the order of VINE_SCHEDULE_FILES for a task whose
+ * only input with holders is wide, which holders hold. Every holder caches the same bytes of the task, wide->size > 0,
+ * so they rank above every other worker and among themselves by free capacity, the order of the capacity index: the
+ * index is walked for holders first and then for the others, the order find_worker_by_files() would produce, at
+ * O(log W) per worker tried instead of O(holders). An input held by every worker, as a broadcast or fanout one is,
+ * otherwise makes each dispatch O(workers). */
+static struct vine_worker_info *find_worker_by_wide_input(struct vine_manager *q, struct vine_task *t, struct vine_file *wide, struct set *holders, uint64_t stamp, int64_t input_size)
+{
+	struct skip_list_cursor *cur = skip_list_cursor_create(q->workers_by_capacity);
+	if (!cur) {
+		return NULL;
+	}
+	struct vine_worker_info *best_worker = NULL;
+	for (int holding = 1; holding >= 0 && !best_worker; holding--) {
+		struct vine_worker_info *w;
+		skip_list_seek(cur, 0);
+		while (skip_list_get(cur, (void **)&w)) {
+			skip_list_next(cur);
+			if (!set_lookup(holders, w) != !holding) {
+				continue;
+			}
+			if (holding) {
+				w->schedule_stamp = stamp;
+				w->schedule_cached_bytes = wide->size;
+			}
+			if (worker_is_candidate(q, w, stamp, input_size) && check_worker_against_task(q, w, t)) {
+				best_worker = w;
+				break;
+			}
+		}
+	}
+	skip_list_cursor_delete(cur);
+	return best_worker;
+}
+
+/* Count an input of size bytes in the scratch space of each of its holders under stamp, and list each holder once. */
+static void count_holders(struct set *input_holders, struct list *holders, uint64_t stamp, int64_t size)
+{
+	struct vine_worker_info *holder;
+	int holder_iteration;
+	SET_ITERATE(input_holders, holder_iteration, holder)
+	{
+		if (holder->schedule_stamp != stamp) {
+			holder->schedule_stamp = stamp;
+			holder->schedule_cached_bytes = 0;
+			list_push_tail(holders, holder);
+		}
+		holder->schedule_cached_bytes += size;
+	}
+}
+
 /* Select the best worker for this task, based on the current scheduling mode. */
 
 struct vine_worker_info *vine_schedule_task_to_worker(struct vine_manager *q, struct vine_task *t)
@@ -358,9 +669,8 @@ struct vine_worker_info *vine_schedule_task_to_worker(struct vine_manager *q, st
 		return NULL;
 	}
 
-	/* first sort by the strategy-specific criterion, then run @check_worker_against_task on the sorted list */
-	struct priority_queue *workers = priority_queue_create(0);
-	if (!workers) {
+	struct list *holders = list_create();
+	if (!holders) {
 		return NULL;
 	}
 
@@ -370,101 +680,68 @@ struct vine_worker_info *vine_schedule_task_to_worker(struct vine_manager *q, st
 		a = q->worker_selection_algorithm;
 	}
 
-	char *key;
-	struct vine_worker_info *w;
-	HASH_TABLE_ITERATE(q->worker_table, key, w)
+	/* Add up the cached bytes of the task's inputs per worker from the workers that hold each input, which costs one
+	 * lookup per input instead of one per input and worker. file_worker_table lists a worker for every replica that
+	 * the worker's current_files holds, in any state. Each holder is listed once in holders. */
+	uint64_t stamp = ++q->schedule_stamp;
+	int64_t input_size = 0;
+	/* The first input with at least VINE_SCHEDULE_WIDE_HOLDERS holders, whose holders are visited only if another input
+	 * has holders (find_worker_by_wide_input()). */
+	struct vine_file *wide = NULL;
+	struct set *wide_holders = NULL;
+	struct vine_mount *m;
+	LIST_ITERATE(t->input_mounts, m)
 	{
-		/* briefly skip uninitialized workers, more detailed checks are performed in @check_worker_against_task */
-		if (!w || !w->resources || w->type != VINE_WORKER_TYPE_WORKER || w->draining) {
+		if (!m || !m->file) {
 			continue;
 		}
-
-		/* if task groups are enabled, skip workers that are running a group task */
-		if (q->task_groups_enabled) {
-			if (w->tasks_committed > 0) {
-				uint64_t tidg;
-				struct vine_task *tg;
-				int running_group_task = 0;
-				ITABLE_ITERATE(w->current_tasks, tidg, tg)
-				{
-					if (tg->group_id) {
-						running_group_task = 1;
-						break;
-					}
-				}
-				if (running_group_task) {
-					continue;
-				}
-			}
-		}
-
-		/* compute the size of cached and uncached input files on the worker */
-		int64_t uncached_input_size = 0;
-		int64_t cached_input_size = 0;
-		struct vine_mount *m;
-		LIST_ITERATE(t->input_mounts, m)
-		{
-			if (!m || !m->file) {
-				continue;
-			}
-
-			struct vine_file_replica *replica = vine_file_replica_table_lookup(w, m->file->cached_name);
-			if (replica) {
-				cached_input_size += m->file->size;
-			} else {
-				uncached_input_size += m->file->size;
-			}
-		}
-
-		int64_t available_cache_space_after_task_dispatch = MEGABYTES_TO_BYTES(w->resources->disk.total) - (w->inuse_cache + uncached_input_size);
-
-		/* skip this worker if the available cache space drops below 0 after the task is dispatched */
-		if (available_cache_space_after_task_dispatch <= 0) {
+		input_size += m->file->size;
+		struct set *input_holders = hash_table_lookup(q->file_worker_table, m->file->cached_name);
+		if (!input_holders) {
 			continue;
 		}
-
-		double priority = 0;
-
-		switch (a) {
-		case VINE_SCHEDULE_FILES:
-			/* Find the worker that has the largest quantity of cached data needed by this task,
-			 * so as to minimize transfer work that must be done by the manager. */
-			priority = cached_input_size;
-			break;
-		case VINE_SCHEDULE_DISK:
-			/* Find the worker that will be left with the most disk space if the task is finished there */
-			priority = available_cache_space_after_task_dispatch;
-			break;
-		case VINE_SCHEDULE_WORST:
-			/* Find the worker that is the "worst fit" for this task, meaning the worker with the most free cores.
-			 * We don't check on memory or disk because if there are no free cores, then the task will not fit anyway. */
-			priority = count_worker_free_cores(q, w);
-			break;
-		case VINE_SCHEDULE_TIME:
-			/* Find the worker that produced the fastest runtime of prior tasks. */
-			priority = w->total_tasks_complete == 0 ? HUGE_VAL : -(double)(w->total_task_time + w->total_transfer_time) / w->total_tasks_complete;
-			break;
-		case VINE_SCHEDULE_FCFS:
-			/* Deprecated, same as random */
-		case VINE_SCHEDULE_RAND:
-		default:
-			/* Default to random selection. */
-			priority = random_double();
-			break;
+		if (a == VINE_SCHEDULE_FILES && !wide && m->file->size > 0 && set_size(input_holders) >= VINE_SCHEDULE_WIDE_HOLDERS) {
+			wide = m->file;
+			wide_holders = input_holders;
+			continue;
 		}
-
-		priority_queue_push(workers, w, priority);
+		count_holders(input_holders, holders, stamp, m->file->size);
 	}
 
 	struct vine_worker_info *best_worker = NULL;
-	while ((w = priority_queue_pop(workers))) {
-		if (check_worker_against_task(q, w, t)) {
-			best_worker = w;
-			break;
+
+	if (wide && list_size(holders) == 0) {
+		best_worker = find_worker_by_wide_input(q, t, wide, wide_holders, stamp, input_size);
+	} else if (a == VINE_SCHEDULE_FILES) {
+		if (wide) {
+			/* Another input has holders, so the wide input's holders are ranked with theirs. */
+			count_holders(wide_holders, holders, stamp, wide->size);
+		}
+		best_worker = find_worker_by_files(q, t, holders, stamp, input_size);
+	} else {
+		/* Other algorithms rank every worker by the strategy-specific criterion, then run @check_worker_against_task
+		 * on the sorted list. */
+		struct priority_queue *workers = priority_queue_create(0);
+		if (workers) {
+			char *key;
+			struct vine_worker_info *w;
+			HASH_TABLE_ITERATE(q->worker_table, key, w)
+			{
+				if (worker_is_candidate(q, w, stamp, input_size)) {
+					priority_queue_push(workers, w, worker_priority(q, w, a, stamp, input_size));
+				}
+			}
+			while ((w = priority_queue_pop(workers))) {
+				if (check_worker_against_task(q, w, t)) {
+					best_worker = w;
+					break;
+				}
+			}
+			priority_queue_delete(workers);
 		}
 	}
 
-	priority_queue_delete(workers);
+	list_delete(holders);
 
 	return best_worker;
 }
