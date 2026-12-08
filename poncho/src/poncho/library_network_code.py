@@ -120,8 +120,15 @@ def read_message(in_pipe_fd):
         else:
             buffer_len += c
     buffer_len = int(buffer_len)
-    # now read the buffer to get invocation details
-    return str(os.read(in_pipe_fd, buffer_len), encoding="utf-8")
+    # now read the buffer to get invocation details, which the worker may write in several pieces
+    data = b""
+    while len(data) < buffer_len:
+        chunk = os.read(in_pipe_fd, buffer_len - len(data))
+        if chunk == b"":
+            stdout_timed_message(f"can't read the invocation from in_pipe_fd {in_pipe_fd}")
+            exit(1)
+        data += chunk
+    return str(data, encoding="utf-8")
 
 
 # The number of modules loaded and the limit when the native thread pools were last limited.
