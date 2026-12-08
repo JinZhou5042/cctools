@@ -46,3 +46,5 @@ progress_bar_test
 skip_list_test
 hash_table_test
 itable_test
+link_writer_test
+link_poll_set_test

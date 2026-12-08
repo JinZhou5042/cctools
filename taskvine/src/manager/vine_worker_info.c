@@ -11,6 +11,8 @@ See the file COPYING for details.
 #include "vine_resources.h"
 #include "vine_task.h"
 
+#include "link_writer.h"
+
 struct vine_worker_info *vine_worker_create(struct link *lnk)
 {
 	struct vine_worker_info *w = malloc(sizeof(*w));
@@ -21,6 +23,11 @@ struct vine_worker_info *vine_worker_create(struct link *lnk)
 
 	w->type = VINE_WORKER_TYPE_UNKNOWN;
 	w->link = lnk;
+	w->lw = link_writer_create(lnk);
+	if (!w->lw) {
+		free(w);
+		return 0;
+	}
 
 	w->hostname = strdup("unknown");
 	w->os = strdup("unknown");
@@ -55,6 +62,7 @@ void vine_worker_delete(struct vine_worker_info *w)
 {
 	if (w->link)
 		link_close(w->link);
+	link_writer_delete(w->lw);
 
 	free(w->hostname);
 	free(w->os);
