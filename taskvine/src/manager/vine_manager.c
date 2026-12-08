@@ -1581,6 +1581,12 @@ static void add_worker(struct vine_manager *q)
 	link_keepalive(link, 1);
 	link_tune(link, LINK_TUNE_INTERACTIVE);
 
+	/* The TLS handshake and the password check exchange a few short messages on the manager's thread, so a client
+	 * that sends nothing must not hold the manager: together they get one deadline of short-timeout. The handshake
+	 * used to wait as long as the client took, which stalled every vine_wait() behind a client that connected and
+	 * sent nothing. */
+	time_t stoptime = time(0) + q->short_timeout;
+
 	if (!link_address_remote(link, addr, &port)) {
 		link_close(link);
 		return;
@@ -1589,7 +1595,7 @@ static void add_worker(struct vine_manager *q)
 	debug(D_VINE, "worker %s:%d connected", addr, port);
 
 	if (q->ssl_enabled) {
-		if (link_ssl_wrap_accept(link, q->ssl_key, q->ssl_cert)) {
+		if (link_ssl_wrap_accept_stoptime(link, q->ssl_key, q->ssl_cert, stoptime)) {
 			debug(D_VINE, "worker %s:%d completed ssl connection", addr, port);
 		} else {
 			debug(D_VINE, "worker %s:%d failed ssl connection", addr, port);
@@ -1602,7 +1608,7 @@ static void add_worker(struct vine_manager *q)
 
 	if (q->password) {
 		debug(D_VINE, "worker %s:%d authenticating", addr, port);
-		if (!link_auth_password(link, q->password, time(0) + q->short_timeout)) {
+		if (!link_auth_password(link, q->password, stoptime)) {
 			debug(D_VINE | D_NOTICE, "worker %s:%d presented the wrong password", addr, port);
 			link_close(link);
 			return;

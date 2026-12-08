@@ -148,6 +148,15 @@ If successful, the connection is now encrypted.
 */
 int link_ssl_wrap_accept(struct link *lnk, const char *key, const char *cert);
 
+/** Wrap an accepted link with an ssl context, giving up at a stoptime.
+@param lnk A link returned from @ref link_accept
+@param key   The ssl key of the server.
+@param cert  The ssl cert of the server.
+@param stoptime The absolute time at which to give up, or @ref LINK_FOREVER.
+@return 0 on failure, 1 on success
+*/
+int link_ssl_wrap_accept_stoptime(struct link *lnk, const char *key, const char *cert, time_t stoptime);
+
 
 /** Read data from a connection.
 This call will block until the given number of bytes have been read,

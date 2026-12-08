@@ -1,0 +1,43 @@
+#!/bin/sh
+set -e
+
+# Check the TLS handshake deadline: a client that stalls its handshake holds vine_wait() at most
+# short-timeout plus one step.
+
+. ../../dttools/test/test_runner_common.sh
+
+import_config_val CCTOOLS_PYTHON_TEST_EXEC
+import_config_val CCTOOLS_PYTHON_TEST_DIR
+import_config_val CCTOOLS_OPENSSL_AVAILABLE
+
+export PYTHONPATH=$(pwd)/../../test_support/python_modules/${CCTOOLS_PYTHON_TEST_DIR}:$PYTHONPATH
+export PATH=$(dirname "${CCTOOLS_PYTHON_TEST_EXEC}"):$PATH
+
+check_needed()
+{
+	[ -n "${CCTOOLS_PYTHON_TEST_EXEC}" ] || return 1
+	[ "${CCTOOLS_OPENSSL_AVAILABLE}" = yes ] || return 1
+	"${CCTOOLS_PYTHON_TEST_EXEC}" -c "import cloudpickle" || return 1
+
+	return 0
+}
+
+prepare()
+{
+	return 0
+}
+
+run()
+{
+	${CCTOOLS_PYTHON_TEST_EXEC} vine_python_tls_handshake.py
+}
+
+clean()
+{
+	rm -rf vine-run-info
+	return 0
+}
+
+dispatch "$@"
+
+# vim: set noexpandtab tabstop=4:

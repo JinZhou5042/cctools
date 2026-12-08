@@ -665,14 +665,14 @@ struct link *link_serve(int port)
 
 int link_ssl_wrap_accept(struct link *link, const char *key, const char *cert)
 {
+	return link_ssl_wrap_accept_stoptime(link, key, cert, LINK_FOREVER);
+}
+
+int link_ssl_wrap_accept_stoptime(struct link *link, const char *key, const char *cert, time_t stoptime)
+{
 #ifdef HAS_OPENSSL
 	if (key && cert) {
 		debug(D_TCP, "accepting ssl state for %s port %d", link->raddr, link->rport);
-
-		/* go to blocking mode during handshake */
-		if (!link_nonblocking(link, 0)) {
-			return 0;
-		}
 
 		link->ctx = _create_ssl_context();
 		_set_ssl_keys(link->ctx, key, cert);
@@ -680,16 +680,29 @@ int link_ssl_wrap_accept(struct link *link, const char *key, const char *cert)
 		link->ssl = SSL_new(link->ctx);
 		SSL_set_fd(link->ssl, link->fd);
 
-		int ret = SSL_accept(link->ssl);
+		/* The link stays non-blocking, so a client that stops in the middle of the handshake fails it at the
+		 * stoptime instead of holding the caller forever. */
+		int ret;
+		while ((ret = SSL_accept(link->ssl)) <= 0) {
+			int ready = 0;
+			switch (SSL_get_error(link->ssl, ret)) {
+			case SSL_ERROR_WANT_READ:
+				ready = link_sleep(link, stoptime, 1, 0);
+				break;
+			case SSL_ERROR_WANT_WRITE:
+				ready = link_sleep(link, stoptime, 0, 1);
+				break;
+			default:
+				break;
+			}
+			if (!ready) {
+				break;
+			}
+		}
 		if (ret <= 0) {
 			debug(D_SSL, "ssl accept failed from %s port %d", link->raddr, link->rport);
 			ERR_print_errors_cb(_ssl_errors_cb, /* use warn */ (void *)1);
 			ret = 0;
-		}
-
-		if (!link_nonblocking(link, 1)) {
-			debug(D_SSL, "Could not switch link back to non-blocking after SSL handshake: %s", strerror(errno));
-			return 0;
 		}
 
 		return ret;
