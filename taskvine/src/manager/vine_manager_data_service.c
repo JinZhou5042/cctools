@@ -1860,31 +1860,42 @@ int vine_manager_data_service_inline_read(struct vine_manager *manager, struct v
 	return 1;
 }
 
-/* Return a Worker that holds a READY replica of the file and can send it to the vault, or NULL. A checkpoint does not
- * count against the transfers that its source serves to other Workers, so a Worker whose outputs are checkpointed still
- * serves the tasks that read them. A small file comes over the control connection, which every connected Worker answers
- * in its main loop, so the first holder from a random start sends it. A large file comes over a connection to the
- * Worker's transfer port, so it needs a holder whose port is active, that sends fewer than worker-source-max-checkpoints
- * checkpoints, and that had no transfer failure within the transient error interval.
+/* How a receive is admitted. A required receive is admitted beyond the vault limit and the bound of inline receives
+ * in flight. An urgent one only beyond that bound. */
+typedef enum {
+	RECEIVE_CHECKPOINT = 0,
+	RECEIVE_URGENT = 1,
+	RECEIVE_REQUIRED = 2,
+} receive_kind_t;
+
+/* Return a Worker that holds a READY replica of the file and can send it to the vault, or NULL. Neither kind of
+ * checkpoint counts against the limits on the transfers that a source serves to other Workers, so a Worker that anchors
+ * its outputs still serves the tasks that read them, and the reverse. A Worker answers an inline request in its main
+ * loop over its control connection, without limit, and the first eligible holder from a random start sends it: under
+ * the transfer limits, a small result whose Worker was sending a 64 MB checkpoint waited for that checkpoint, up to a
+ * minute into a busy vault disk. A large file, received over a connection, needs a Worker that sends fewer than worker-source-max-checkpoints checkpoints and had no transfer failure within the
+ * transient error interval. While checkpoints counted among a source's transfers, one 128 MiB checkpoint held every reader of
+ * the source back for its 16 s, and readers held back anchoring.
  *
  * A large file also leaves through its source's network link, which the Workers of one host share with the readers they
- * serve, so it is sent from a holder whose host sends nothing to other Workers, else the fewest bytes, files, and then
+ * serve, so it is sent from a holder whose host sends nothing to other Workers, the fewest bytes, files, and then
  * checkpoints first. Checkpoints of a host only rank it, because they slow each other but no reader. When the host of
- * every holder sends files to other Workers, the checkpoint waits (busy is set and NULL returned) for the transfers in
+ * every holder sends files to other Workers, a checkpoint waits (busy is set and NULL returned) for the transfers in
  * progress at its first such refusal (file->checkpoint_deferred), not for ones that start later, so it waits at most
- * for those transfers to end, which they do within the peer transfer timeout or with their Worker's removal. On a
- * cluster whose hosts with 1 Gb/s links ran up to 5 Workers, readers of a file whose host was sending a checkpoint moved
- * 24 MB/s instead of 78.
+ * for those transfers to end, which they do within the peer transfer timeout or with their Worker's removal. A fetch,
+ * which the application needs now, takes the least loaded holder at once. Decided on 2026-10-23: on the cluster, hosts
+ * with 1 Gb/s links ran up to 5 Workers, and readers of a file whose host was sending a checkpoint moved 24 MB/s
+ * instead of 78.
  *
- * A host whose link is far slower than the others' (vine_current_transfers_host_is_slow()) takes several times as long
- * for a checkpoint, during which the sends to the readers of its other files share its link, so a holder on such a host
- * comes after every holder on another host, it sends one checkpoint at a time, and it sends only while its host sends
- * nothing to other Workers, for up to VINE_DATA_SLOW_HOST_WAIT after the first refusal, and then as any host. On the
- * same cluster, two hosts with 1 Gb/s links sent 32 MB checkpoints in 0.65 s (0.16 s elsewhere), 40% of them begun
- * while their hosts sent files to readers, and a send that overlapped a checkpoint took 0.96 s instead of 0.45 s.
- * Without the limit of one, the checkpoints that waited the full time left together, up to 10 at once, and each took
- * 1.7 s. Costs O(holders). */
-static struct vine_worker_info *find_checkpoint_source(struct vine_manager *manager, struct vine_file *file, int inline_receive, int *busy)
+ * A host whose link is far slower than the others' (vine_current_transfers_host_rate()) takes several times as long for
+ * a checkpoint, during which the sends to the readers of its other files share its link, so a holder on such a host comes
+ * after every holder on another host, it sends one checkpoint at a time, and it sends only while its host sends
+ * nothing to other Workers, for up to VINE_DATA_SLOW_HOST_WAIT after the first refusal, and then as any host. Decided
+ * on 2026-10-24: on the cluster, two hosts with 1 Gb/s links sent 32 MB checkpoints in 0.65 s (0.16 s elsewhere),
+ * 40% of them begun while their hosts sent files to readers, and a send that overlapped a checkpoint took 0.96 s instead of
+ * 0.45 s. Without the limit of one, the checkpoints that waited the full time left together, up to 10 at once, and
+ * each took 1.7 s. Costs O(holders). */
+static struct vine_worker_info *find_checkpoint_source(struct vine_manager *manager, struct vine_file *file, int inline_receive, receive_kind_t kind, int *busy)
 {
 	*busy = 0;
 	struct set *workers = hash_table_lookup(manager->file_worker_table, file->cached_name);
@@ -2090,10 +2101,11 @@ int vine_manager_data_service_vault_shared_path(struct vine_manager *manager, st
 	return 1;
 }
 
-vine_manager_checkpoint_result_t vine_manager_data_service_checkpoint(struct vine_manager *manager, struct vine_file *file, void (*complete)(void *, struct vine_file *, int), void *argument)
+/* Admit a receive of a temporary file into the vault. */
+static vine_manager_checkpoint_result_t admit_receive(struct vine_manager *manager, struct vine_file *file, receive_kind_t kind, void (*complete)(void *, struct vine_file *, int), void *argument)
 {
 	struct vine_manager_data_service *ds = manager->ds;
-	if (!ds || !file || file->type != VINE_TEMP) {
+	if (!file || file->type != VINE_TEMP) {
 		return VINE_CHECKPOINT_NO_SOURCE;
 	}
 	if (vine_manager_data_service_vault_contains(manager, file)) {
@@ -2121,32 +2133,49 @@ vine_manager_checkpoint_result_t vine_manager_data_service_checkpoint(struct vin
 	 * while a lower tier takes checkpoints, placed in one or given room by a displacement. */
 	int over = !tier_has_room(&ds->tiers[0], size);
 	int beyond = over && tier_below(ds, 0) > 0;
+	if (beyond && inline_receive && kind == RECEIVE_REQUIRED) {
+		/* A small file that the application needs now, and that the limit leaves no room for, comes over a connection
+		 * into a lower tier, because a file that comes inline never goes there. */
+		inline_receive = 0;
+	}
 	int64_t counted = MAX(size, VINE_DATA_INLINE_MINIMUM);
 	/* A checkpoint of at least VINE_DATA_SHARED_MIN_BYTES goes only to the shared tier. While the tier is full or no
 	 * holder may write it, it stays in Worker caches, and the caller asks again later. A smaller one takes the tiers
 	 * that the Manager writes, by the rule below, and the shared tier only when they have no room for it. */
-	int shared = shared_tier_takes(ds, file);
+	int shared = kind == RECEIVE_CHECKPOINT && shared_tier_takes(ds, file);
 	if (shared && size >= VINE_DATA_SHARED_MIN_BYTES) {
 		return start_store(manager, file, size, complete, argument);
 	}
-	if (inline_receive ? ds->inline_flight + counted > VINE_DATA_INLINE_FLIGHT : slots_in_use(ds, 1) >= VINE_DATA_RECEIVE_SLOTS) {
+	/* Only a ready task's wait for a file that comes inline makes it urgent. Other files keep the checkpoint order. */
+	if (kind == RECEIVE_URGENT && !inline_receive) {
 		return VINE_CHECKPOINT_BUSY;
 	}
-	if (over && !beyond) {
+	if (inline_receive ? kind == RECEIVE_CHECKPOINT && ds->inline_flight + counted > VINE_DATA_INLINE_FLIGHT : slots_in_use(ds, 1) >= VINE_DATA_RECEIVE_SLOTS) {
+		return VINE_CHECKPOINT_BUSY;
+	}
+	if (kind != RECEIVE_REQUIRED && over && !beyond) {
 		/* A checkpoint that the tiers of the Manager have no room for goes to the shared tier, whatever its size. */
 		return shared ? start_store(manager, file, size, complete, argument) : VINE_CHECKPOINT_FULL;
 	}
 	int busy;
-	struct vine_worker_info *worker = find_checkpoint_source(manager, file, inline_receive, &busy);
+	struct vine_worker_info *worker = find_checkpoint_source(manager, file, inline_receive, kind, &busy);
 	if (busy) {
 		return VINE_CHECKPOINT_BUSY;
 	}
 	if (!worker || strlen(file->cached_name) >= VINE_DATA_LINE_MAX / 3) {
 		return VINE_CHECKPOINT_NO_SOURCE;
 	}
-	/* The tier is planned here, where the size is known and a source exists, before the get is sent. */
+	/* The tier is planned here, where the size is known and a source exists, before the get is sent. A file that the
+	 * application needs now never waits for a displacement: it takes the first tier with room, and the top tier
+	 * beyond its limit when none has, which only happens when every lower tier is bounded and full. */
 	int tier = 0;
-	if (beyond) {
+	if (beyond && kind == RECEIVE_REQUIRED) {
+		for (int k = tier_below(ds, 0); k > 0 && tier == 0; k = tier_below(ds, k)) {
+			if (tier_has_room(&ds->tiers[k], size)) {
+				tier = k;
+			}
+		}
+	} else if (beyond) {
 		vine_manager_checkpoint_result_t refused;
 		tier = tier_place(ds, 0, size, inline_receive, &refused);
 		if (tier < 0 && refused == VINE_CHECKPOINT_FULL && shared) {
@@ -2210,6 +2239,150 @@ vine_manager_checkpoint_result_t vine_manager_data_service_checkpoint(struct vin
 		start_connection(manager, job, worker);
 	}
 	return VINE_CHECKPOINT_ADMITTED;
+}
+
+vine_manager_checkpoint_result_t vine_manager_data_service_checkpoint(struct vine_manager *manager, struct vine_file *file, void (*complete)(void *, struct vine_file *, int), void *argument)
+{
+	return admit_receive(manager, file, RECEIVE_CHECKPOINT, complete, argument);
+}
+
+vine_manager_checkpoint_result_t vine_manager_data_service_checkpoint_input(struct vine_manager *manager, struct vine_file *file, void (*complete)(void *, struct vine_file *, int), void *argument)
+{
+	return admit_receive(manager, file, RECEIVE_URGENT, complete, argument);
+}
+
+vine_manager_checkpoint_result_t vine_manager_data_service_fetch(struct vine_manager *manager, struct vine_file *file, void (*complete)(void *, struct vine_file *, int), void *argument)
+{
+	return admit_receive(manager, file, RECEIVE_REQUIRED, complete, argument);
+}
+
+uint64_t vine_manager_data_service_receiving_inline(struct vine_manager *manager, struct vine_file *file)
+{
+	if (!manager || !manager->ds || !file || file->type != VINE_TEMP || file->vault_entry || file->size > VINE_DATA_INLINE_BYTES) {
+		return 0;
+	}
+	struct transfer_job *job;
+	for (job = hash_table_lookup(manager->ds->file_jobs, file->cached_name); job; job = job->next_file_job) {
+		if (job->file == file && job_is_active_receive(job)) {
+			return job->inline_counted ? job->order : 0;
+		}
+	}
+	return 0;
+}
+
+/* Declare Manager-local data served through the vault, such as application inputs.
+ * It is a VINE_FILE because its bytes already exist at the Manager and never need to be recomputed. Task outputs
+ * remain VINE_TEMP even after a checkpoint places a copy in the vault.
+ * The cache name is random so declaration never reads the file to compute a checksum. */
+struct vine_file *vine_manager_data_service_declare_file(struct vine_manager *manager, const char *source_path)
+{
+	char *source = realpath(source_path, NULL);
+	if (!source) {
+		return NULL;
+	}
+	struct stat info;
+	if (stat(source, &info) != 0 || !S_ISREG(info.st_mode)) {
+		free(source);
+		return NULL;
+	}
+
+	struct vine_file probe = {.type = VINE_FILE};
+	char *cached_name = vine_random_name(&probe);
+	struct vine_file *file = vine_file_create(source, cached_name, 0, info.st_size, VINE_FILE, 0, VINE_CACHE_LEVEL_WORKFLOW, 0);
+	free(cached_name);
+	if (!file) {
+		free(source);
+		return NULL;
+	}
+	file->mtime = info.st_mtime;
+	file->mode = info.st_mode & 0777;
+	char *path = string_format("%s/%s", manager->ds->vault_directory, file->cached_name);
+	int result = symlink(source, path);
+	free(path);
+	free(source);
+	if (result != 0) {
+		vine_file_delete(file);
+		return NULL;
+	}
+	file = vine_manager_declare_file(manager, file);
+	vault_insert(manager->ds, file, 0, 0);
+	return file;
+}
+
+static void remove_entry_path(struct vine_manager_data_service *ds, const char *path, int64_t bytes);
+
+/* Install a stored file or directory as the vault entry of a temporary file, as a checkpoint received from a Worker
+ * would be, but as a link to the stored path, like a declared file. */
+int vine_manager_data_service_adopt(struct vine_manager *manager, struct vine_file *temp, const char *path)
+{
+	if (!manager || !manager->ds || !temp || !temp->cached_name || !path) {
+		errno = EINVAL;
+		return 0;
+	}
+	if (temp->type != VINE_TEMP) {
+		errno = EINVAL;
+		return 0;
+	}
+	/* A file with an entry, or with a receive that may publish one, keeps it. */
+	if (temp->vault_entry || temp->vault_jobs) {
+		errno = EEXIST;
+		return 0;
+	}
+	char *source = realpath(path, NULL);
+	if (!source) {
+		return 0;
+	}
+	struct stat info;
+	int64_t size = 0;
+	int small = 0;
+	if (stat(source, &info) != 0) {
+		free(source);
+		return 0;
+	}
+	if (S_ISREG(info.st_mode)) {
+		size = info.st_size;
+		small = size <= VINE_DATA_INLINE_BYTES;
+	} else if (S_ISDIR(info.st_mode)) {
+		int64_t count = 0;
+		if (path_disk_size_info_get(source, &size, &count, NULL) != 0) {
+			free(source);
+			return 0;
+		}
+	} else {
+		free(source);
+		errno = EINVAL;
+		return 0;
+	}
+	char *vault_path = string_format("%s/%s", manager->ds->vault_directory, temp->cached_name);
+	int result = symlink(source, vault_path);
+	int saved_errno = errno;
+	free(source);
+	if (result != 0) {
+		free(vault_path);
+		errno = saved_errno;
+		return 0;
+	}
+	/* A small regular file goes to Workers inline and counts in the vault, as a checkpoint that came inline does. A
+	 * larger entry is only a link, so it does not count, as a declared file does not. */
+	struct vault_entry *entry = vault_insert(manager->ds, temp, small ? size : 0, small);
+	if (!entry) {
+		remove_entry_path(manager->ds, vault_path, 0);
+		free(vault_path);
+		errno = ENOMEM;
+		return 0;
+	}
+	free(vault_path);
+	if (small) {
+		entry->mode = info.st_mode & 0777;
+	}
+	/* The file now exists, as if its producer had run, so its readers may run and it needs no recovery. */
+	temp->state = VINE_FILE_STATE_CREATED;
+	temp->size = size;
+	temp->mode = info.st_mode & 0777;
+	debug(D_VINE, "vault entry %s: adopted from %s, %" PRId64 " bytes", temp->cached_name, path, size);
+	/* Tasks that waited for this file may now read it from the vault. */
+	vine_schedule_wake_file(manager, temp->cached_name);
+	return 1;
 }
 
 /* Delete the items of one removal queue, one after another, on one executor. */

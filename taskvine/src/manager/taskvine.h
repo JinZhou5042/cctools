@@ -285,6 +285,12 @@ This may be called on tasks after they are returned from @ref vine_wait.
 */
 void vine_task_delete(struct vine_task *t);
 
+/** Add a reference to an existing task object, return the same object.
+@param t A task object.
+@return The same task object, or null.
+*/
+struct vine_task *vine_task_addref(struct vine_task *t);
+
 /** Indicate the command to be executed.
 @param t A task object.
 @param cmd The command to be executed.  This string will be duplicated by this call, so the argument may be freed or
@@ -374,6 +380,20 @@ is returned with VINE_RESULT_MAX_RETRIES.
 */
 
 void vine_task_set_retries(struct vine_task *t, int64_t max_retries);
+
+/** Carry the worker losses of earlier tasks for the same work into a task before it is submitted, so that the bound on
+losses holds across them. A frontend that submits a new task after an earlier one returned passes the earlier task's
+"worker_losses_charged" and "worker_losses_excused" metrics (see @ref vine_task_get_metric). The charged losses count
+as tries already used: the task returns with VINE_RESULT_MAX_RETRIES once charged losses and its own tries exceed its
+retries, it is quarantined from its second charged loss, and it is excused at most max_retries + 1 losses in all. Since
+they are tries, they also shorten the retries of results that are retried, such as resource exhaustion. A task that
+was never given losses behaves as before.
+@param t A task object, not yet submitted.
+@param charged The number of worker losses charged to earlier tasks of the same work.
+@param excused The number of worker losses excused for earlier tasks of the same work.
+*/
+
+void vine_task_set_worker_losses(struct vine_task *t, int charged, int excused);
 
 /** Specify the total number of times this task can be return to the manager without being executed. If less than zero,
 the task is tried indefinitely (this the default). A task that did not succeed after the given number is returned with
@@ -506,6 +526,12 @@ int vine_task_set_monitor_output(struct vine_task *t, const char *monitor_output
 */
 
 const char *vine_task_get_state(struct vine_task *t);
+
+/** Return the original task id that a recovery task is restoring.
+@param t A task object.
+@return The source task id for a recovery task, or zero for non-recovery tasks.
+*/
+int vine_task_get_recovery_source_task_id(struct vine_task *t);
 
 /** Get the command line of the task.
 @param t A task object.
@@ -735,6 +761,14 @@ has previously been called on this object.
 */
 const char *vine_file_contents(struct vine_file *f);
 
+/** Release a reference to a file object.
+Most declared files should be released with @ref vine_undeclare_file; this function is for file references owned outside
+the manager declaration table.
+@param f A file object.
+@return The remaining reference count, or zero.
+*/
+int vine_file_delete(struct vine_file *f);
+
 /** Get the length of a vine file.
 @param f A file object.
 @return The length of the file, or zero if unknown.
@@ -753,6 +787,18 @@ const char *vine_file_source(struct vine_file *f);
 @return A file type.
 */
 vine_file_type_t vine_file_type(struct vine_file *f);
+
+/** Get the manager-side cached name of a file.
+@param f A file object.
+@return The cached name, or null.
+*/
+const char *vine_file_cached_name(struct vine_file *f);
+
+/** Return non-zero if a file is currently being recovered.
+@param f A file object.
+@return Non-zero if the file is currently being recovered.
+*/
+int vine_file_is_recovering(struct vine_file *f);
 
 /** Get the number of replicas of a file.
 @param m A manager object
@@ -956,6 +1002,13 @@ but is still available on the manager's site, and can be recovered by submitting
 @return The number of replicas pruned.
 */
 int vine_prune_file(struct vine_manager *m, struct vine_file *f);
+
+/** Return a declared file by its cached name, or NULL if it is unknown to the manager.
+@param m A manager object.
+@param cached_name The file cache name.
+@return The declared file object, or null.
+*/
+struct vine_file *vine_manager_lookup_file(struct vine_manager *m, const char *cached_name);
 
 /** Reset a temporary file to the state of a fresh declaration.
 A file has one creator. To let another task write a temporary file that an earlier task wrote, reset the file
@@ -1234,6 +1287,15 @@ int vine_enable_peer_transfers(struct vine_manager *m);
 
 /** Disable taskvine peer transfers to be scheduled by the manager **/
 int vine_disable_peer_transfers(struct vine_manager *m);
+
+/** Enable external recovery handling by returning recovery tasks from vine_wait.
+The application deletes each returned recovery task with @ref vine_task_delete.
+By default, recovery tasks are handled internally by the manager. **/
+int vine_enable_external_recovery_handling(struct vine_manager *m);
+
+/** Disable external recovery handling.
+Recovery tasks will be handled internally by the manager. **/
+int vine_disable_external_recovery_handling(struct vine_manager *m);
 
 /** When enabled, resources to tasks in are assigned in proportion to the size
 of the worker. If a resource is specified (e.g. with @ref vine_task_set_cores),
@@ -1587,6 +1649,13 @@ when such a worker exists, since the workers of one host are often lost together
 @return 0 on succes, -1 on failure.
 */
 int vine_tune(struct vine_manager *m, const char *name, double value);
+
+/** Tell whether @ref vine_tune takes a parameter name, without a manager.
+A program that checks settings before it creates a manager, or without one, uses it.
+@param name The name of the parameter.
+@return 1 when vine_tune takes the name, 0 otherwise.
+*/
+int vine_tune_known(const char *name);
 
 /** Sets the maximum resources a task without an explicit category ("default" category).
 rm specifies the maximum resources a task in the default category may use.
