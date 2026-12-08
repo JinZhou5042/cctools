@@ -13,6 +13,7 @@ See the file COPYING for details.
 #include "full_io.h"
 #include "macros.h"
 #include "stringtools.h"
+#include "timestamp.h"
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -77,6 +78,18 @@ struct link {
 	char raddr[LINK_ADDRESS_MAX];
 	int rport;
 
+	/* Seconds a read or write may wait without progress before it fails. Zero waits as long as the stoptime allows. */
+	int idle_timeout;
+	/* Set once a wait ended at the idle timeout. Later waits fail at once, so a read or write that made partial
+	 * progress and is called again does not wait another idle timeout. */
+	int idle_expired;
+	/* Time of timestamp_monotonic() at which a read last took bytes from the link, or at which it was created. */
+	timestamp_t last_read;
+	/* Set by link_buffer_has_line() when the buffer holds only the start of a line and nothing more could be read.
+	 * Polls and link_buffer_empty() then treat the buffer as empty, so a wait sleeps until more data arrives. Any read
+	 * clears it. */
+	int line_waits;
+
 #ifdef HAS_OPENSSL
 	SSL_CTX *ctx;
 	SSL *ssl;
@@ -87,9 +100,11 @@ struct link {
 };
 
 /* The lists of a poll set that a link can be in: links with events that were not taken yet, in the order in which
- * they became ready, and links whose input buffer may hold data that the next wait must report. */
+ * they became ready, urgent links (link_poll_set_urgent()) apart from the others, and links whose input buffer may hold
+ * data that the next wait must report. */
 enum poll_list_kind {
 	POLL_READY,
+	POLL_URGENT,
 	POLL_CHECK,
 	POLL_LISTS
 };
@@ -114,6 +129,7 @@ struct link_poll_entry {
 	int events;  /* The events of interest. */
 	int revents; /* The events found by a wait and not taken yet. */
 	int index;   /* The position of the link in set->links. */
+	int urgent;  /* Whether the link's events are reported ahead of every other link's, in POLL_URGENT. */
 	struct poll_node node[POLL_LISTS];
 };
 
@@ -131,6 +147,7 @@ struct link_poll_set {
 };
 
 static void poll_set_note_buffer(struct link *link);
+static ssize_t read_aux(struct link *link, char *data, size_t count, time_t stoptime);
 static int poll_set_grow(struct link_poll_set *set);
 
 static int link_send_window = 65536;
@@ -246,6 +263,9 @@ int link_nonblocking(struct link *link, int onoff)
  * neither the buffer nor a poll of the socket shows it. */
 static int link_has_buffered_data(struct link *link)
 {
+	if (link->line_waits) {
+		return 0;
+	}
 	if (link->buffer_length > 0) {
 		return 1;
 	}
@@ -262,6 +282,54 @@ int link_buffer_empty(struct link *link)
 	return link_has_buffered_data(link) ? 0 : 1;
 }
 
+/* A read that may not wait reports nothing to read as one of these. */
+static int nothing_to_read(int e)
+{
+	return e == ETIMEDOUT || errno_is_temporary(e);
+}
+
+int link_buffer_has_line(struct link *link)
+{
+	link->line_waits = 0;
+	if (link->buffer_length > 0 && memchr(link->buffer_start, '\n', link->buffer_length)) {
+		return 1;
+	}
+
+	/* Move the start of the line to the front of the buffer, and add what arrived without waiting. */
+	if (link->buffer_start != link->buffer && link->buffer_length > 0) {
+		memmove(link->buffer, link->buffer_start, link->buffer_length);
+	}
+	link->buffer_start = link->buffer;
+	size_t scanned = link->buffer_length;
+	while (link->buffer_length < sizeof(link->buffer)) {
+		ssize_t chunk = read_aux(link, link->buffer + link->buffer_length, sizeof(link->buffer) - link->buffer_length, LINK_NOWAIT);
+		if (chunk > 0) {
+			link->read += chunk;
+			link->last_read = timestamp_monotonic();
+			link->buffer_length += chunk;
+			if (memchr(link->buffer + scanned, '\n', link->buffer_length - scanned)) {
+				poll_set_note_buffer(link);
+				return 1;
+			}
+			scanned = link->buffer_length;
+		} else if (chunk == 0 || !nothing_to_read(errno)) {
+			/* The end of the stream or an error: the caller's read reports it. */
+			return 1;
+		} else {
+			break;
+		}
+	}
+	if (link->buffer_length == sizeof(link->buffer)) {
+		/* A line longer than the buffer is read as it arrives. */
+		return 1;
+	}
+	if (link->buffer_length == 0) {
+		return 0;
+	}
+	link->line_waits = 1;
+	return -1;
+}
+
 int errno_is_temporary(int e)
 {
 	if (e == EINTR || e == EWOULDBLOCK || e == EAGAIN || e == EINPROGRESS || e == EALREADY || e == EISCONN) {
@@ -271,18 +339,15 @@ int errno_is_temporary(int e)
 	}
 }
 
-static int link_internal_sleep(struct link *link, struct timeval *timeout, sigset_t *mask, int reading, int writing)
+/* Wait until the link is ready or the deadline, a time of timestamp_monotonic(), passes. A deadline of zero waits
+ * forever. A signal does not extend the wait, because each poll waits only for the time left. With a mask, a signal
+ * ends the wait. */
+static int link_internal_sleep(struct link *link, timestamp_t deadline, sigset_t *mask, int reading, int writing)
 {
 	int result;
 	struct pollfd pfd;
 	int msec;
 	sigset_t cmask;
-
-	if (timeout) {
-		msec = (timeout->tv_sec * 1000.0) + (timeout->tv_usec / 1000.0);
-	} else {
-		msec = -1;
-	}
 
 	if (reading && link_has_buffered_data(link)) {
 		return 1;
@@ -292,10 +357,20 @@ static int link_internal_sleep(struct link *link, struct timeval *timeout, sigse
 		pfd.fd = link->fd;
 		pfd.revents = 0;
 
-		if (reading)
-			pfd.events = POLLIN;
-		if (writing)
-			pfd.events = POLLOUT;
+		pfd.events = 0;
+		if (reading) {
+			pfd.events |= POLLIN;
+		}
+		if (writing) {
+			pfd.events |= POLLOUT;
+		}
+
+		if (deadline) {
+			timestamp_t now = timestamp_monotonic();
+			msec = deadline > now ? (deadline - now + 999) / 1000 : 0;
+		} else {
+			msec = -1;
+		}
 
 		sigprocmask(SIG_UNBLOCK, mask, &cmask);
 		result = poll(&pfd, 1, msec);
@@ -308,8 +383,9 @@ static int link_internal_sleep(struct link *link, struct timeval *timeout, sigse
 			if (writing && (pfd.revents & POLLOUT)) {
 				return 1;
 			}
-			if (pfd.revents & POLLHUP) {
-				return 0;
+			/* An error or hangup without the requested event is reported by the next read or write. */
+			if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) {
+				return 1;
 			}
 			continue;
 		} else if (result == 0) {
@@ -324,50 +400,96 @@ static int link_internal_sleep(struct link *link, struct timeval *timeout, sigse
 	}
 }
 
+/* Convert a stoptime into a deadline of timestamp_monotonic() for link_internal_sleep, where zero means forever. Return
+ * zero with errno ETIMEDOUT, as link_sleep always did, when the stoptime has already passed. */
+static int stoptime_to_deadline(time_t stoptime, timestamp_t now, timestamp_t *deadline)
+{
+	*deadline = 0;
+	if (stoptime == LINK_FOREVER) {
+		return 1;
+	}
+	time_t timeout = stoptime - time(0);
+	if (timeout <= 0) {
+		errno = ETIMEDOUT;
+		return 0;
+	}
+	*deadline = now + (timestamp_t)timeout * 1000000;
+	return 1;
+}
+
 int link_sleep(struct link *link, time_t stoptime, int reading, int writing)
 {
-	struct timeval tm, *tptr;
-
-	if (stoptime == LINK_FOREVER) {
-		tptr = 0;
-	} else {
-		time_t timeout = stoptime - time(0);
-		if (timeout <= 0) {
-			errno = ETIMEDOUT;
-			return 0;
-		}
-		tm.tv_sec = timeout;
-		tm.tv_usec = 0;
-		tptr = &tm;
+	timestamp_t deadline;
+	if (!stoptime_to_deadline(stoptime, timestamp_monotonic(), &deadline)) {
+		return 0;
 	}
 
-	return link_internal_sleep(link, tptr, NULL, reading, writing);
+	return link_internal_sleep(link, deadline, NULL, reading, writing);
+}
+
+/* Wait for a read or write to make progress. The wait ends at the stoptime, or earlier when the link's idle timeout
+ * passes first. Every caller waits here only after its last read or write, so each piece of progress renews the idle
+ * timeout. A wait that ends at the idle timeout marks the link, so later waits fail at once. With a mask, a signal also
+ * ends the wait. */
+static int link_wait_mask(struct link *link, time_t stoptime, sigset_t *mask, int reading, int writing)
+{
+	timestamp_t now = timestamp_monotonic();
+	timestamp_t deadline;
+	if (!stoptime_to_deadline(stoptime, now, &deadline)) {
+		return 0;
+	}
+	if (link->idle_expired) {
+		errno = ETIMEDOUT;
+		return 0;
+	}
+	if (link->idle_timeout <= 0) {
+		return link_internal_sleep(link, deadline, mask, reading, writing);
+	}
+
+	timestamp_t idle_deadline = now + (timestamp_t)link->idle_timeout * 1000000;
+	int idle = !deadline || idle_deadline < deadline;
+	if (idle) {
+		deadline = idle_deadline;
+	}
+	int result = link_internal_sleep(link, deadline, mask, reading, writing);
+	if (!result && idle && timestamp_monotonic() >= idle_deadline) {
+		errno = ETIMEDOUT;
+		link->idle_expired = 1;
+		debug(D_TCP, "link to %s port %d made no progress for %d s", link->raddr, link->rport, link->idle_timeout);
+	}
+	return result;
+}
+
+static int link_wait(struct link *link, time_t stoptime, int reading, int writing)
+{
+	return link_wait_mask(link, stoptime, NULL, reading, writing);
+}
+
+void link_set_idle_timeout(struct link *link, int seconds)
+{
+	link->idle_timeout = MAX(0, seconds);
+}
+
+timestamp_t link_last_read(struct link *link)
+{
+	return link->last_read;
 }
 
 int link_usleep(struct link *link, int usec, int reading, int writing)
 {
-	struct timeval tm;
-
-	tm.tv_sec = 0;
-	tm.tv_usec = usec;
-
-	return link_internal_sleep(link, &tm, NULL, reading, writing);
+	return link_internal_sleep(link, timestamp_monotonic() + usec, NULL, reading, writing);
 }
 
 int link_usleep_mask(struct link *link, int usec, sigset_t *mask, int reading, int writing)
 {
-	struct timeval tm;
 	sigset_t emptymask;
-
-	tm.tv_sec = 0;
-	tm.tv_usec = usec;
 
 	if (!mask) {
 		sigemptyset(&emptymask);
 		mask = &emptymask;
 	}
 
-	return link_internal_sleep(link, &tm, mask, reading, writing);
+	return link_internal_sleep(link, timestamp_monotonic() + usec, mask, reading, writing);
 }
 
 static struct link *link_create()
@@ -391,6 +513,10 @@ static struct link *link_create()
 	link->rport = 0;
 	link->type = LINK_TYPE_STANDARD;
 	link->poll = 0;
+	link->idle_timeout = 0;
+	link->idle_expired = 0;
+	link->last_read = timestamp_monotonic();
+	link->line_waits = 0;
 
 #ifdef HAS_OPENSSL
 	link->ctx = 0;
@@ -663,6 +789,34 @@ struct link *link_serve(int port)
 	}
 }
 
+#ifdef HAS_OPENSSL
+/* Complete a TLS handshake on a non-blocking link. Each wait for the peer ends at the stoptime, or earlier when the
+ * link's idle timeout passes, so a peer that stops in the middle of the handshake cannot hold the caller forever. With a
+ * mask, a signal also ends it. Return the result of the last SSL_accept or SSL_connect, which is positive on success. */
+static int ssl_handshake(struct link *link, int accepting, time_t stoptime, sigset_t *mask)
+{
+	int result;
+	while ((result = accepting ? SSL_accept(link->ssl) : SSL_connect(link->ssl)) <= 0) {
+		int ready;
+		switch (SSL_get_error(link->ssl, result)) {
+		case SSL_ERROR_WANT_READ:
+			ready = link_wait_mask(link, stoptime, mask, 1, 0);
+			break;
+		case SSL_ERROR_WANT_WRITE:
+			ready = link_wait_mask(link, stoptime, mask, 0, 1);
+			break;
+		default:
+			ready = 0;
+			break;
+		}
+		if (!ready) {
+			return result;
+		}
+	}
+	return result;
+}
+#endif
+
 int link_ssl_wrap_accept(struct link *link, const char *key, const char *cert)
 {
 	return link_ssl_wrap_accept_stoptime(link, key, cert, LINK_FOREVER);
@@ -680,25 +834,7 @@ int link_ssl_wrap_accept_stoptime(struct link *link, const char *key, const char
 		link->ssl = SSL_new(link->ctx);
 		SSL_set_fd(link->ssl, link->fd);
 
-		/* The link stays non-blocking, so a client that stops in the middle of the handshake fails it at the
-		 * stoptime instead of holding the caller forever. */
-		int ret;
-		while ((ret = SSL_accept(link->ssl)) <= 0) {
-			int ready = 0;
-			switch (SSL_get_error(link->ssl, ret)) {
-			case SSL_ERROR_WANT_READ:
-				ready = link_sleep(link, stoptime, 1, 0);
-				break;
-			case SSL_ERROR_WANT_WRITE:
-				ready = link_sleep(link, stoptime, 0, 1);
-				break;
-			default:
-				break;
-			}
-			if (!ready) {
-				break;
-			}
-		}
+		int ret = ssl_handshake(link, 1, stoptime, NULL);
 		if (ret <= 0) {
 			debug(D_SSL, "ssl accept failed from %s port %d", link->raddr, link->rport);
 			ERR_print_errors_cb(_ssl_errors_cb, /* use warn */ (void *)1);
@@ -716,11 +852,6 @@ int link_ssl_wrap_connect(struct link *link, const char *sni_hostname)
 {
 #ifdef HAS_OPENSSL
 
-	/* go to blocking mode during the ssl handshake */
-	if (!link_nonblocking(link, 0)) {
-		return 0;
-	}
-
 	link->ctx = _create_ssl_context();
 	link->ssl = SSL_new(link->ctx);
 	SSL_set_fd(link->ssl, link->fd);
@@ -734,25 +865,21 @@ int link_ssl_wrap_connect(struct link *link, const char *sni_hostname)
 	debug(D_SSL, "Setting SNI to: %s", name);
 	SSL_set_tlsext_host_name(link->ssl, name);
 
-	int result;
-	while ((result = SSL_connect(link->ssl)) <= 0) {
-		switch (SSL_get_error(link->ssl, result)) {
-		case SSL_ERROR_WANT_READ:
-			link_sleep(link, LINK_FOREVER, 1, 0);
-			break;
-		case SSL_ERROR_WANT_WRITE:
-			link_sleep(link, LINK_FOREVER, 0, 1);
-			break;
-		default:
-			ERR_print_errors_cb(_ssl_errors_cb, 0);
-			return result;
-			break;
+	/*
+	The handshake waits for the server as long as the link's idle timeout allows. A
+	signal also ends it, because a peer that never answers would otherwise hold the
+	process after a termination signal whose handler does not end the program. A
+	handler installed with SA_RESTART, as signal() does, never interrupts it.
+	*/
+	sigset_t emptymask;
+	sigemptyset(&emptymask);
+	int result = ssl_handshake(link, 0, LINK_FOREVER, &emptymask);
+	if (result <= 0) {
+		if (errno == EINTR) {
+			debug(D_SSL, "ssl handshake with %s:%d was interrupted by a signal", link->raddr, link->rport);
+			return 0;
 		}
-	}
-
-	if (!link_nonblocking(link, 1)) {
-		debug(D_SSL, "Could not switch link back to non-blocking after SSL handshake: %s", strerror(errno));
-		return 0;
+		ERR_print_errors_cb(_ssl_errors_cb, 0);
 	}
 
 	return result;
@@ -901,7 +1028,7 @@ failure:
 	return 0;
 }
 
-/* Read from the link once. With SSL, wait until a record arrives or the stoptime passes. */
+/* Read from the link once. With SSL, wait until a record arrives, the stoptime passes, or the idle timeout passes. */
 static ssize_t read_aux(struct link *link, char *data, size_t count, time_t stoptime)
 {
 #ifdef HAS_OPENSSL
@@ -910,12 +1037,12 @@ static ssize_t read_aux(struct link *link, char *data, size_t count, time_t stop
 		while ((result = SSL_read(link->ssl, data, count)) <= 0) {
 			switch (SSL_get_error(link->ssl, result)) {
 			case SSL_ERROR_WANT_READ:
-				if (!link_sleep(link, stoptime, 1, 0)) {
+				if (!link_wait(link, stoptime, 1, 0)) {
 					return -1;
 				}
 				break;
 			case SSL_ERROR_WANT_WRITE:
-				if (!link_sleep(link, stoptime, 0, 1)) {
+				if (!link_wait(link, stoptime, 0, 1)) {
 					return -1;
 				}
 				break;
@@ -938,7 +1065,8 @@ static ssize_t read_aux(struct link *link, char *data, size_t count, time_t stop
 	return read(link->fd, data, count);
 }
 
-/* Write to the link once. With SSL, wait until the record is written or the stoptime passes. */
+/* Write to the link once. With SSL, wait until the record is written, the stoptime passes, or the idle timeout
+ * passes. */
 static ssize_t write_aux(struct link *link, const char *data, size_t count, time_t stoptime)
 {
 #ifdef HAS_OPENSSL
@@ -947,12 +1075,12 @@ static ssize_t write_aux(struct link *link, const char *data, size_t count, time
 		while ((result = SSL_write(link->ssl, data, count)) <= 0) {
 			switch (SSL_get_error(link->ssl, result)) {
 			case SSL_ERROR_WANT_READ:
-				if (!link_sleep(link, stoptime, 1, 0)) {
+				if (!link_wait(link, stoptime, 1, 0)) {
 					return -1;
 				}
 				break;
 			case SSL_ERROR_WANT_WRITE:
-				if (!link_sleep(link, stoptime, 0, 1)) {
+				if (!link_wait(link, stoptime, 0, 1)) {
 					return -1;
 				}
 				break;
@@ -979,6 +1107,7 @@ static ssize_t fill_buffer(struct link *link, time_t stoptime)
 		ssize_t chunk = read_aux(link, link->buffer, sizeof(link->buffer), stoptime);
 		if (chunk > 0) {
 			link->read += chunk;
+			link->last_read = timestamp_monotonic();
 			link->buffer_start = link->buffer;
 			link->buffer_length = chunk;
 			poll_set_note_buffer(link);
@@ -989,7 +1118,7 @@ static ssize_t fill_buffer(struct link *link, time_t stoptime)
 			return 0;
 		} else {
 			if (errno_is_temporary(errno)) {
-				if (link_sleep(link, stoptime, 1, 0)) {
+				if (link_wait(link, stoptime, 1, 0)) {
 					continue;
 				} else {
 					return -1;
@@ -1004,6 +1133,7 @@ static ssize_t fill_buffer(struct link *link, time_t stoptime)
 /* link_read blocks until all the requested data is available */
 ssize_t link_read(struct link *link, char *data, size_t count, time_t stoptime)
 {
+	link->line_waits = 0;
 	ssize_t total = 0;
 	ssize_t chunk = 0;
 
@@ -1035,7 +1165,7 @@ ssize_t link_read(struct link *link, char *data, size_t count, time_t stoptime)
 		chunk = read_aux(link, data, count, stoptime);
 		if (chunk < 0) {
 			if (errno_is_temporary(errno)) {
-				if (link_sleep(link, stoptime, 1, 0)) {
+				if (link_wait(link, stoptime, 1, 0)) {
 					continue;
 				} else {
 					break;
@@ -1047,6 +1177,7 @@ ssize_t link_read(struct link *link, char *data, size_t count, time_t stoptime)
 			break;
 		} else {
 			link->read += chunk;
+			link->last_read = timestamp_monotonic();
 			total += chunk;
 			count -= chunk;
 			data += chunk;
@@ -1068,6 +1199,7 @@ ssize_t link_read(struct link *link, char *data, size_t count, time_t stoptime)
 
 ssize_t link_read_avail(struct link *link, char *data, size_t count, time_t stoptime)
 {
+	link->line_waits = 0;
 	ssize_t total = 0;
 	ssize_t chunk = 0;
 
@@ -1090,7 +1222,7 @@ ssize_t link_read_avail(struct link *link, char *data, size_t count, time_t stop
 		if (chunk < 0) {
 			/* ONLY BLOCK IF NOTHING HAS BEEN READ */
 			if (errno_is_temporary(errno) && total == 0) {
-				if (link_sleep(link, stoptime, 1, 0)) {
+				if (link_wait(link, stoptime, 1, 0)) {
 					continue;
 				} else {
 					break;
@@ -1102,6 +1234,7 @@ ssize_t link_read_avail(struct link *link, char *data, size_t count, time_t stop
 			break;
 		} else {
 			link->read += chunk;
+			link->last_read = timestamp_monotonic();
 			total += chunk;
 			count -= chunk;
 			data += chunk;
@@ -1121,6 +1254,7 @@ ssize_t link_read_avail(struct link *link, char *data, size_t count, time_t stop
 
 int link_readline(struct link *link, char *line, size_t length, time_t stoptime)
 {
+	link->line_waits = 0;
 	while (1) {
 		while (length > 0 && link->buffer_length > 0) {
 			*line = *link->buffer_start;
@@ -1157,7 +1291,7 @@ ssize_t link_write(struct link *link, const char *data, size_t count, time_t sto
 		chunk = write_aux(link, data, count, stoptime);
 		if (chunk < 0) {
 			if (errno_is_temporary(errno)) {
-				if (link_sleep(link, stoptime, 0, 1)) {
+				if (link_wait(link, stoptime, 0, 1)) {
 					continue;
 				} else {
 					break;
@@ -1655,12 +1789,18 @@ static void poll_set_note_buffer(struct link *link)
 	}
 }
 
+/* The list of ready links that a link joins when it has events. */
+static enum poll_list_kind poll_ready_kind(struct link *link)
+{
+	return link->poll->urgent ? POLL_URGENT : POLL_READY;
+}
+
 /* Record events found for a link, which keeps its place among the ready links or takes the last one. */
 static void poll_set_mark(struct link_poll_set *set, struct link *link, int revents)
 {
 	if (revents) {
 		link->poll->revents |= revents;
-		poll_list_push(set, POLL_READY, link);
+		poll_list_push(set, poll_ready_kind(link), link);
 	}
 }
 
@@ -1826,7 +1966,26 @@ int link_poll_set_modify(struct link_poll_set *set, struct link *link, int event
 		entry->revents &= ~LINK_WRITE;
 	}
 	if (!entry->revents) {
-		poll_list_remove(set, POLL_READY, link);
+		poll_list_remove(set, poll_ready_kind(link), link);
+	}
+	return 1;
+}
+
+int link_poll_set_urgent(struct link_poll_set *set, struct link *link, int urgent)
+{
+	struct link_poll_entry *entry = link->poll;
+	if (!entry || entry->set != set) {
+		return 0;
+	}
+	urgent = !!urgent;
+	if (entry->urgent == urgent) {
+		return 1;
+	}
+	int ready = entry->node[poll_ready_kind(link)].member;
+	poll_list_remove(set, poll_ready_kind(link), link);
+	entry->urgent = urgent;
+	if (ready) {
+		poll_list_push(set, poll_ready_kind(link), link);
 	}
 	return 1;
 }
@@ -1860,9 +2019,11 @@ int link_poll_set_wait(struct link_poll_set *set, int msec)
 	/* Links that were not taken keep their place, and their events are confirmed below: by their sockets, or by data
 	 * in their buffers, which may be what made them ready and which their sockets no longer show. */
 	struct link *link;
-	for (link = set->list[POLL_READY].head; link; link = link->poll->node[POLL_READY].next) {
-		link->poll->revents = 0;
-		poll_list_push(set, POLL_CHECK, link);
+	for (int kind = POLL_READY; kind <= POLL_URGENT; kind++) {
+		for (link = set->list[kind].head; link; link = link->poll->node[kind].next) {
+			link->poll->revents = 0;
+			poll_list_push(set, POLL_CHECK, link);
+		}
 	}
 
 	/* Links that a read left with data in their buffer are readable without a look at their sockets. */
@@ -1900,12 +2061,14 @@ int link_poll_set_wait(struct link_poll_set *set, int msec)
 	/* Drop links whose events were not confirmed, and count the rest. */
 	int ready = 0;
 	struct link *next;
-	for (link = set->list[POLL_READY].head; link; link = next) {
-		next = link->poll->node[POLL_READY].next;
-		if (link->poll->revents) {
-			ready++;
-		} else {
-			poll_list_remove(set, POLL_READY, link);
+	for (int kind = POLL_READY; kind <= POLL_URGENT; kind++) {
+		for (link = set->list[kind].head; link; link = next) {
+			next = link->poll->node[kind].next;
+			if (link->poll->revents) {
+				ready++;
+			} else {
+				poll_list_remove(set, kind, link);
+			}
 		}
 	}
 
@@ -1915,9 +2078,10 @@ int link_poll_set_wait(struct link_poll_set *set, int msec)
 	return ready;
 }
 
-struct link *link_poll_set_next(struct link_poll_set *set, int *revents, void **data)
+/* Take the events of the first link of one list of ready links. */
+static struct link *poll_set_next_of(struct link_poll_set *set, enum poll_list_kind kind, int *revents, void **data)
 {
-	struct link *link = poll_list_pop(set, POLL_READY);
+	struct link *link = poll_list_pop(set, kind);
 	if (!link) {
 		return NULL;
 	}
@@ -1931,6 +2095,17 @@ struct link *link_poll_set_next(struct link_poll_set *set, int *revents, void **
 	return link;
 }
 
+struct link *link_poll_set_next(struct link_poll_set *set, int *revents, void **data)
+{
+	struct link *link = poll_set_next_of(set, POLL_URGENT, revents, data);
+	return link ? link : poll_set_next_of(set, POLL_READY, revents, data);
+}
+
+struct link *link_poll_set_next_urgent(struct link_poll_set *set, int *revents, void **data)
+{
+	return poll_set_next_of(set, POLL_URGENT, revents, data);
+}
+
 int link_poll_set_take(struct link_poll_set *set, struct link *link, int events)
 {
 	struct link_poll_entry *entry = link->poll;
@@ -1940,7 +2115,7 @@ int link_poll_set_take(struct link_poll_set *set, struct link *link, int events)
 	int taken = entry->revents & events;
 	entry->revents &= ~events;
 	if (!entry->revents) {
-		poll_list_remove(set, POLL_READY, link);
+		poll_list_remove(set, poll_ready_kind(link), link);
 	}
 	if (taken & LINK_READ) {
 		poll_set_note_buffer(link);

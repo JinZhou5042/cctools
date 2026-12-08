@@ -6,6 +6,7 @@ See the file COPYING for details.
 
 #include "vine_manager_send.h"
 #include "vine_manager.h"
+#include "vine_manager_probe.h"
 #include "vine_protocol.h"
 #include "vine_worker_info.h"
 
@@ -14,6 +15,7 @@ See the file COPYING for details.
 #include "link.h"
 #include "link_writer.h"
 #include "list.h"
+#include "macros.h"
 #include "timestamp.h"
 #include "xxmalloc.h"
 
@@ -24,15 +26,24 @@ See the file COPYING for details.
 #include <sys/socket.h>
 #include <time.h>
 
-/* Return true if a queue holds data and took none for min-transfer-timeout. This is the one judgment of a worker by
- * progress. Keepalives judge a worker that the manager does not wait on. */
-static int queue_made_no_progress(struct vine_manager *q, struct link_writer *lw)
+/*
+Judge a worker by the progress on its link while the manager waits on it, that is, while its writer holds data. With
+the timeout framework on, the worker has failed when neither a byte written to it nor a byte read from it moved for
+T. Off, it is the rule of the send queue alone: the writer took no data for min-transfer-timeout. This is the one
+judgment of a worker by progress. Keepalives judge a worker that the manager does not wait on.
+*/
+int vine_manager_send_made_no_progress(struct vine_manager *q, struct link_writer *lw, struct link *link, int timeout)
 {
 	if (link_writer_empty(lw)) {
 		return 0;
 	}
-	timestamp_t limit = (timestamp_t)q->minimum_transfer_timeout * 1000000;
-	return limit > 0 && timestamp_monotonic() - link_writer_last_progress(lw) >= limit;
+	timestamp_t progress = link_writer_last_progress(lw);
+	int limit = q->minimum_transfer_timeout;
+	if (timeout > 0) {
+		progress = MAX(progress, link_last_read(link));
+		limit = timeout;
+	}
+	return limit > 0 && timestamp_monotonic() - progress >= (timestamp_t)limit * 1000000;
 }
 
 /* The link of a removed worker whose sealed queue still holds a final message, such as exit or release. */
@@ -40,6 +51,7 @@ struct departing_link {
 	struct link *link;
 	struct link_writer *lw;
 	time_t draining; /* When the queue was written and the write side shut down, or zero while the queue is written. */
+	int timeout;	 /* T of the worker while the timeout framework is on, or zero, see vine_manager_send_made_no_progress(). */
 };
 
 static void departing_link_delete(struct departing_link *d)
@@ -209,7 +221,7 @@ __attribute__((format(printf, 3, 4))) int vine_manager_send(struct vine_manager 
  * written by vine_manager_recv(), which reads the worker's messages meanwhile. */
 int vine_manager_send_flush(struct vine_manager *q, struct vine_worker_info *w)
 {
-	int result = link_writer_send_sync(w->lw, timestamp_monotonic() + q->long_timeout * 1000000LL);
+	int result = link_writer_send_sync(w->lw, timestamp_monotonic() + q->long_timeout * 1000000LL, 0);
 	/* A failed queue is handled by vine_manager_send_to_workers(). */
 	vine_manager_send_watch(q, w);
 	return result;
@@ -217,12 +229,12 @@ int vine_manager_send_flush(struct vine_manager *q, struct vine_worker_info *w)
 
 /* Write a queue whose link has room, within the step budget. Return -1 if it failed or made no progress, 1 if it is
  * empty, or 0 while data waits. */
-static int advance_queue(struct vine_manager *q, struct link_writer *lw, int writable)
+static int advance_queue(struct vine_manager *q, struct link_writer *lw, struct link *link, int timeout, int writable)
 {
 	if (writable) {
 		link_writer_send_async(lw, q->step_deadline);
 	}
-	if (link_writer_failed(lw) || queue_made_no_progress(q, lw)) {
+	if (link_writer_failed(lw) || vine_manager_send_made_no_progress(q, lw, link, timeout)) {
 		return -1;
 	}
 	return link_writer_empty(lw);
@@ -243,14 +255,18 @@ int vine_manager_send_to_workers(struct vine_manager *q)
 		/* Move on first: removing the worker drops its entry. */
 		list_next(cursor);
 
-		int state = advance_queue(q, w->lw, link_poll_set_take(q->poll_set, w->link, LINK_WRITE));
+		int state = advance_queue(q, w->lw, w->link, vine_manager_probe_queue_timeout(q, w), link_poll_set_take(q->poll_set, w->link, LINK_WRITE));
 		if (state > 0) {
 			vine_manager_send_unwatch(q, w);
 		} else if (state < 0) {
 			if (link_writer_failed(w->lw)) {
 				debug(D_VINE, "Removing worker %s (%s): its link failed", w->hostname, w->addrport);
+			} else if (vine_manager_probe_judges_worker(q, w) && vine_manager_worker_timeout(q, w, 0)) {
+				int stall = vine_manager_probe_queue_timeout(q, w);
+				debug(D_VINE, "Removing worker %s (%s): its control queue took and sent no data for %d s, though it answers on its probe link", w->hostname, w->addrport, stall);
 			} else {
-				debug(D_VINE, "Removing worker %s (%s): took no data for %d s", w->hostname, w->addrport, q->minimum_transfer_timeout);
+				int timeout = vine_manager_worker_timeout(q, w, 0);
+				debug(D_VINE, "Removing worker %s (%s): took %sno data for %d s", w->hostname, w->addrport, timeout ? "and sent " : "", timeout ? timeout : q->minimum_transfer_timeout);
 			}
 			q->stats->workers_lost++;
 			vine_manager_remove_worker(q, w, VINE_WORKER_DISCONNECT_FAILURE);
@@ -262,9 +278,9 @@ int vine_manager_send_to_workers(struct vine_manager *q)
 }
 
 /*
-Write the final messages of removed workers within the step budget. A link is closed once its queue fails or takes no
-data for min-transfer-timeout, or, once the queue is written, when the worker closes its side or min-transfer-timeout
-passes (see departing_link_drain_start()).
+Write the final messages of removed workers within the step budget. A link is closed once its queue fails or makes no
+progress (vine_manager_send_made_no_progress()), or, once the queue is written, when the worker closes its side or
+min-transfer-timeout passes, T with the timeout framework on (see departing_link_drain_start()).
 */
 void vine_manager_send_to_departing_links(struct vine_manager *q)
 {
@@ -273,7 +289,7 @@ void vine_manager_send_to_departing_links(struct vine_manager *q)
 	while (count-- > 0 && (d = list_pop_head(q->departing_links))) {
 		link_poll_set_take(q->poll_set, d->link, LINK_READ | LINK_WRITE);
 		if (!d->draining) {
-			int state = advance_queue(q, d->lw, 1);
+			int state = advance_queue(q, d->lw, d->link, d->timeout, 1);
 			if (state < 0) {
 				departing_link_delete(d);
 				continue;
@@ -282,7 +298,7 @@ void vine_manager_send_to_departing_links(struct vine_manager *q)
 				departing_link_drain_start(q, d);
 			}
 		}
-		if (d->draining && (departing_link_drained(q, d) || time(0) - d->draining >= q->minimum_transfer_timeout)) {
+		if (d->draining && (departing_link_drained(q, d) || time(0) - d->draining >= (d->timeout ? d->timeout : q->minimum_transfer_timeout))) {
 			departing_link_delete(d);
 		} else {
 			list_push_tail(q->departing_links, d);
@@ -290,12 +306,13 @@ void vine_manager_send_to_departing_links(struct vine_manager *q)
 	}
 }
 
-void vine_manager_send_depart(struct vine_manager *q, struct link *link, struct link_writer *lw)
+void vine_manager_send_depart(struct vine_manager *q, struct link *link, struct link_writer *lw, int timeout)
 {
 	struct departing_link *d = xxmalloc(sizeof(*d));
 	d->link = link;
 	d->lw = lw;
 	d->draining = 0;
+	d->timeout = timeout;
 	list_push_tail(q->departing_links, d);
 	/* Polled only for room. */
 	link_poll_set_add(q->poll_set, d->link, LINK_WRITE, NULL);
@@ -309,7 +326,7 @@ void vine_manager_send_close_departing(struct vine_manager *q)
 	struct list *written = list_create();
 	struct departing_link *d;
 	while ((d = list_pop_head(q->departing_links))) {
-		if ((!d->draining && !link_writer_send_sync(d->lw, timestamp_monotonic() + 1000000)) || !written) {
+		if ((!d->draining && !link_writer_send_sync(d->lw, timestamp_monotonic() + 1000000, 0)) || !written) {
 			departing_link_delete(d);
 		} else {
 			shutdown(link_fd(d->link), SHUT_WR);

@@ -41,6 +41,8 @@ link_close(link);
 
 */
 
+#include "timestamp.h"
+
 #include <sys/types.h>
 
 #include <limits.h>
@@ -56,7 +58,9 @@ link_close(link);
 /** Value to usewhen any listen port is acceptable */
 #define LINK_PORT_ANY 0
 
-/** Stoptime to give when you wish to wait forever */
+/** Stoptime to give when you wish to wait forever. On a link with an idle timeout (@ref link_set_idle_timeout), a read
+or write still fails when no data moves for that long, so LINK_FOREVER there means until the peer stops making
+progress. */
 #define LINK_FOREVER ((time_t)INT_MAX)
 #define LINK_NOWAIT ((time_t)INT_MIN)
 
@@ -69,6 +73,7 @@ link_close(link);
 struct link *link_connect(const char *addr, int port, time_t stoptime);
 
 /** Wrap a connect link with an ssl context and state
+The handshake waits for the server as long as the idle timeout of the link allows, and a signal ends it.
 @param link A link returned from @ref link_connect
 @param sni_hostname Optional domainame for tls routing.
 @return 0 on failure, 1 on success
@@ -141,6 +146,7 @@ struct link *link_accept(struct link *parent, time_t stoptime);
 
 /** Wrap an accepted link with an ssl context.
 If successful, the connection is now encrypted.
+The handshake waits for the client as long as the idle timeout of the link allows, see @ref link_set_idle_timeout.
 @param lnk A link returned from @ref link_accept
 @param key   The ssl key of the server.
 @param cert  The ssl cert of the server.
@@ -149,10 +155,12 @@ If successful, the connection is now encrypted.
 int link_ssl_wrap_accept(struct link *lnk, const char *key, const char *cert);
 
 /** Wrap an accepted link with an ssl context, giving up at a stoptime.
+This is @ref link_ssl_wrap_accept with a limit on the whole handshake: it fails at the stoptime even while the client
+makes progress.
 @param lnk A link returned from @ref link_accept
 @param key   The ssl key of the server.
 @param cert  The ssl cert of the server.
-@param stoptime The absolute time at which to give up, or @ref LINK_FOREVER.
+@param stoptime The absolute time at which to give up, or @ref LINK_FOREVER to rely on the link's idle timeout.
 @return 0 on failure, 1 on success
 */
 int link_ssl_wrap_accept_stoptime(struct link *lnk, const char *key, const char *cert, time_t stoptime);
@@ -243,20 +251,42 @@ ssize_t link_vprintf(struct link *link, time_t stoptime, const char *fmt, va_lis
 @param usec The maximum number of microseconds to wait.
 @param reading Wait for the link to become readable.
 @param writing Wait for the link to become writable.
-@return One if the link becomes readable or writable before the timeout expires, zero otherwise.
+@return One if the link becomes readable or writable before the timeout expires, zero otherwise, with errno set to ETIMEDOUT when the stoptime has already passed.
 */
 int link_usleep(struct link *link, int usec, int reading, int writing);
 
 int link_usleep_mask(struct link *link, int usec, sigset_t *mask, int reading, int writing);
 
 /** Block until a link is readable or writable.
+An error or hangup on the link also ends the wait, so that the next read or write reports it.
+The idle timeout of the link does not apply to this wait.
 @param link The link to wait on.
 @param stoptime The time at which to abort.
 @param reading Wait for the link to become readable.
 @param writing Wait for the link to become writable.
-@return One if the link becomes readable or writable before the timeout expires, zero otherwise, with errno set to ETIMEDOUT when the stoptime has already passed.
+@return One if the link becomes readable or writable before the timeout expires, zero otherwise.
 */
 int link_sleep(struct link *link, time_t stoptime, int reading, int writing);
+
+/** Limit how long a read or write on a link may go without progress.
+Every function that reads or writes the link with a stoptime then fails, with errno set to ETIMEDOUT, when no data
+moves for the given number of seconds, even if its stoptime is later or is @ref LINK_FOREVER. Each piece of data that
+moves renews the limit, so a large transfer that keeps making progress succeeds however long it takes. Once a wait has
+failed this way, later waits for the link to become readable or writable in reads and writes fail at once, because the
+stream may have stopped in the middle of a message. The limit also bounds each wait of an ssl handshake. Waits for a
+connection, such as @ref link_accept and @ref link_sleep, and reads and writes with @ref LINK_NOWAIT, are not affected.
+@param link The link to limit.
+@param seconds Seconds without progress before a read or write fails. Zero, the default, removes the limit, so only
+the stoptime of each call applies.
+*/
+void link_set_idle_timeout(struct link *link, int seconds);
+
+/** Report when a read last took data from a link, so that its owner can judge the peer by the progress of both
+directions, together with @ref link_writer_last_progress.
+@param link The link.
+@return The time of @ref timestamp_monotonic at which a read last took bytes from the link, or at which it was created.
+*/
+timestamp_t link_last_read(struct link *link);
 
 /** Close a connection.
 @param link The connection to close.
@@ -332,11 +362,21 @@ int link_keepalive(struct link *link, int onoff);
 int link_nonblocking(struct link *link, int onoff);
 
 
-/** Check whether a link has unread contents in its buffer, or, with SSL, data decrypted and not yet read.
+/** Check whether a link has unread contents in its buffer.
 @param link The link to examine.
 @return 1 if buffer is empty, 0 otherwise.
 */
 int link_buffer_empty(struct link *link);
+
+/** Check whether a whole line is buffered, reading what arrived without waiting. A loop that must not block calls it
+before it reads a message line, and reads only when it returns one. When only the start of a line is buffered, the
+link's polls and @ref link_buffer_empty treat the buffer as empty until the next read, so a poll waits for the rest
+of the line instead of returning at once.
+@param link The link to examine.
+@return One if a line ends in the buffer, or if the next read must happen now: the buffer is full, the stream ended,
+or the link failed. Zero if nothing is buffered. Minus one if the buffer holds only the start of a line.
+*/
+int link_buffer_has_line(struct link *link);
 
 /** Return the local address of the link in text format.
 @param link The link to examine.
@@ -410,7 +450,9 @@ A wait reports the events of a link until the caller takes them with @ref link_p
 @ref link_poll_set_take. Links whose events were not taken keep their place ahead of newly ready links, so a caller
 that stops early serves every ready link in turn. A wait confirms the events of such links again and drops those that
 are no longer ready. A link whose input buffer holds data is reported readable even when its socket has nothing, as
-@ref link_poll does: this covers data that any read of the link left in its buffer.
+@ref link_poll does: this covers data that any read of the link left in its buffer. An urgent link
+(@ref link_poll_set_urgent) is reported ahead of every link that is not, whenever it became ready, so a caller can serve
+a few links that carry checks before the rest of its work (@ref link_poll_set_next_urgent).
 <p>
 Closing a link removes it from its set. A set and its links belong to one thread. A link is in at most one set.
 */
@@ -456,13 +498,31 @@ void link_poll_set_remove(struct link_poll_set *set, struct link *link);
 */
 int link_poll_set_wait(struct link_poll_set *set, int msec);
 
-/** Take the events of the next ready link, in the order in which links became ready.
+/** Take the events of the next ready link: urgent links first, then the others, each in the order in which they
+became ready.
 @param set The poll set.
 @param revents Filled with the events of the link.
 @param data Filled with the data given to @ref link_poll_set_add, if not null.
 @return The next ready link, or null when no link is ready.
 */
 struct link *link_poll_set_next(struct link_poll_set *set, int *revents, void **data);
+
+/** Take the events of the next ready urgent link, leaving every other link for @ref link_poll_set_next.
+@param set The poll set.
+@param revents Filled with the events of the link.
+@param data Filled with the data given to @ref link_poll_set_add, if not null.
+@return The next ready urgent link, or null when no urgent link is ready.
+*/
+struct link *link_poll_set_next_urgent(struct link_poll_set *set, int *revents, void **data);
+
+/** Mark a link of a poll set urgent, or not: the events of an urgent link are reported ahead of those of every link
+that is not, in the order in which urgent links became ready.
+@param set The poll set.
+@param link A link in the set.
+@param urgent Non-zero to make the link urgent, zero to make it ordinary.
+@return One on success, zero if the link is not in the set.
+*/
+int link_poll_set_urgent(struct link_poll_set *set, struct link *link, int urgent);
 
 /** Take some events of one link, leaving its other events for @ref link_poll_set_next.
 @param set The poll set.

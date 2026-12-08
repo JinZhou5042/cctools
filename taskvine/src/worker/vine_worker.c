@@ -43,6 +43,7 @@ See the file COPYING for details.
 #include "jx_print.h"
 #include "link.h"
 #include "link_auth.h"
+#include "link_writer.h"
 #include "list.h"
 #include "load_average.h"
 #include "macros.h"
@@ -204,6 +205,17 @@ static struct manager_address *current_manager_address;
 /* to the manager, even across multiple connections. */
 static char *worker_id;
 
+/* The probe link to the manager and its writer, open while the worker declares X (see open_probe_link()), else null. */
+static struct link *probe_link = NULL;
+static struct link_writer *probe_lw = NULL;
+
+/* The manager's own response time X_M and the bound of a stalled control queue, both in seconds, as the manager declared
+ * them on the probe link (response-timeout), or zero: the worker then judges the manager by its probe link (see
+ * probe_manager()). manager_check_sent is when the outstanding check of the manager was handed to probe_lw, or zero. */
+static int manager_response_timeout = 0;
+static int manager_stall_timeout = 0;
+static timestamp_t manager_check_sent = 0;
+
 /* True when the worker has informed the manager that there are results pending. */
 static int results_to_be_sent_msg = 0;
 
@@ -252,6 +264,7 @@ struct vine_worker_options *options = 0;
 extern int vine_hack_do_not_compute_cached_name;
 
 static int flush_async_messages(struct link *l, time_t stoptime);
+static void close_probe_link(void);
 static void finish_running_task(struct vine_process *p, vine_result_t result);
 
 /* Send a printf-formatted message to the current manager, or to a peer. */
@@ -845,6 +858,10 @@ static void report_worker_ready(struct link *manager)
 			CCTOOLS_VERSION_MINOR,
 			CCTOOLS_VERSION_MICRO);
 	send_async_message(manager, "info worker-id %s\n", worker_id);
+	if (options->response_timeout > 0) {
+		/* Declare the response time X, which turns the timeout framework on at the manager for this worker. */
+		send_async_message(manager, "info response-timeout %d\n", options->response_timeout);
+	}
 	vine_cache_scan(cache_manager, manager);
 
 	send_features(manager);
@@ -1709,6 +1726,7 @@ static void disconnect_manager(struct link *manager)
 	/* Queued messages, such as info vacating, go out before the link closes, unless the link fails. */
 	flush_async_messages(manager, time(0) + options->active_timeout);
 	link_close(manager);
+	close_probe_link();
 
 	/* Messages that this manager did not take belong to its session, and a partly sent one would corrupt the next. */
 	struct async_message *message;
@@ -2247,6 +2265,141 @@ system calls.
 */
 #define ROUND_BUDGET USECOND
 
+/* Close the probe link and drop what its queue still holds. */
+
+static void close_probe_link(void)
+{
+	link_writer_delete(probe_lw);
+	probe_lw = NULL;
+	if (probe_link) {
+		link_close(probe_link);
+	}
+	probe_link = NULL;
+	manager_response_timeout = 0;
+	manager_stall_timeout = 0;
+	manager_check_sent = 0;
+}
+
+/* The most lines that one round reads from the probe link. The manager sends one check at a time. */
+#define PROBE_LINES 8
+
+/* The timeout of a check of the manager is this many times X_M, as the manager's timeout of a check of a worker is
+ * VINE_PROBE_ROUNDS times the worker's X (vine_manager_probe.c). */
+#define MANAGER_PROBE_ROUNDS 2
+
+/*
+Answer the manager's checks on the probe link in this round: alive goes out on the probe link at once, and the resource
+update that a check on the control link also brings goes on the control link. The same link brings the manager's
+answers to the worker's own checks (alive) and its declaration of X_M (response-timeout <X_M> <stall bound>). Lines
+are read only when whole in the buffer, so the round never waits for the manager. A probe link that fails or carries
+anything else is closed, and the worker goes on: the manager judges the loss of its half, and the control link the
+rest.
+*/
+static void serve_probe_link(struct link *manager)
+{
+	int lines = 0;
+	while (lines < PROBE_LINES && link_buffer_has_line(probe_link) == 1) {
+		char line[VINE_LINE_MAX];
+		if (link_readline(probe_link, line, sizeof(line), LINK_NOWAIT) <= 0) {
+			debug(D_VINE, "the probe link to the manager closed");
+			close_probe_link();
+			return;
+		}
+		lines++;
+		debug(D_VINE, "rx probe: %s", line);
+		int x, bound;
+		if (!strcmp(line, "alive")) {
+			manager_check_sent = 0;
+			continue;
+		} else if (sscanf(line, "response-timeout %d %d", &x, &bound) == 2) {
+			manager_response_timeout = MAX(0, x);
+			manager_stall_timeout = MAX(0, bound);
+			manager_check_sent = 0;
+			continue;
+		} else if (strcmp(line, "check")) {
+			debug(D_NOTICE, "unexpected message on the probe link to the manager: %s", line);
+			close_probe_link();
+			return;
+		}
+		debug(D_VINE, "tx probe: alive");
+		link_writer_push(probe_lw, "alive\n", 6);
+		send_resource_update(manager);
+	}
+	if (!link_writer_empty(probe_lw) && !link_writer_send_async(probe_lw, timestamp_monotonic() + ROUND_BUDGET)) {
+		debug(D_VINE, "failed to answer on the probe link to the manager");
+		close_probe_link();
+	}
+}
+
+/* The timeout T_M of a check of the manager on the probe link, or zero while the manager declared no X_M. */
+static int manager_probe_timeout(void)
+{
+	return (probe_link && manager_response_timeout > 0) ? MANAGER_PROBE_ROUNDS * manager_response_timeout : 0;
+}
+
+/* When the worker last read a byte of the manager on either link. */
+static timestamp_t manager_last_heard(struct link *manager)
+{
+	return probe_link ? MAX(link_last_read(manager), link_last_read(probe_link)) : link_last_read(manager);
+}
+
+/*
+Judge the manager by the probe link, as the manager judges the worker (see "Workers judge the manager" in
+vine_manager_probe.c), once the manager declared X_M. A check goes out on the probe link when nothing came from the
+manager on either link for T_M / 2, one at a time, and any byte of the manager on either link ends it. When a check
+stays unanswered for T_M with nothing read since, the worker reads the probe link once more, so an answer that waited
+for this round counts, and then leaves the manager. Returns zero when it does. The time of the next action of this
+judgment bounds the wait of the main loop (manager_probe_wait()), so the worker notices it within a round.
+*/
+static int probe_manager(struct link *manager)
+{
+	int timeout = manager_probe_timeout();
+	if (!timeout) {
+		return 1;
+	}
+	timestamp_t now = timestamp_monotonic();
+	timestamp_t heard = manager_last_heard(manager);
+	if (manager_check_sent && heard >= manager_check_sent) {
+		manager_check_sent = 0;
+	}
+	if (!manager_check_sent) {
+		if (now - heard >= (timestamp_t)timeout * USECOND / 2) {
+			debug(D_VINE, "tx probe: check");
+			link_writer_push(probe_lw, "check\n", 6);
+			if (!link_writer_send_async(probe_lw, now + ROUND_BUDGET)) {
+				debug(D_VINE, "failed to send a check on the probe link to the manager");
+				close_probe_link();
+				return 1;
+			}
+			manager_check_sent = now;
+		}
+		return 1;
+	}
+	if (now - manager_check_sent < (timestamp_t)timeout * USECOND) {
+		return 1;
+	}
+	serve_probe_link(manager);
+	if (!probe_link || !manager_check_sent || manager_last_heard(manager) >= manager_check_sent) {
+		manager_check_sent = 0;
+		return 1;
+	}
+	debug(D_NOTICE, "the manager answered no check on the probe link and sent nothing on either link for %d s (X_M %d s), disconnecting", timeout, manager_response_timeout);
+	return 0;
+}
+
+/* The longest wait in milliseconds of the main loop before probe_manager() has something to do, or the given wait. */
+static int manager_probe_wait(struct link *manager, int msec)
+{
+	int timeout = manager_probe_timeout();
+	if (!timeout) {
+		return msec;
+	}
+	timestamp_t next = manager_check_sent ? manager_check_sent + (timestamp_t)timeout * USECOND : manager_last_heard(manager) + (timestamp_t)timeout * USECOND / 2;
+	timestamp_t now = timestamp_monotonic();
+	int until = next > now ? (int)((next - now + 999) / 1000) : 0;
+	return msec < 0 ? until : MIN(msec, until);
+}
+
 /* Start working for the (newly connected) manager on this given link. */
 
 static void vine_worker_serve_manager(struct link *manager)
@@ -2257,6 +2410,9 @@ static void vine_worker_serve_manager(struct link *manager)
 
 	/* Non-zero when the last round left work that continues in the next round, which then does not wait. */
 	int work_remains = 0;
+
+	/* Non-zero while the manager's link holds only the start of a line, with the timeout framework on. */
+	int partial_line = 0;
 
 	// Start serving managers
 	while (!abort_flag) {
@@ -2291,11 +2447,27 @@ static void vine_worker_serve_manager(struct link *manager)
 		if (work_remains) {
 			wait_msec = 0;
 		}
+		wait_msec = manager_probe_wait(manager, wait_msec);
+		if (partial_line) {
+			/* The stall of a line in progress is judged once a second. */
+			wait_msec = MIN(wait_msec, 1000);
+		}
 
 		/* Queued messages also wait for the manager to make room for them. */
 		int manager_events = LINK_READ | (list_size(pending_async_messages) ? LINK_WRITE : 0);
-		struct link_info waits[2] = {{manager, manager_events, 0}, {wake_link, LINK_READ, 0}};
-		int ready = link_poll(waits, wake_link ? 2 : 1, wait_msec);
+		struct link_info waits[3];
+		int nwaits = 0;
+		waits[nwaits++] = (struct link_info){manager, manager_events, 0};
+		if (wake_link) {
+			waits[nwaits++] = (struct link_info){wake_link, LINK_READ, 0};
+		}
+		/* The probe link is read in every round that it has input. */
+		int probe_index = -1;
+		if (probe_link) {
+			probe_index = nwaits;
+			waits[nwaits++] = (struct link_info){probe_link, LINK_READ | (link_writer_empty(probe_lw) ? 0 : LINK_WRITE), 0};
+		}
+		int ready = link_poll(waits, nwaits, wait_msec);
 		char drain[64];
 		while (wake_link && read(wake_pipe[0], drain, sizeof(drain)) > 0) {
 		}
@@ -2305,13 +2477,39 @@ static void vine_worker_serve_manager(struct link *manager)
 		struct budget round;
 		budget_start(&round, ROUND_BUDGET);
 
+		/* Checks first: an answer never waits behind the manager's messages or the round's other work. */
+		if (probe_link && ((probe_index >= 0 && ready > 0 && waits[probe_index].revents) || !link_buffer_empty(probe_link) || !link_writer_empty(probe_lw))) {
+			serve_probe_link(manager);
+		}
+		if (!probe_manager(manager)) {
+			break;
+		}
+
 		/* Handle the messages already in the link's buffer until the budget expires, as the manager does, so that a
-		 * long task, such as one with thousands of inputs, is read at once rather than one line per round. */
+		 * long task, such as one with thousands of inputs, is read at once rather than one line per round. With the
+		 * timeout framework on, a message is handled only once its first line is whole in the buffer, so the loop
+		 * never waits for a manager that stopped in the middle of a line, and such a manager is left after T, or
+		 * after the stall bound that it declared while its probe link judges it. */
 		int ok = 1;
+		int timeout = vine_worker_options_timeout(options, 0);
 		if (manager_activity) {
 			do {
+				if (timeout) {
+					int line = link_buffer_has_line(manager);
+					partial_line = line == -1;
+					if (line != 1) {
+						break;
+					}
+				}
 				ok &= handle_manager(manager);
 			} while (ok && !abort_flag && !link_buffer_empty(manager) && !budget_expired(&round));
+		}
+		if (ok && partial_line) {
+			int stall = (manager_probe_timeout() && manager_stall_timeout) ? manager_stall_timeout : timeout;
+			if (timestamp_monotonic() - link_last_read(manager) >= (timestamp_t)stall * USECOND) {
+				debug(D_NOTICE, "the manager sent part of a message and nothing more for %d s, disconnecting", stall);
+				break;
+			}
 		}
 
 		expire_procs_running();
@@ -2404,6 +2602,61 @@ static void vine_worker_serve_manager(struct link *manager)
 	}
 }
 
+/*
+Open the probe link of a worker that declares its response time X (see "Probe link" in vine_manager_probe.c): a second
+connection to the manager's port, set up as the control link is (TLS, password), whose first line names this worker,
+probe <worker-id>. It carries only the manager's checks and the answers to them, so a check never waits behind other
+data, and the main loop reads it in every round. Setting it up waits like the control link's handshake, before the
+main loop starts. If it cannot be opened, the checks stay on the control link.
+*/
+static void open_probe_link(int port, const char *host, int use_ssl)
+{
+	struct link *link = link_connect(current_manager_address->addr, port, options->idle_stoptime);
+	if (!link) {
+		debug(D_NOTICE, "could not open the probe link to %s:%d: %s; checks stay on the control link", current_manager_address->addr, port, strerror(errno));
+		return;
+	}
+	link_set_idle_timeout(link, vine_worker_options_timeout(options, 0));
+
+	if (options->ssl_requested || use_ssl) {
+		const char *sni_host = options->tls_sni ? options->tls_sni : host;
+		if (link_ssl_wrap_connect(link, sni_host) < 1) {
+			debug(D_NOTICE, "could not set up ssl on the probe link; checks stay on the control link");
+			link_close(link);
+			return;
+		}
+	}
+
+	link_tune(link, LINK_TUNE_INTERACTIVE);
+
+	if (options->password && !link_auth_password(link, options->password, options->idle_stoptime)) {
+		debug(D_NOTICE, "the manager refused the password on the probe link; checks stay on the control link");
+		link_close(link);
+		return;
+	}
+
+	struct link_writer *lw = link_writer_create(link);
+	if (!lw) {
+		link_close(link);
+		return;
+	}
+	char line[VINE_LINE_MAX];
+	int length = snprintf(line, sizeof(line), "probe %s\n", worker_id);
+	debug(D_VINE, "tx probe: probe %s", worker_id);
+	link_writer_push(lw, line, length);
+	timestamp_t deadline = timestamp_monotonic() + (options->idle_stoptime > time(0) ? (timestamp_t)(options->idle_stoptime - time(0)) * 1000000 : 0);
+	if (!link_writer_send_sync(lw, deadline, 0)) {
+		debug(D_NOTICE, "could not identify the probe link to the manager; checks stay on the control link");
+		link_writer_delete(lw);
+		link_close(link);
+		return;
+	}
+
+	probe_link = link;
+	probe_lw = lw;
+	debug(D_VINE, "opened the probe link to the manager");
+}
+
 /* Attempt to connect, authenticate, and work with the manager at this specific host and port. */
 
 static int vine_worker_serve_manager_by_hostport(const char *host, int port, const char *verify_project, int use_ssl)
@@ -2431,6 +2684,10 @@ static int vine_worker_serve_manager_by_hostport(const char *host, int port, con
 		fprintf(stderr, "couldn't connect to %s:%d: %s\n", current_manager_address->addr, port, strerror(errno));
 		return 0;
 	}
+
+	/* With the timeout framework on, every wait on the manager fails when it makes no progress for T, within the
+	 * stoptime of each call, from the TLS handshake on. */
+	link_set_idle_timeout(manager, vine_worker_options_timeout(options, 0));
 
 	if (options->ssl_requested && !use_ssl) {
 		fprintf(stderr, "vine_worker: --ssl was given, but manager %s:%d is not using ssl.\n", host, port);
@@ -2499,6 +2756,10 @@ static int vine_worker_serve_manager_by_hostport(const char *host, int port, con
 	measure_worker_resources();
 
 	report_worker_ready(manager);
+
+	if (options->response_timeout > 0) {
+		open_probe_link(port, host, use_ssl);
+	}
 
 	vine_worker_serve_manager(manager);
 

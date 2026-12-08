@@ -27,6 +27,7 @@ typedef enum {
 	VINE_APP_FAILURE,
 	VINE_MGR_FAILURE,
 	VINE_END_OF_LIST,
+	VINE_LINK_MOVED, /* The connection became the probe link of another worker, and its own entry was deleted. */
 } vine_result_code_t;
 
 /*
@@ -38,7 +39,8 @@ typedef enum {
 	VINE_MSG_PROCESSED = 0,        /* Message was processed and connection is still good. */
 	VINE_MSG_PROCESSED_DISCONNECT, /* Message was processed and disconnect now expected. */
 	VINE_MSG_NOT_PROCESSED,        /* Message was not processed, waiting to be consumed. */
-	VINE_MSG_FAILURE               /* Message not received, connection failure. */
+	VINE_MSG_FAILURE,              /* Message not received, connection failure. */
+	VINE_MSG_PROCESSED_MOVED       /* Message was processed and the connection now belongs to another worker. */
 } vine_msg_code_t;
 
 /* The current resource monitoring configuration of the manager. */
@@ -140,6 +142,7 @@ struct vine_manager {
 	/* Primary data structures for tracking worker state. */
 
 	struct hash_table *worker_table;     /* Maps link -> vine_worker_info */
+	struct hash_table *probe_rendezvous; /* Maps a worker id to the half of a probe link pair that arrived first, see "Probe link" in vine_manager_probe.c. */
 	struct list *zombie_workers;         /* Workers marked for removal. They are not in worker_table, and are removed in disconnect_failed_workers. */
 	struct hash_table *worker_blocklist; /* Maps hostname -> vine_blocklist_info */
 	struct hash_table *factory_table;    /* Maps factory_name -> vine_factory_info */
@@ -242,8 +245,11 @@ struct vine_manager {
 	int transfer_outlier_factor;  /* Factor to consider a given transfer time to be an outlier justifying cancellation. */
 	int default_transfer_rate;    /* Assumed data transfer rate for computing timeouts, prior to collecting observations. */
 	int process_pending_check;    /* Enables check for waiting processes in main loop via @ref process_pending */
-	int keepalive_interval;	      /* Time between keepalive request transmissions. */
-	int keepalive_timeout;	      /* Keepalive response must be received within this time, otherwise worker disconnected. */
+	int keepalive_interval;	      /* Time between keepalive request transmissions. Negative: the default, see "Timeouts". */
+	int keepalive_timeout;	      /* Keepalive response must be received within this time, otherwise worker disconnected. Negative: the default. */
+	int response_timeout;         /* Response time X in seconds of a worker that declared none, or zero: see "Timeouts". */
+	int manager_response_timeout; /* The manager's own response time X_M in seconds, which workers with a probe link judge it by, or zero: see "Probe link". */
+	int queue_stall_timeout;      /* Seconds a control queue of a worker judged by its probe link may take no data, or zero for T + VINE_QUEUE_STALL_SLACK. */
 	int hungry_minimum;           /* Minimum number of waiting tasks to consider queue not hungry. */
 	int hungry_minimum_factor;    /* queue is hungry if number of waiting tasks is less than hungry_minimum_factor * number of connected workers. */
 	int wait_for_workers;         /* Wait for these many workers to connect before dispatching tasks at start of execution. */
@@ -325,11 +331,20 @@ int vine_manager_send_file(struct vine_manager *q, struct vine_worker_info *w, c
 void vine_manager_send_hold(struct vine_manager *q);
 void vine_manager_send_release(struct vine_manager *q);
 
+/* Handle an info message from a worker, also one that arrives on its probe link. */
+vine_msg_code_t vine_manager_handle_info(struct vine_manager *q, struct vine_worker_info *w, char *line);
+
 /* Receive a line-oriented message from a remote worker. */
 vine_msg_code_t vine_manager_recv( struct vine_manager *q, struct vine_worker_info *w, char *line, int length );
 
 /* Compute the expected wait time for a transfer of length bytes. */
 int vine_manager_transfer_time( struct vine_manager *q, struct vine_worker_info *w, int64_t length );
+
+/* Return T = 2X in seconds, the time without progress after which the manager judges a worker failed, where X is the
+ * response time that w declared, else the manager's response-timeout (for any worker when w is NULL). Return otherwise
+ * when neither is set: the timeout framework is then off and the caller keeps its own timeout, see "Timeouts" in
+ * vine_manager_probe.c. */
+int vine_manager_worker_timeout( struct vine_manager *q, struct vine_worker_info *w, int otherwise );
 
 /* Various functions to compute expected properties of tasks. */
 const struct rmsummary *vine_manager_task_resources_min(struct vine_manager *q, struct vine_task *t);
