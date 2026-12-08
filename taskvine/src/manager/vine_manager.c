@@ -1264,6 +1264,7 @@ void vine_manager_remove_worker(struct vine_manager *q, struct vine_worker_info 
 	vine_txn_log_write_worker(q, w, 1, reason);
 
 	hash_table_remove(q->worker_table, w->hashkey);
+	vine_schedule_capacity_index_remove(q, w);
 	hash_table_remove(q->workers_with_watched_file_updates, w->hashkey);
 	hash_table_remove(q->workers_idle_disconnecting, w->hashkey);
 
@@ -1296,6 +1297,7 @@ void vine_manager_mark_worker_for_removal(struct vine_manager *q, struct vine_wo
 
 	w->pending_removal = reason;
 	hash_table_remove(q->worker_table, w->hashkey);
+	vine_schedule_capacity_index_remove(q, w);
 	list_push_tail(q->zombie_workers, w);
 }
 
@@ -1385,6 +1387,7 @@ static void add_worker(struct vine_manager *q)
 	w->addrport = string_format("%s:%d", addr, port);
 
 	hash_table_insert(q->worker_table, w->hashkey, w);
+	vine_schedule_capacity_index_add(q, w);
 }
 
 /* Delete a single file on a remote worker except those with greater delete_upto_level cache level */
@@ -3177,6 +3180,9 @@ static void count_worker_resources(struct vine_manager *q, struct vine_worker_in
 
 	/* The disk usage includes the sandboxes of each task + the shared cache in use. */
 	w->resources->disk.inuse += BYTES_TO_MEGABYTES(w->inuse_cache);
+
+	/* Committed cores, library slots, and reported cores change only before a count, so the count places the worker. */
+	vine_schedule_capacity_index_update(q, w);
 }
 
 static void update_max_worker(const char *hashkey, void *w_ptr, void *max_ptr)
@@ -3918,15 +3924,57 @@ static int send_one_task_with_cr(struct vine_manager *q, struct skip_list_cursor
 				push_task_to_ready_tasks(q, t);
 				break;
 			}
+
+			/* Once the last worker with room is taken, the rest of the pass cannot dispatch a task. */
+			if (result == VINE_SUCCESS && !vine_schedule_any_worker_accepts_tasks(q)) {
+				break;
+			}
 		}
 	}
 
 	return task_unready;
 }
 
+/*
+Find ready tasks that can no longer run, at most once a second. Dispatch passes find them otherwise, but no pass runs
+while no worker has room for a task.
+*/
+
+static int retrieve_ready_tasks(struct vine_manager *q, double now_secs)
+{
+	timestamp_t now = timestamp_get();
+	if (now - q->time_last_ready_tasks_check < ONE_SECOND) {
+		return 0;
+	}
+	q->time_last_ready_tasks_check = now;
+
+	int retrieved = 0;
+	struct vine_task *t;
+	struct skip_list_cursor *cur = skip_list_cursor_create(q->ready_tasks);
+	skip_list_seek(cur, 0);
+	SKIP_LIST_ITERATE_CURSOR(cur, t)
+	{
+		if (retrieve_ready_task(q, t, now_secs)) {
+			skip_list_remove_here(cur);
+			retrieved = 1;
+		}
+	}
+	skip_list_cursor_delete(cur);
+
+	return retrieved;
+}
+
 static int send_one_task(struct vine_manager *q)
 {
 	double now_secs = ((double)timestamp_get()) / ONE_SECOND;
+
+	/* Without a worker that has room, a pass would only try each ready task against each worker. The manager waits
+	 * instead, until a worker sends a message or for a second. */
+	q->dispatch_blocked = !vine_schedule_any_worker_accepts_tasks(q);
+	if (q->dispatch_blocked) {
+		return retrieve_ready_tasks(q, now_secs);
+	}
+
 	int iter_depth = MIN(skip_list_size(q->ready_tasks), q->attempt_schedule_depth);
 
 	// if ready_tasks_cr is not pointing at a task
@@ -4382,6 +4430,8 @@ struct vine_manager *vine_ssl_create(int port, const char *key, const char *cert
 
 	/* priority has 3 components: vine_priority_t, user given priority, and -task_id */
 	q->ready_tasks = skip_list_create(3, 0.5);
+	/* priority has 2 components: the free capacity priority of a worker and -serial */
+	q->workers_by_capacity = skip_list_create(2, 0.5);
 	q->running_table = itable_create(0);
 	q->waiting_retrieval_list = list_create();
 	q->retrieved_list = list_create();
@@ -4764,6 +4814,8 @@ void vine_delete(struct vine_manager *q)
 		free(q->catalog_hosts);
 	}
 
+	skip_list_clear(q->workers_by_capacity, NULL);
+	skip_list_delete(q->workers_by_capacity);
 	hash_table_clear(q->worker_table, (void *)vine_worker_delete);
 	hash_table_delete(q->worker_table);
 	list_delete(q->zombie_workers);
@@ -5041,6 +5093,9 @@ static vine_task_state_t change_task_state(struct vine_manager *q, struct vine_t
 		vine_task_set_result(t, VINE_RESULT_UNKNOWN);
 		push_task_to_ready_tasks(q, t);
 		c->vine_stats->tasks_waiting++;
+		if (t->resources_requested->gpus > 0) {
+			q->gpus_requested = 1;
+		}
 		break;
 	case VINE_TASK_RUNNING:
 		itable_insert(q->running_table, t->task_id, t);
@@ -5342,6 +5397,7 @@ void vine_manager_remove_library(struct vine_manager *q, const char *name)
 		vine_cancel_by_task_id(q, task_id);
 		if (w) {
 			itable_remove(w->current_libraries, task_id);
+			vine_schedule_capacity_index_update(q, w);
 		}
 	}
 	list_delete(instances);
@@ -5830,6 +5886,9 @@ static struct vine_task *vine_wait_internal(struct vine_manager *q, int timeout,
 				sent_in_previous_cycle = 1;
 				continue;
 			}
+		} else {
+			/* No task is dispatched before enough workers connect, and each connection ends the wait. */
+			q->dispatch_blocked = 1;
 		}
 
 		// Check if any temp files need replication and start replicating
@@ -5917,10 +5976,10 @@ static struct vine_task *vine_wait_internal(struct vine_manager *q, int timeout,
 
 		// if we got here, no events were triggered this time around.
 		// if we went through the entire ready list without finding a task to dispatch,
-		// or we are still waiting for workers,
+		// or we are still waiting for workers, or no worker has room for a task,
 		// we set the nothing_happened_last_wait_cycle flag so that link_poll waits for some time
 		// the next time around, or return retrieved tasks if there some available.
-		if ((!skip_list_get(q->ready_tasks_cr, NULL) || waiting_for_workers) && list_size(q->retrieved_list) < 1) {
+		if ((!skip_list_get(q->ready_tasks_cr, NULL) || waiting_for_workers || q->dispatch_blocked) && list_size(q->retrieved_list) < 1) {
 			q->nothing_happened_last_wait_cycle = 1;
 		}
 	}
@@ -6329,6 +6388,7 @@ int vine_tune(struct vine_manager *q, const char *name, double value)
 
 	} else if (!strcmp(name, "resource-submit-multiplier") || !strcmp(name, "asynchrony-multiplier")) {
 		q->resource_submit_multiplier = MAX(value, 1.0);
+		vine_schedule_capacity_index_update_all(q);
 
 	} else if (!strcmp(name, "short-timeout")) {
 		q->short_timeout = MAX(1, (int)value);
@@ -6759,18 +6819,27 @@ void vine_set_category_resources_max(struct vine_manager *q, const char *categor
 {
 	struct category *c = vine_category_lookup_or_create(q, category);
 	category_specify_max_allocation(c, rm);
+	if (rm && rm->gpus > 0) {
+		q->gpus_requested = 1;
+	}
 }
 
 void vine_set_category_resources_min(struct vine_manager *q, const char *category, const struct rmsummary *rm)
 {
 	struct category *c = vine_category_lookup_or_create(q, category);
 	category_specify_min_allocation(c, rm);
+	if (rm && rm->gpus > 0) {
+		q->gpus_requested = 1;
+	}
 }
 
 void vine_set_category_first_allocation_guess(struct vine_manager *q, const char *category, const struct rmsummary *rm)
 {
 	struct category *c = vine_category_lookup_or_create(q, category);
 	category_specify_first_allocation_guess(c, rm);
+	if (rm && rm->gpus > 0) {
+		q->gpus_requested = 1;
+	}
 }
 
 int vine_set_category_mode(struct vine_manager *q, const char *category, vine_category_mode_t mode)
