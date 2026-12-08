@@ -128,6 +128,11 @@ struct vine_worker_info {
 
 	int incoming_xfer_counter;
 	int outgoing_xfer_counter;
+	int outgoing_checkpoints; /* Checkpoints that the worker sends to the manager's data service, counted apart. */
+
+	/* The host whose network link the worker shares with the other workers of its hostname, from the time it reported
+	 * one (vine_current_transfers_attach_host()), else NULL. */
+	struct vine_transfer_host *transfer_host_load;
 };
 
 struct vine_worker_info * vine_worker_create( struct link * lnk );

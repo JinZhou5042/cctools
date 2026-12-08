@@ -21,6 +21,7 @@ This module is private to the manager and should not be invoked by the end user.
 */
 
 #include "taskvine.h"
+#include "timestamp.h"
 
 #include <sys/types.h>
 
@@ -56,6 +57,10 @@ struct vine_file {
 	 * not returned, and writes of its vault entry to disk. A vault removal of a file with no entry and no job, such as
 	 * the second pruning of an output when it is undeclared, then costs no lookup by name. */
 	int vault_jobs;
+
+	/* When a large checkpoint of this file was first refused because every host that holds it sends files to other
+	 * workers, or zero. The checkpoint then waits only for the transfers that were in progress at that time. */
+	timestamp_t checkpoint_deferred;
 };
 
 struct vine_file * vine_file_create( const char *source, const char *cached_name, const char *data, size_t size, vine_file_type_t type, struct vine_task *mini_task, vine_cache_level_t cache_level, vine_file_flags_t flags);

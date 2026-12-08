@@ -952,6 +952,9 @@ at most 64 KiB over the worker's connection with the task, a larger one from the
 The copy is made in the background. A small file comes over the connection of its worker, a larger file or a directory
 over a connection of its own to the worker's transfer port. The vault is bounded by the tuning parameter
 "vault-disk-limit", and keeps small files in memory up to "vault-memory-limit" (see @ref vine_tune).
+A larger file leaves from a worker whose host sends nothing to other workers, else the copy waits for the transfers
+that those hosts were sending to end, so it never slows the readers that the host serves. A worker sends at most
+"worker-source-max-checkpoints" copies at once, apart from the files it sends to other workers.
 The copy is removed when the file is pruned or undeclared.
 @param m A manager object
 @param f A temporary file object, created by a task that completed.
@@ -1508,6 +1511,7 @@ a times series, if this feature is enabled. See @ref vine_enable_monitoring.
  - "option_blocklist_slow_workers_timeout" Timeout for slow workers to come back to the pool. (default=900)
  - "watch-library-logfiles" If 1, watch the output files produced by each of the library processes running on the remote workers, take them back the current logging directory. (default=0)
  - "max-library-retries" The number of times a library task can fail and be retried before it is permanently removed.
+ - "worker-source-max-checkpoints" Copies to the manager's vault that one worker sends at once, apart from its transfers to other workers (see @ref vine_checkpoint_file). (default=10)
  - "vault-disk-limit" Gigabytes of checkpoints that the manager's vault holds, including copies being made (see @ref vine_checkpoint_file). Zero is unlimited. (default=0)
  - "vault-memory-limit" Gigabytes of small checkpoints that the vault keeps in memory before it writes the oldest to disk. Zero writes every checkpoint to disk. (default=1)
 @param value The value to set the parameter to.

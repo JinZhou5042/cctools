@@ -148,6 +148,28 @@ struct vine_worker_info *vine_file_replica_table_find_worker(struct vine_manager
 	return peer_selected;
 }
 
+int vine_file_replica_table_has_holder(struct vine_manager *q, const char *cachename)
+{
+	struct set *workers = hash_table_lookup(q->file_worker_table, cachename);
+	if (!workers) {
+		return 0;
+	}
+	timestamp_t current_time = timestamp_get();
+	struct vine_worker_info *peer;
+	int iteration;
+	SET_ITERATE(workers, iteration, peer)
+	{
+		if (!peer->transfer_port_active || peer->pending_removal || current_time - peer->last_transfer_failure < q->transient_error_interval) {
+			continue;
+		}
+		struct vine_file_replica *replica = hash_table_lookup(peer->current_files, cachename);
+		if (replica && replica->state == VINE_FILE_REPLICA_STATE_READY) {
+			return 1;
+		}
+	}
+	return 0;
+}
+
 /*
 Count number of replicas of a file in the system.
 */

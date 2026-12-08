@@ -129,6 +129,8 @@ struct vine_manager {
 	struct hash_table *factory_table;    /* Maps factory_name -> vine_factory_info */
 	struct hash_table *workers_with_watched_file_updates;  /* Maps link -> vine_worker_info */
 	struct hash_table *current_transfer_table; 	/* Maps uuid -> struct transfer_pair */
+	struct hash_table *transfer_hosts;	/* Maps a worker's hostname -> struct vine_transfer_host, the outgoing transfers of its workers. */
+	double transfer_rate_peak;	/* The highest send rate that any of transfer_hosts reached, in bytes per second. */
 	struct itable     *task_group_table; 	/* Maps group id -> list vine_task */
 	struct hash_table *workers_idle_disconnecting;  /* set of workers that were granted a request to idle disconnect, and are in the process of disconnecting. */
 
@@ -188,6 +190,7 @@ struct vine_manager {
 	int peer_transfers_enabled;
 	int file_source_max_transfers;
 	int worker_source_max_transfers;
+	int worker_source_max_checkpoints; /* Checkpoints that one worker sends to the data service at once. */
 
 	/* Hungry call optimization */
 	timestamp_t time_last_hungry;      /* Last time vine_hungry_computation was called. */
