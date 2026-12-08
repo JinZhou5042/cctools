@@ -429,6 +429,10 @@ vine_msg_code_t vine_manager_handle_info(struct vine_manager *q, struct vine_wor
 		handle_library_update(q, w, value);
 	} else if (string_prefix_is(field, "transfer_port_bind_failed")) {
 		notice(D_VINE, "Worker %s (%s) could not bind a transfer port in the range %s; peer transfers disabled.", w->hostname, w->addrport, value);
+	} else if (string_prefix_is(field, "connect-back")) {
+		/* The Manager cannot reach this Worker's transfer port, so the Worker opens the connections that bring its
+		 * files to the data port. */
+		w->transfer_connect_back = atoi(value) != 0;
 	} else if (string_prefix_is(field, "response-timeout")) {
 		/* The worker declares its response time X, which turns the timeout framework on for it, see vine_manager_probe.c. */
 		w->response_timeout = MAX(0, atoi(value));

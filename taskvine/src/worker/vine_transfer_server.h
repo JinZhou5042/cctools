@@ -10,6 +10,8 @@ See the file COPYING for details.
 #include "vine_cache.h"
 #include "link.h"
 
+#include <stdint.h>
+
 /* This number defines the maximum allowable concurrent forking processes for file transfers. However, it is the manager's 
  * responsibility to allocate transfer tasks efficiently among workers, to ensure that no worker excessively forks processes 
  * to complete the job. In this case, this value serves more as a theoretical safety threshold and should never be reached under 
@@ -24,6 +26,9 @@ int vine_transfer_server_start( struct vine_cache *cache, struct link *manager, 
 int vine_transfer_server_restart( struct vine_cache *cache, struct link *manager );
 void vine_transfer_server_stop();
 int vine_transfer_server_running();
+/* Connect to the Manager data port, send the token, and answer the Manager's get request from a separate process.
+ * Used when the Manager cannot reach the transfer port. Returns 1 when the process starts. */
+int vine_transfer_server_connect_back(struct vine_cache *cache, struct link *manager, uint64_t token);
 void vine_transfer_server_address( char *addr, int *port );
 
 #endif

@@ -56,6 +56,7 @@ struct vine_worker_info {
 	int  transfer_port;
 	int  transfer_port_active;
 	char *transfer_url;       /* worker(ip)?://transfer_addr:transfer_port */
+	int  transfer_connect_back; /* The Manager cannot reach the transfer port, so the Worker connects back to send files. */
 
 	/* Scratch space of vine_schedule_task_to_worker(): bytes of the task's inputs cached on this worker, and whether it
 	 * holds the task's first input without a transfer source, valid only while schedule_stamp equals the manager's

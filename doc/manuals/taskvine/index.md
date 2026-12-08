@@ -618,6 +618,13 @@ connect in the `-M` option:
 $ vine_worker -M myproject
 ```
 
+Workers also listen on a transfer port, from which other workers and the
+manager copy their files. If the manager cannot reach that port, for example
+because the workers run behind a cluster firewall or a NAT, start the workers
+with `--connect-back` (with `vine_factory`, `-E --connect-back`). Each worker
+then connects to the manager's data port to send the files the manager asks
+for, so it needs no port that the manager can reach. Workers still copy files
+from each other through their transfer ports.
 
 You can start ten workers for this manager on Condor using
 `vine_submit_workers` by providing the same option arguments.:

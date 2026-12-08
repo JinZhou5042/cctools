@@ -70,6 +70,7 @@ OPTION_ARG_LONG(volatility, chance)Set the percent chance per minute that the wo
 OPTION_ARG_LONG(connection-mode, mode)When using -M, override manager preference to resolve its address. One of by_ip, by_hostname, or by_apparent_ip. Default is set by manager.
 OPTION_ARG_LONG(transfer-port,port) Listening port for worker-worker transfers.  (default: any))
 OPTION_ARG_LONG(contact-hostport,hostport) Explicit contact host:port for worker-worker transfers, e.g., when routing is used. (default: :<transfer_port>)
+OPTION_FLAG_LONG(connect-back) Connect to the manager to send the files it requests, for a manager that cannot reach the transfer port.
 
 OPTION_FLAG_LONG(ssl)Enable tls connection to manager (manager should support it).
 OPTION_ARG_LONG(tls-sni)SNI domain name if different from manager hostname. Implies --ssl.
