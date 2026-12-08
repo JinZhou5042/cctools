@@ -88,6 +88,7 @@ struct vine_task {
 
 	vine_task_state_t state;       /**< Current state of task: READY, RUNNING, etc */
 	struct vine_worker_info *worker;    /**< Worker to which this task has been dispatched. */
+	struct list_cursor *retrieval;      /**< Position of the task in waiting_retrieval_list while it waits for retrieval, or null, so it leaves the list without a search. */
     struct vine_task* library_task; /**< Library task to which a function task has been matched. */
 	char *library_log_path; /**< The path of the library log file, used only for library task if set q->watch_library_logfiles */
 	int try_count;               /**< The number of times the task has been dispatched to a worker without being forsaken. If larger than max_retries, return with result of last attempt. */
@@ -96,6 +97,13 @@ struct vine_task {
 	int exhausted_attempts;     /**< Number of times the task failed given exhausted resources. */
 	int forsaken_attempts;      /**< Number of times the task was submitted to a worker but failed to start execution. */
 	int workers_slow;           /**< Number of times this task has been terminated for running too long. */
+	timestamp_t time_unexplained_losses[2]; /**< When workers running this task were last lost in a way that no task
+				       explained, the latest first, or zero. */
+	int worker_losses_excused;  /**< The number of unexpected losses of workers that were excused for this task. */
+	int worker_losses_charged;  /**< The number of unexpected losses of workers that counted as tries of this task. After
+				       the second the task is quarantined: it runs only on a worker that runs nothing else (see vine_schedule.h). */
+	struct vine_worker_info *quarantine_worker; /**< If quarantined and no worker was free, the worker that takes no new task
+				       until it is free for this one, or null. */
 	int function_slots_total;   /**< If a library, the total number of function slots usable. */
 	int function_slots_inuse;   /**< If a library, the number of functions currently running. */
 		

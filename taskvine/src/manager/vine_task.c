@@ -149,6 +149,10 @@ void vine_task_reset(struct vine_task *t)
 	t->library_failed_count = 0;
 	t->exhausted_attempts = 0;
 	t->workers_slow = 0;
+	t->time_unexplained_losses[0] = t->time_unexplained_losses[1] = 0;
+	t->worker_losses_excused = 0;
+	t->worker_losses_charged = 0;
+	t->quarantine_worker = NULL;
 
 	t->time_workers_execute_all = 0;
 	t->time_workers_execute_exhaustion = 0;
@@ -470,7 +474,18 @@ Emit warnings if inconsistencies are detected, but keep going otherwise.
 
 void vine_task_check_consistency(struct vine_task *t)
 {
-	struct hash_table *table = hash_table_create(0, 0);
+	/* Names conflict only within a list of two or more mounts. The check runs at every submission, and a table of the
+	 * default 127 buckets was an allocation of 1 KB for a task with one input and one output. */
+	int inputs = list_size(t->input_mounts);
+	int outputs = list_size(t->output_mounts);
+	if (inputs < 2 && outputs < 2) {
+		return;
+	}
+
+	struct hash_table *table = hash_table_create(MAX(inputs, outputs), 0);
+	if (!table) {
+		return;
+	}
 	struct vine_mount *m;
 
 	/* Cannot have multiple input files mapped to the same remote name. */
@@ -830,6 +845,8 @@ int64_t vine_task_get_metric(struct vine_task *t, const char *name)
 	METRIC(bytes_received);
 	METRIC(bytes_sent);
 	METRIC(bytes_transferred);
+	METRIC(worker_losses_charged);
+	METRIC(worker_losses_excused);
 	return 0;
 }
 
