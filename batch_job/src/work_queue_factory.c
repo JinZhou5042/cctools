@@ -462,12 +462,14 @@ static int submit_worker( struct batch_queue *queue )
 		worker = string_format("./%s", worker_command);
 	}
 
-	/* The basic command differs whether using a project name or simple host:port. */
+	/* The basic command differs whether using a project name or simple host:port. The worker is used as named
+	 * above: "./" with the binary transferred into the job's directory, and the bare name with runos or a k8s image,
+	 * which provide it in the job's PATH. */
 	
 	if(using_catalog) {
-		cmd = string_format("./%s -M %s", worker, submission_regex);
+		cmd = string_format("%s -M %s", worker, submission_regex);
 	} else {
-		cmd = string_format("./%s %s %d", worker, manager_host, manager_port);
+		cmd = string_format("%s %s %d", worker, manager_host, manager_port);
 	}
 
 	/* Add a formatted argument to a string s, reallocating and returning s. */
