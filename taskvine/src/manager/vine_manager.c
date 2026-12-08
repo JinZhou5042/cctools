@@ -3508,7 +3508,11 @@ static void vine_manager_create_recovery_tasks(struct vine_manager *q, struct vi
 				recovery_task->type = VINE_TASK_TYPE_RECOVERY;
 			}
 
+			/* A file reset by vine_reset_file() has no recovery task. Otherwise another task writes a file that an
+			 * earlier task wrote without a reset, and the newest one replaces the earlier recovery task. */
+			struct vine_task *previous = m->file->recovery_task;
 			m->file->recovery_task = vine_task_addref(recovery_task);
+			vine_task_delete(previous);
 			m->file->original_producer_task_id = t->task_id;
 		}
 	}
@@ -4770,11 +4774,33 @@ already been removed from its prior data structure as a part
 of scheduling, task completion, etc.
 */
 
+/* Whether a task in this state may still write its outputs: it was submitted and is not done. */
+static int task_state_may_write(vine_task_state_t state)
+{
+	return state != VINE_TASK_INITIAL && state != VINE_TASK_DONE;
+}
+
+/* Count a task in or out of the active writers of its temporary outputs, which vine_reset_file() checks. */
+static void count_task_writers(struct vine_task *t, int delta)
+{
+	struct vine_mount *m;
+	LIST_ITERATE(t->output_mounts, m)
+	{
+		if (m->file && m->file->type == VINE_TEMP) {
+			m->file->active_writers += delta;
+		}
+	}
+}
+
 static vine_task_state_t change_task_state(struct vine_manager *q, struct vine_task *t, vine_task_state_t new_state)
 {
 	vine_task_state_t old_state = t->state;
 
 	t->state = new_state;
+
+	if (task_state_may_write(old_state) != task_state_may_write(new_state)) {
+		count_task_writers(t, task_state_may_write(new_state) ? 1 : -1);
+	}
 
 	debug(D_VINE, "Task %d state change: %s (%d) to %s (%d)\n", t->task_id, vine_task_state_to_string(old_state), old_state, vine_task_state_to_string(new_state), new_state);
 
@@ -6653,6 +6679,60 @@ int vine_prune_file(struct vine_manager *m, struct vine_file *f)
 	}
 
 	return pruned_replica_count;
+}
+
+/*
+Reset a temporary file to the state of a fresh declaration, so that a new task can be its creator.
+The file object stays, so tasks and declarations that refer to it keep doing so.
+*/
+
+int vine_reset_file(struct vine_manager *m, struct vine_file *f)
+{
+	if (!m || !f) {
+		return 0;
+	}
+
+	if (f->type != VINE_TEMP) {
+		debug(D_NOTICE | D_VINE, "%s: %s is not a temporary file.", __func__, f->cached_name);
+		return 0;
+	}
+
+	if (f->active_writers > 0) {
+		debug(D_NOTICE | D_VINE, "%s: a task still writes %s.", __func__, f->cached_name);
+		return 0;
+	}
+
+	/* Delete every replica. A replica still being created becomes DELETING and stays in the replica table until the
+	 * worker answers the unlink, so that a late cache-update of the old content removes it instead of marking the
+	 * reset file created. */
+	struct set *source_workers = hash_table_lookup(m->file_worker_table, f->cached_name);
+	if (source_workers && set_size(source_workers) > 0) {
+		void **workers_array = set_values_array(source_workers);
+		if (!workers_array) {
+			return 0;
+		}
+		for (int i = 0; workers_array[i] != NULL; i++) {
+			struct vine_worker_info *w = (struct vine_worker_info *)workers_array[i];
+			delete_worker_file(m, w, f->cached_name, 0, 0);
+			struct vine_file_replica *replica = vine_file_replica_table_lookup(w, f->cached_name);
+			if (replica && replica->state != VINE_FILE_REPLICA_STATE_DELETING) {
+				replica = vine_file_replica_table_remove(m, w, f->cached_name);
+				vine_file_replica_delete(replica);
+			}
+		}
+		set_free_values_array(workers_array);
+	}
+
+	vine_task_delete(f->recovery_task);
+	f->recovery_task = NULL;
+	f->original_producer_task_id = 0;
+
+	f->state = VINE_FILE_STATE_PENDING;
+	f->size = 0;
+	f->mtime = 0;
+	f->change_message_shown = 0;
+
+	return 1;
 }
 
 /*
