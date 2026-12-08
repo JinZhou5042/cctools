@@ -911,6 +911,11 @@ static vine_msg_code_t vine_manager_recv_no_retry(struct vine_manager *q, struct
 		return vine_manager_data_service_inline_reply(q, w, line) ? VINE_MSG_PROCESSED : VINE_MSG_FAILURE;
 	}
 
+	/* The answer to a store into the shared vault tier ends it also for a worker that is being removed. */
+	if (string_prefix_is(line, "vault-stored ")) {
+		return vine_manager_data_service_store_reply(q, w, line) ? VINE_MSG_PROCESSED : VINE_MSG_FAILURE;
+	}
+
 	if (!w || w->pending_removal) {
 		// message from zombie beyond the grave muahaha, marked it as processed and do nothing else.
 		// effectively we are soaking the link for the already in-flight messages.
@@ -4042,6 +4047,19 @@ int vine_manager_transfer_capacity_available(struct vine_manager *q, struct vine
 		if (vine_manager_data_service_vault_small_file(q, m->file)) {
 			continue;
 		}
+		/* A file in the shared vault tier is read by the worker from its path, which every worker reaches. */
+		char *shared_path;
+		if (vine_manager_data_service_vault_shared_path(q, m->file, &shared_path)) {
+			char *source = string_format("file://%s", shared_path);
+			if (vine_current_transfers_url_in_use(q, source) >= q->file_source_max_transfers) {
+				free(source);
+				return 0;
+			}
+			m->substitute = vine_file_substitute_url(m->file, source, NULL);
+			free(source);
+			debug(D_VINE, "vault hit in the shared tier: task %d file %s", t->task_id, m->file->cached_name);
+			continue;
+		}
 		if (vine_manager_data_service_vault_contains(q, m->file)) {
 			if (vault_read_waits_for_peer(q, m->file)) {
 				return 0;
@@ -5267,13 +5285,13 @@ int vine_data_port(struct vine_manager *q)
 	return q ? vine_manager_data_service_port(q->ds) : 0;
 }
 
-int vine_add_vault_tier(struct vine_manager *q, const char *path, int64_t limit_bytes)
+int vine_add_vault_tier(struct vine_manager *q, const char *path, int64_t limit_bytes, int shared)
 {
 	if (!q) {
 		errno = EINVAL;
 		return 0;
 	}
-	return vine_manager_data_service_vault_add_tier(q->ds, path, limit_bytes);
+	return vine_manager_data_service_vault_add_tier(q->ds, path, limit_bytes, shared);
 }
 
 void vine_set_scheduler(struct vine_manager *q, vine_schedule_t algorithm)

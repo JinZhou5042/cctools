@@ -367,8 +367,12 @@ class Manager(object):
     # @param self Reference to the current manager object.
     # @param path An existing directory, such as one on a local disk or a shared file system.
     # @param limit The most bytes of checkpoints that the tier holds, or zero for unlimited, which only the last tier may be.
-    def add_vault_tier(self, path, limit=0):
-        if not cvine.vine_add_vault_tier(self._taskvine, str(path), int(limit)):
+    # @param shared True for the one shared tier: a directory that every
+    # worker reaches, which workers write and read themselves. The manager
+    # places every checkpoint of at least 1 MiB there, and smaller ones when
+    # the other tiers are full.
+    def add_vault_tier(self, path, limit=0, shared=False):
+        if not cvine.vine_add_vault_tier(self._taskvine, str(path), int(limit), 1 if shared else 0):
             raise OSError(f"could not use {path} as a tier of the vault")
 
     ##

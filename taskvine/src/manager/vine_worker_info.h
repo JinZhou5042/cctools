@@ -172,6 +172,9 @@ struct vine_worker_info {
 	/* The host whose network link the worker shares with the other workers of its hostname, from the time it reported
 	 * one (vine_current_transfers_attach_host()), else NULL. */
 	struct vine_transfer_host *transfer_host_load;
+
+	/* Stores into the Manager's shared vault tier that this worker is writing, at most VINE_DATA_SHARED_STORES_PER_WORKER. */
+	int shared_stores;
 };
 
 struct vine_worker_info * vine_worker_create( struct link * lnk );
