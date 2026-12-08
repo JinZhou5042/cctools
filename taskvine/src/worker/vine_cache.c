@@ -14,6 +14,7 @@ See the file COPYING for details.
 #include "vine_protocol.h"
 #include "vine_transfer.h"
 
+#include "budget.h"
 #include "copy_stream.h"
 #include "debug.h"
 #include "domain_name_cache.h"
@@ -52,6 +53,8 @@ struct vine_cache {
 	struct itable *killed_transfers; /* Transfer processes killed with their files but not yet reaped, by pid. */
 	char *cache_dir;
 	int max_transfer_procs;
+	char **lose_names; /* Names of the files when a loss of the session's state began (vine_cache_lose_start()). */
+	int lose_cursor;   /* The next of lose_names to look at, while the loss removes files. */
 };
 
 static void vine_cache_check_outputs(struct vine_cache *c, struct vine_cache_file *f, const char *cachename, struct link *manager);
@@ -69,6 +72,8 @@ struct vine_cache *vine_cache_create(const char *cache_dir, int max_procs)
 	c->killed_transfers = itable_create(0);
 	c->cache_dir = strdup(cache_dir);
 	c->max_transfer_procs = max_procs;
+	c->lose_names = NULL;
+	c->lose_cursor = 0;
 	return c;
 }
 
@@ -154,6 +159,63 @@ void vine_cache_prune(struct vine_cache *c, vine_cache_level_t level)
 			vine_cache_remove(c, cachename, 0);
 		}
 	}
+}
+
+/*
+Begin to remove the files that a worker loses with the state of its manager's session (vine_cache_lose_continue()).
+Every transfer in progress or pending is killed and its file removed at once, so none starts or completes later.
+*/
+
+void vine_cache_lose_start(struct vine_cache *c, struct link *manager)
+{
+	struct list *transfers = list_create();
+	char *cachename;
+	void *dummy;
+	HASH_TABLE_ITERATE(c->processing_transfers, cachename, dummy)
+	{
+		list_push_tail(transfers, xxstrdup(cachename));
+	}
+	HASH_TABLE_ITERATE(c->pending_transfers, cachename, dummy)
+	{
+		list_push_tail(transfers, xxstrdup(cachename));
+	}
+	while ((cachename = list_pop_head(transfers))) {
+		vine_cache_remove(c, cachename, 0);
+		free(cachename);
+	}
+	list_delete(transfers);
+
+	if (c->lose_names) {
+		hash_table_keys_delete(c->lose_names);
+	}
+	c->lose_names = hash_table_keys(c->table);
+	c->lose_cursor = 0;
+}
+
+/*
+Remove more of the files that the loss begun by vine_cache_lose_start() removes, until the budget expires: every file
+of workflow level or less, and every file of a higher level that is not ready. Ready files of a higher level stay.
+Returns 1 once every such file is removed.
+*/
+
+int vine_cache_lose_continue(struct vine_cache *c, const struct budget *b)
+{
+	char *cachename;
+	while (c->lose_names && (cachename = c->lose_names[c->lose_cursor])) {
+		c->lose_cursor++;
+		struct vine_cache_file *f = hash_table_lookup(c->table, cachename);
+		if (f && (f->cache_level <= VINE_CACHE_LEVEL_WORKFLOW || f->status != VINE_CACHE_STATUS_READY)) {
+			vine_cache_remove(c, cachename, 0);
+			if (budget_expired(b)) {
+				return 0;
+			}
+		}
+	}
+	if (c->lose_names) {
+		hash_table_keys_delete(c->lose_names);
+		c->lose_names = NULL;
+	}
+	return 1;
 }
 
 /*
@@ -266,6 +328,10 @@ void vine_cache_delete(struct vine_cache *c)
 
 	hash_table_delete(c->pending_transfers);
 	hash_table_delete(c->processing_transfers);
+
+	if (c->lose_names) {
+		hash_table_keys_delete(c->lose_names);
+	}
 
 	hash_table_clear(c->table, (void *)vine_cache_file_delete);
 	hash_table_delete(c->table);
