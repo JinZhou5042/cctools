@@ -950,7 +950,8 @@ Tasks that read the file then get it from a worker as before, or from the vault 
 at most 64 KiB over the worker's connection with the task, a larger one from the manager's data port
 (see @ref vine_data_port). A file in the vault is never recreated, and @ref vine_fetch_file reads it.
 The copy is made in the background. A small file comes over the connection of its worker, a larger file or a directory
-over a connection of its own to the worker's transfer port. The vault is bounded by the tuning parameter
+over a connection of its own to the worker's transfer port, or, for a worker started with --connect-back, over a
+connection that the worker opens to the data port. The vault is bounded by the tuning parameter
 "vault-disk-limit", and keeps small files in memory up to "vault-memory-limit" (see @ref vine_tune).
 The copy is removed when the file is pruned or undeclared.
 @param m A manager object

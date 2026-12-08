@@ -68,6 +68,8 @@ int vine_cache_check_xfer_files( struct vine_cache *c, struct link *manager );
 /* Record the address of the manager and its data port, from which transfers of manager:// sources come. Return zero
 for an invalid address or port. */
 int vine_cache_set_manager_transfer( struct vine_cache *c, const char *ip, int port );
+/* Give the Manager data port and its address. Returns 0 until the Manager has sent its port. */
+int vine_cache_get_manager_transfer( struct vine_cache *c, char *ip, int *port );
 int vine_cache_start_transfers(struct vine_cache *c);
 
 #endif
