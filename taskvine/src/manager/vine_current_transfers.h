@@ -39,6 +39,10 @@ int vine_current_transfers_url_in_use(struct vine_manager *q, const char *source
 
 int vine_current_transfers_wipe_worker(struct vine_manager *q, struct vine_worker_info *w);
 
+/* Tell every other worker that is receiving a file from w, which is being removed, to abandon the transfer, so it
+ * fails at once instead of after the peer transfer timeout. Return the number of transfers abandoned. */
+int vine_current_transfers_abandon_source(struct vine_manager *q, struct vine_worker_info *w);
+
 void vine_current_transfers_print_table(struct vine_manager *q);
 
 void vine_current_transfers_clear( struct vine_manager *q );
