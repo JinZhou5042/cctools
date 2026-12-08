@@ -1034,6 +1034,12 @@ static int vine_graph_executor_submit_task(struct vine_graph_executor *e, struct
 	}
 	for (int i = 0; i < node->outputs.count; i++) {
 		mount = node->outputs.items[i];
+		/* A file has one creator: a node that runs again makes its new task the creator of its outputs, dropping
+		 * what the earlier attempt left (replicas, recovery task, size). The graph runs a node again only when no
+		 * task writes its outputs. */
+		if (node->task_id && !vine_reset_file(e->manager, mount->file)) {
+			debug(D_VINE, "node %" PRIu64 " runs again while a task still writes %s", node->node_id, vine_file_cached_name(mount->file));
+		}
 		mounted = mounted && vine_task_add_output(task, mount->file, mount->task_path, VINE_TRANSFER_ALWAYS);
 	}
 	vine_task_set_priority(task, vine_graph_executor_priority(e, node));
