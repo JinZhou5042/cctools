@@ -26,6 +26,7 @@ See the file COPYING for details.
 
 #include <errno.h>
 #include <fcntl.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 static vine_result_code_t vine_manager_get_symlink_contents(struct vine_manager *q, struct vine_worker_info *w, struct vine_task *t, const char *filename, int length);
@@ -94,6 +95,25 @@ The "file" header has already been received, just
 bring back the streaming data within various constraints.
 */
 
+/* Remove an earlier copy of an output that cannot be opened for writing because it is read-only, as a retrieved
+ * output keeps the mode it had on the worker. Only a regular file owned by the user with no write bits is removed,
+ * never a file that is read-only for another reason. Return true if the file was removed. */
+static int replace_readonly_file(const char *local_name)
+{
+	struct stat info;
+	if (lstat(local_name, &info) < 0) {
+		return 0;
+	}
+	if (!S_ISREG(info.st_mode) || info.st_uid != getuid() || (info.st_mode & (S_IWUSR | S_IWGRP | S_IWOTH))) {
+		return 0;
+	}
+	if (unlink(local_name) < 0) {
+		return 0;
+	}
+	debug(D_VINE, "Replacing the read-only earlier copy of %s", local_name);
+	return 1;
+}
+
 static vine_result_code_t vine_manager_get_file_contents(struct vine_manager *q, struct vine_worker_info *w, struct vine_task *t, const char *local_name, int64_t length, int mode)
 {
 	// If a bandwidth limit is in effect, choose the effective stoptime.
@@ -126,6 +146,9 @@ static vine_result_code_t vine_manager_get_file_contents(struct vine_manager *q,
 	}
 
 	int fd = open(local_name, O_WRONLY | O_TRUNC | O_CREAT, 0777);
+	if (fd < 0 && errno == EACCES && replace_readonly_file(local_name)) {
+		fd = open(local_name, O_WRONLY | O_TRUNC | O_CREAT, 0777);
+	}
 	if (fd < 0) {
 		debug(D_NOTICE, "Cannot open file %s for writing: %s", local_name, strerror(errno));
 		link_soak(w->link, length, stoptime);
