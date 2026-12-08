@@ -121,6 +121,7 @@ SOURCES = \
 	string_set.c \
 	text_array.c \
 	text_list.c \
+	thread_pool.c \
 	timer.c \
 	timestamp.c \
 	tlq_config.c \

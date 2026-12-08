@@ -92,6 +92,7 @@ struct vine_manager {
 
 	struct link *manager_link;       /* Listening TCP connection for accepting new workers. */
 	struct link_poll_set *poll_set;  /* Links that a step waits on: the manager link, every worker in worker_table (with its worker as data), and departing links. */
+	struct vine_manager_data_service *ds; /* The data port, the vault of checkpoints, and the executors that move their data. */
 	struct list *sending_workers;	 /* Workers whose output queue holds data or failed. */
 	int send_holds;                  /* Nesting depth of vine_manager_send_hold(). While positive, sends only queue. */
 	struct list *send_held_workers;  /* Workers given data while sends were held, written once at the outermost release. */
@@ -283,6 +284,11 @@ int vine_manager_send_data(struct vine_manager *q, struct vine_worker_info *w, c
 /* Queue a byte range of a local file for a remote worker, read when it reaches the head of the queue. Return 0, or -1
  * if the worker's link has failed. */
 int vine_manager_send_file(struct vine_manager *q, struct vine_worker_info *w, const char *path, int64_t offset, int64_t length);
+
+/* Queue a reference to shared data for a remote worker, so data that many workers are sent is held once. Return 0, or
+ * -1 if the worker's link has failed. */
+struct link_writer_shared;
+int vine_manager_send_shared(struct vine_manager *q, struct vine_worker_info *w, struct link_writer_shared *s);
 
 /* Only queue sends until the matching vine_manager_send_release(), so the messages of one operation leave in one write
  * per worker. Holds nest, and the outermost release writes each worker given data once. */

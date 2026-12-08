@@ -44,6 +44,8 @@ struct vine_cache {
 	struct itable *killed_transfers; /* Transfer processes killed with their files but not yet reaped, by pid. */
 	char *cache_dir;
 	int max_transfer_procs;
+	char manager_ip[LINK_ADDRESS_MAX]; /* Address of the Manager, as seen on the control connection. */
+	int manager_transfer_port;	   /* The Manager's data port, or zero until the Manager announces it. */
 };
 
 static void vine_cache_check_outputs(struct vine_cache *c, struct vine_cache_file *f, const char *cachename, struct link *manager);
@@ -61,6 +63,8 @@ struct vine_cache *vine_cache_create(const char *cache_dir, int max_procs)
 	c->killed_transfers = itable_create(0);
 	c->cache_dir = strdup(cache_dir);
 	c->max_transfer_procs = max_procs;
+	c->manager_ip[0] = 0;
+	c->manager_transfer_port = 0;
 	return c;
 }
 
@@ -589,18 +593,14 @@ static int rewrite_source_to_ip(struct vine_cache_file *f, char **error_message)
 }
 
 /*
-Transfer a single input file from a worker url to a local file name.
+Transfer a single input file from a peer, a worker or the manager's data port, which serve the same protocol, to the
+transfer path.
 */
-static int do_worker_transfer(struct vine_cache *c, struct vine_cache_file *f, const char *cachename, char **error_message)
+static int do_peer_transfer(struct vine_cache *c, struct vine_cache_file *f, const char *addr, int port_num, const char *source_path, char **error_message)
 {
-	int port_num;
-	char addr[VINE_LINE_MAX], source_path[VINE_LINE_MAX];
 	struct link *worker_link;
 
-	// expect the form: workerip://host:port/path/to/file
-	sscanf(f->source, "workerip://%256[^:]:%d/%s", addr, &port_num, source_path);
-
-	debug(D_VINE, "cache: setting up worker transfer file %s", f->source);
+	debug(D_VINE, "cache: setting up peer transfer file %s", f->source);
 
 	timestamp_t time_start_connect = timestamp_get();
 	worker_link = link_connect(addr, port_num, time(0) + 300);
@@ -608,13 +608,13 @@ static int do_worker_transfer(struct vine_cache *c, struct vine_cache_file *f, c
 	int time_duration_connect = (time_end_connect - time_start_connect) / 1e6;
 
 	if (worker_link == NULL) {
-		*error_message = string_format("Could not establish connection with worker at: %s:%d after %d seconds: %s", addr, port_num, time_duration_connect, strerror(errno));
+		*error_message = string_format("Could not establish connection with peer at: %s:%d after %d seconds: %s", addr, port_num, time_duration_connect, strerror(errno));
 		return 0;
 	}
 
 	if (options->password) {
 		if (!link_auth_password(worker_link, options->password, time(0) + 5)) {
-			*error_message = string_format("Could not authenticate to peer worker at %s:%d", addr, port_num);
+			*error_message = string_format("Could not authenticate to peer at %s:%d", addr, port_num);
 			link_close(worker_link);
 			return 0;
 		}
@@ -626,7 +626,7 @@ static int do_worker_transfer(struct vine_cache *c, struct vine_cache_file *f, c
 	int64_t totalsize;
 	int mode, mtime;
 
-	if (!vine_transfer_request_any(worker_link, source_path, transfer_dir, &totalsize, &mode, &mtime, time(0) + 900, error_message)) {
+	if (vine_transfer_request_any(worker_link, source_path, transfer_dir, &totalsize, &mode, &mtime, time(0) + 900, error_message) != 1) {
 		if (error_message && *error_message == NULL) {
 			*error_message = string_format("Could not transfer file from %s", f->source);
 		}
@@ -644,6 +644,42 @@ static int do_worker_transfer(struct vine_cache *c, struct vine_cache_file *f, c
 }
 
 /*
+Transfer a single input file from a worker url to a local file name.
+*/
+static int do_worker_transfer(struct vine_cache *c, struct vine_cache_file *f, const char *cachename, char **error_message)
+{
+	int port_num;
+	char addr[VINE_LINE_MAX], source_path[VINE_LINE_MAX];
+
+	// expect the form: workerip://host:port/path/to/file
+	sscanf(f->source, "workerip://%256[^:]:%d/%s", addr, &port_num, source_path);
+
+	return do_peer_transfer(c, f, addr, port_num, source_path, error_message);
+}
+
+int vine_cache_set_manager_transfer(struct vine_cache *c, const char *ip, int port)
+{
+	if (!ip || strlen(ip) >= sizeof(c->manager_ip) || port < 1 || port > 65535) {
+		return 0;
+	}
+	strcpy(c->manager_ip, ip);
+	c->manager_transfer_port = port;
+	return 1;
+}
+
+/*
+Transfer a checkpoint from the manager's data port, given as manager://cachename.
+*/
+static int do_manager_transfer(struct vine_cache *c, struct vine_cache_file *f, const char *cachename, char **error_message)
+{
+	if (!c->manager_transfer_port) {
+		*error_message = string_format("The manager has not announced its data port");
+		return 0;
+	}
+	return do_peer_transfer(c, f, c->manager_ip, c->manager_transfer_port, f->source + strlen("manager://"), error_message);
+}
+
+/*
 Transfer a single object into the cache,
 whether by worker or via curl.
 Use a temporary transfer path while downloading,
@@ -657,7 +693,9 @@ static int do_transfer(struct vine_cache *c, struct vine_cache_file *f, const ch
 
 	int result = 0;
 
-	if (strncmp(f->source, "workerip://", 11) == 0) {
+	if (strncmp(f->source, "manager://", 10) == 0) {
+		result = do_manager_transfer(c, f, cachename, error_message);
+	} else if (strncmp(f->source, "workerip://", 11) == 0) {
 		result = do_worker_transfer(c, f, cachename, error_message);
 	} else if (strncmp(f->source, "worker://", 9) == 0) {
 		result = rewrite_source_to_ip(f, error_message);

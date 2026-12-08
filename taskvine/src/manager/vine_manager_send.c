@@ -189,6 +189,12 @@ int vine_manager_send_file(struct vine_manager *q, struct vine_worker_info *w, c
 	return queue_to_worker(q, w, was_empty, link_writer_push_file(w->lw, path, offset, length));
 }
 
+int vine_manager_send_shared(struct vine_manager *q, struct vine_worker_info *w, struct link_writer_shared *s)
+{
+	int was_empty = link_writer_empty(w->lw);
+	return queue_to_worker(q, w, was_empty, link_writer_push_shared(w->lw, s));
+}
+
 __attribute__((format(printf, 3, 4))) int vine_manager_send(struct vine_manager *q, struct vine_worker_info *w, const char *fmt, ...)
 {
 	if (!w || w->pending_removal) {

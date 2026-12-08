@@ -18,8 +18,8 @@ synchronous exchange therefore reads and handles the peer's messages while it wr
 <p>
 Deadlines and progress are times of @ref timestamp_monotonic, so a change of the time of day moves neither.
 <p>
-An entry is copied data or a byte range of a file read in chunks at the head. Small entries that reach the head
-together leave in one write. A writer that fails drops everything and refuses new data, and the owner should close the
+An entry is copied data, a byte range of a file read in chunks at the head, or shared data that many writers hold by
+reference. Small entries that reach the head together leave in one write. A writer that fails drops everything and refuses new data, and the owner should close the
 link.
 */
 
@@ -32,6 +32,10 @@ link.
 
 /** The write queue of one link. */
 struct link_writer;
+
+/** Immutable data that many writers send without a copy each, held in memory, in a file read at the head, or both. It
+may move between the two while writers hold it, and is freed with its last reference. It belongs to one thread. */
+struct link_writer_shared;
 
 /** Create an empty writer.
 @param link The link to write to, which the writer never closes.
@@ -61,6 +65,56 @@ writer.
 @return One if queued, zero if the writer has failed or is sealed.
 */
 int link_writer_push_file(struct link_writer *lw, const char *path, int64_t offset, int64_t length);
+
+/** Create shared data in memory, with one reference for the caller.
+@param data Bytes from malloc, owned by the shared data from now on, or still the caller's on failure.
+@param length The number of bytes.
+@return The shared data, or NULL if memory is exhausted.
+*/
+struct link_writer_shared *link_writer_shared_create(char *data, size_t length);
+
+/** Create shared data in a file, read at the head of each writer, with one reference for the caller.
+@param path The path of the file, which is copied.
+@param length The number of bytes from its start.
+@return The shared data, or NULL if memory is exhausted.
+*/
+struct link_writer_shared *link_writer_shared_create_file(const char *path, size_t length);
+
+/** @param s The shared data.
+@return The same shared data, with one more reference.
+*/
+struct link_writer_shared *link_writer_shared_hold(struct link_writer_shared *s);
+
+/** Drop a reference, freeing the data with the last one.
+@param s The shared data, or NULL.
+*/
+void link_writer_shared_release(struct link_writer_shared *s);
+
+/** @param s The shared data.
+@return Its bytes in memory, or NULL for data in a file.
+*/
+const char *link_writer_shared_bytes(const struct link_writer_shared *s);
+
+/** Free the bytes in memory of data now also in a file, which writers then read. Bytes a writer is writing stay until
+written.
+@param s The shared data.
+@param path The file that holds the data from its start, which is copied.
+@return One if the data is in the file now, zero if memory is exhausted.
+*/
+int link_writer_shared_unload(struct link_writer_shared *s, const char *path);
+
+/** Read data in a file into memory, so the file may be removed while writers hold it.
+@param s The shared data.
+@return One if the data no longer needs its file, zero if the file could not be read in full.
+*/
+int link_writer_shared_load(struct link_writer_shared *s);
+
+/** Append a reference to shared data.
+@param lw The writer.
+@param s The shared data.
+@return One if queued, zero if the writer has failed or is sealed.
+*/
+int link_writer_push_shared(struct link_writer *lw, struct link_writer_shared *s);
 
 /** Write without waiting until the writer is empty, the link is full, or the deadline passes, with at least one write.
 @param lw The writer.
