@@ -16,24 +16,37 @@ See the file COPYING for details.
 /* Size of a file chunk, of merged small pushes, and of a gathered write. */
 #define LINK_WRITER_CHUNK (64 * 1024)
 
+/* Data that queues hold by reference, in memory, in a file, or both. Data in both keeps its bytes in memory only while
+ * entries write them in place, as an SSL retry requires. */
+struct link_writer_shared {
+	int refs;      /* References of the creator and of the queue entries that hold the data. */
+	int writers;   /* Queue entries that write the bytes in memory in place. */
+	char *data;    /* The bytes held in memory, or NULL. */
+	size_t length; /* Number of bytes of the data. */
+	char *path;    /* The file that holds the data from its start, or NULL. */
+};
+
 typedef enum {
-	ENTRY_DATA, /* Bytes copied into the entry. */
-	ENTRY_FILE, /* A byte range of a file, opened when it reaches the head. */
+	ENTRY_DATA,   /* Bytes copied into the entry. */
+	ENTRY_FILE,   /* A byte range of a file, opened when it reaches the head. */
+	ENTRY_SHARED, /* A reference to shared data, written in place from memory or read like a file range. */
 } entry_kind_t;
 
-/* A data entry holds its bytes, and a file entry its range and its current chunk. */
+/* A data entry holds its bytes, a file entry its range and its current chunk, and a shared entry a reference. */
 struct link_writer_entry {
 	entry_kind_t kind;
-	char *data;			/* Bytes to write: all of a data entry, or the current chunk of a file. */
-	size_t length;			/* Number of bytes in data to write. */
-	size_t capacity;		/* Bytes allocated for data. */
-	size_t offset;			/* Bytes of data already written. */
-	char *path;			/* File of a file entry, or NULL. */
-	int fd;				/* Descriptor of a file entry from when it reaches the head, or -1. */
-	int64_t file_offset;		/* Offset in the file of the next chunk to read. */
-	int64_t file_left;		/* Bytes not yet read into a chunk. */
-	int started;			/* A write was attempted, so the bytes stay in place and take no further pushes. */
-	struct link_writer_entry *next; /* The entry after this one, or NULL at the tail. */
+	char *data;			   /* Bytes to write: all of a data entry, or the current chunk of a file. */
+	size_t length;			   /* Number of bytes to write, in data or in place in shared data. */
+	size_t capacity;		   /* Bytes allocated for data. */
+	size_t offset;			   /* Bytes of data already written. */
+	char *path;			   /* File of a file entry, or NULL. */
+	struct link_writer_shared *shared; /* Shared data of a shared entry, or NULL. */
+	int fd;				   /* Descriptor of a file entry from when it reaches the head, or -1. */
+	int64_t file_offset;		   /* Offset in the file of the next chunk to read. */
+	int64_t file_left;		   /* Bytes not yet read into a chunk, or not yet made ready in shared data. */
+	int started;			   /* A write was attempted, so the bytes stay in place and take no further pushes. */
+	int writing;			   /* The entry writes shared bytes in place, counted in their writers. */
+	struct link_writer_entry *next;	   /* The entry after this one, or NULL at the tail. */
 };
 
 /* A list of entries written from the head. */
@@ -63,8 +76,14 @@ static void entry_delete(struct link_writer_entry *e)
 	if (e->fd >= 0) {
 		close(e->fd);
 	}
+	if (e->writing && --e->shared->writers == 0 && e->shared->path) {
+		/* The data is in its file now, and nobody writes the bytes in place anymore. */
+		free(e->shared->data);
+		e->shared->data = NULL;
+	}
 	free(e->data);
 	free(e->path);
+	link_writer_shared_release(e->shared);
 	free(e);
 }
 
@@ -209,6 +228,17 @@ int link_writer_push_file(struct link_writer *lw, const char *path, int64_t offs
 	return 1;
 }
 
+/* Name the file of an entry in messages. Shared data loaded meanwhile has no path, but the open file still reads. */
+static const char *entry_name(struct link_writer_entry *e)
+{
+	if (e->path) {
+		return e->path;
+	} else if (e->shared && e->shared->path) {
+		return e->shared->path;
+	}
+	return "loaded shared data";
+}
+
 /* Return zero if the file cannot be read or ends early. */
 static int read_range(int fd, const char *name, char *data, size_t length, int64_t offset)
 {
@@ -227,22 +257,150 @@ static int read_range(int fd, const char *name, char *data, size_t length, int64
 	return 1;
 }
 
+struct link_writer_shared *link_writer_shared_create(char *data, size_t length)
+{
+	struct link_writer_shared *s = calloc(1, sizeof(*s));
+	if (!s) {
+		return NULL;
+	}
+	s->refs = 1;
+	s->data = data;
+	s->length = length;
+	return s;
+}
+
+struct link_writer_shared *link_writer_shared_create_file(const char *path, size_t length)
+{
+	struct link_writer_shared *s = calloc(1, sizeof(*s));
+	if (!s) {
+		return NULL;
+	}
+	s->path = strdup(path);
+	if (!s->path) {
+		free(s);
+		return NULL;
+	}
+	s->refs = 1;
+	s->length = length;
+	return s;
+}
+
+struct link_writer_shared *link_writer_shared_hold(struct link_writer_shared *s)
+{
+	s->refs++;
+	return s;
+}
+
+void link_writer_shared_release(struct link_writer_shared *s)
+{
+	if (!s || --s->refs > 0) {
+		return;
+	}
+	free(s->data);
+	free(s->path);
+	free(s);
+}
+
+const char *link_writer_shared_bytes(const struct link_writer_shared *s)
+{
+	return s->data;
+}
+
+int link_writer_shared_unload(struct link_writer_shared *s, const char *path)
+{
+	if (!s->data || s->path) {
+		return 1;
+	}
+	s->path = strdup(path);
+	if (!s->path) {
+		return 0;
+	}
+	if (s->writers == 0) {
+		free(s->data);
+		s->data = NULL;
+	}
+	return 1;
+}
+
+int link_writer_shared_load(struct link_writer_shared *s)
+{
+	if (s->refs <= 1) {
+		return 1;
+	}
+	if (s->data) {
+		/* Writers still keep the bytes in memory, so they stay there and the file is no longer needed. */
+		free(s->path);
+		s->path = NULL;
+		return 1;
+	}
+	char *data = malloc(s->length);
+	if (!data) {
+		return 0;
+	}
+	int fd = open(s->path, O_RDONLY);
+	if (fd < 0) {
+		debug(D_NOTICE, "cannot open %s to send it: %s", s->path, strerror(errno));
+		free(data);
+		return 0;
+	}
+	int loaded = read_range(fd, s->path, data, s->length, 0);
+	close(fd);
+	if (!loaded) {
+		free(data);
+		return 0;
+	}
+	s->data = data;
+	free(s->path);
+	s->path = NULL;
+	return 1;
+}
+
+int link_writer_push_shared(struct link_writer *lw, struct link_writer_shared *s)
+{
+	if (!accepts(lw)) {
+		return 0;
+	}
+	if (s->length == 0) {
+		return 1;
+	}
+
+	struct link_writer_entry *e = entry_create(ENTRY_SHARED);
+	if (!e) {
+		fail(lw);
+		return 0;
+	}
+	e->shared = link_writer_shared_hold(s);
+	e->file_left = s->length;
+	append(lw, e);
+	return 1;
+}
+
 static int entry_open(struct link_writer_entry *e)
 {
 	if (e->fd >= 0) {
 		return 1;
 	}
-	e->fd = open(e->path, O_RDONLY);
+	const char *path = e->path ? e->path : e->shared->path;
+	e->fd = open(path, O_RDONLY);
 	if (e->fd < 0) {
-		debug(D_NOTICE, "cannot open %s to send it: %s", e->path, strerror(errno));
+		debug(D_NOTICE, "cannot open %s to send it: %s", path, strerror(errno));
 		return 0;
 	}
 	return 1;
 }
 
-/* Read the next chunk of a file entry. Return zero if the file cannot be read or ends early. */
+/* Make the next bytes of a file or shared entry ready to write: shared bytes in memory in place, a file in chunks.
+ * Return zero if the file cannot be read or ends early. */
 static int read_chunk(struct link_writer_entry *e)
 {
+	if (e->kind == ENTRY_SHARED && e->shared->data && !e->data) {
+		e->length = e->file_left;
+		e->offset = 0;
+		e->file_left = 0;
+		e->writing = 1;
+		e->shared->writers++;
+		return 1;
+	}
 	if (!entry_open(e)) {
 		return 0;
 	}
@@ -255,7 +413,7 @@ static int read_chunk(struct link_writer_entry *e)
 	}
 
 	size_t wanted = e->file_left < LINK_WRITER_CHUNK ? (size_t)e->file_left : LINK_WRITER_CHUNK;
-	if (!read_range(e->fd, e->path, e->data, wanted, e->file_offset)) {
+	if (!read_range(e->fd, entry_name(e), e->data, wanted, e->file_offset)) {
 		return 0;
 	}
 
@@ -264,6 +422,11 @@ static int read_chunk(struct link_writer_entry *e)
 	e->file_offset += wanted;
 	e->file_left -= wanted;
 	return 1;
+}
+
+static const char *entry_bytes(struct link_writer_entry *e)
+{
+	return e->data ? e->data : e->shared->data;
 }
 
 static size_t entry_size(struct link_writer_entry *e)
@@ -276,8 +439,11 @@ static int entry_copy(struct link_writer_entry *e, char *data)
 	if (e->kind == ENTRY_DATA) {
 		memcpy(data, e->data, e->length);
 		return 1;
+	} else if (e->kind == ENTRY_SHARED && e->shared->data) {
+		memcpy(data, e->shared->data, e->file_left);
+		return 1;
 	}
-	return entry_open(e) && read_range(e->fd, e->path, data, e->file_left, e->file_offset);
+	return entry_open(e) && read_range(e->fd, entry_name(e), data, e->file_left, e->file_offset);
 }
 
 /* Copy the untouched entries at the head that fit in one chunk into one data entry, so small files between message
@@ -362,7 +528,7 @@ static ssize_t write_head(struct link_writer *lw, time_t stoptime, int *full)
 
 	e->started = 1;
 	size_t offered = e->length - e->offset;
-	ssize_t n = link_write(lw->link, e->data + e->offset, offered, stoptime);
+	ssize_t n = link_write(lw->link, entry_bytes(e) + e->offset, offered, stoptime);
 	if (n > 0) {
 		*full = (size_t)n < offered;
 		e->offset += n;

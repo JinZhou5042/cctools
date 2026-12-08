@@ -61,6 +61,16 @@ struct vine_file {
 	uint64_t blocked_memo_serial;
 	int blocked_memo_held;
 	int blocked_memo_alone;
+
+	/* The data service's index entry of this file's checkpoint in the vault, or NULL when the vault holds none. The
+	 * data service sets and clears it with the entry, so dispatch learns whether a file is in the vault without a
+	 * lookup by cache name, which it otherwise makes for every input of every task it considers. */
+	void *vault_entry;
+
+	/* The number of data service jobs of this file: checkpoint receives, including cancelled ones whose executors have
+	 * not returned, and writes of its vault entry to disk. A vault removal of a file with no entry and no job, such as
+	 * the second pruning of an output when it is undeclared, then costs no lookup by name. */
+	int vault_jobs;
 };
 
 struct vine_file * vine_file_create( const char *source, const char *cached_name, const char *data, size_t size, vine_file_type_t type, struct vine_task *mini_task, vine_cache_level_t cache_level, vine_file_flags_t flags);

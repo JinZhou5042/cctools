@@ -263,7 +263,7 @@ struct vine_worker_options *options = 0;
 
 extern int vine_hack_do_not_compute_cached_name;
 
-static int flush_async_messages(struct link *l, time_t stoptime);
+int flush_async_messages(struct link *l, time_t stoptime);
 static void close_probe_link(void);
 static void finish_running_task(struct vine_process *p, vine_result_t result);
 
@@ -324,7 +324,7 @@ write in the middle of a message that the socket took only in part would cut it.
 the manager reads: in the reply to a request, or right before it disconnects. Return 0 if the link failed.
 */
 
-static int flush_async_messages(struct link *l, time_t stoptime)
+int flush_async_messages(struct link *l, time_t stoptime)
 {
 	if (l != pending_async_link) {
 		return 1;
@@ -1516,7 +1516,7 @@ static int do_put(struct link *manager, const char *cachename, vine_cache_level_
 
 	timestamp_t start = timestamp_get();
 	char *error_message = NULL;
-	int r = vine_transfer_get_any(manager, transfer_dir, &actual_size, &mode, &mtime, options->active_timeout, &error_message);
+	int r = vine_transfer_get_any(manager, transfer_dir, &actual_size, &mode, &mtime, options->active_timeout, &error_message) == 1;
 	timestamp_t stop = timestamp_get();
 
 	/* XXX actual_size should equal expected size, but only for a simple file, not a dir. */
@@ -1818,6 +1818,60 @@ static void continue_lose(struct link *manager, const struct budget *b)
 	lose_sequence = 0;
 }
 
+/*
+Answer a manager request for the data of a cached file over the control link: "inline-data <name> <length> <mode>"
+followed by the bytes, or "inline-error <name> <errno>". The manager asks only for small files, so a connection of
+their own, which costs more than the file and occupies an entry of the host's connection tracking table for minutes,
+is not needed. A file larger than limit or not a regular file, such as a directory, is refused with EFBIG or EISDIR,
+and the manager then fetches it over a connection, as it does larger files.
+*/
+
+static int do_inline_get(struct link *manager, const char *cachename, int64_t limit)
+{
+	char cachename_encoded[VINE_LINE_MAX];
+	url_encode(cachename, cachename_encoded, sizeof(cachename_encoded));
+
+	int error = 0;
+	int fd = -1;
+	struct stat info;
+	char *data = NULL;
+
+	if (!cachename[0] || strchr(cachename, '/') || !strcmp(cachename, ".") || !strcmp(cachename, "..")) {
+		error = EACCES;
+	} else {
+		char *path = vine_cache_data_path(cache_manager, cachename);
+		/* A FIFO would block the open until a writer comes, which never does. */
+		fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+		free(path);
+		if (fd < 0 || fstat(fd, &info) < 0) {
+			error = errno;
+		} else if (!S_ISREG(info.st_mode)) {
+			error = EISDIR;
+		} else if (info.st_size > limit) {
+			error = EFBIG;
+		} else {
+			data = xxmalloc(info.st_size + 1);
+			if (full_read(fd, data, info.st_size) != info.st_size) {
+				error = EIO;
+			}
+		}
+	}
+	if (fd >= 0) {
+		close(fd);
+	}
+
+	int result = 1;
+	if (error) {
+		debug(D_VINE, "cannot send %s inline: %s", cachename, strerror(error));
+		send_message(manager, "inline-error %s %d\n", cachename_encoded, error);
+	} else {
+		send_message(manager, "inline-data %s %lld %o\n", cachename_encoded, (long long)info.st_size, (unsigned)(info.st_mode & 0777));
+		result = link_write(manager, data, info.st_size, time(0) + options->active_timeout) == info.st_size;
+	}
+	free(data);
+	return result;
+}
+
 /* Handle the next incoming message from the currently connected manager. */
 
 static int handle_manager(struct link *manager)
@@ -1837,6 +1891,14 @@ static int handle_manager(struct link *manager)
 	if (recv_message(manager, line, sizeof(line), options->idle_stoptime)) {
 		if (sscanf(line, "task %" SCNd64, &task_id) == 1) {
 			r = do_task(manager, task_id, time(0) + options->active_timeout);
+		} else if (sscanf(line, "manager_transfer_port %" SCNd64, &length) == 1) {
+			/* The manager's data port is reached at the address of the control connection. */
+			char manager_ip[LINK_ADDRESS_MAX];
+			int manager_port;
+			r = link_address_remote(manager, manager_ip, &manager_port) && vine_cache_set_manager_transfer(cache_manager, manager_ip, (int)length);
+		} else if (sscanf(line, "inline-get %s %" SCNd64, filename_encoded, &length) == 2) {
+			url_decode(filename_encoded, filename, sizeof(filename));
+			r = do_inline_get(manager, filename, length);
 		} else if (sscanf(line, "put %s %d %" SCNd64, filename_encoded, &cache_level, &length) == 3) {
 			url_decode(filename_encoded, filename, sizeof(filename));
 			r = do_put(manager, filename, cache_level, length);

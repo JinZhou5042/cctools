@@ -226,6 +226,9 @@ struct vine_stats {
 				   the workers by the manager. */
 	double bandwidth; /**< Average network bandwidth in MB/S observed by the manager when transferring to workers.
 			   */
+	int64_t bytes_checkpointed; /**< Total number of bytes of temporary files copied into the manager's vault (see
+				       @ref vine_checkpoint_file). */
+	int64_t vault_bytes; /**< Bytes of checkpoints that the vault holds now, including copies being made. */
 
 	/* resources statistics */
 	int capacity_tasks;  /**< The estimated number of tasks that this manager can effectively support. */
@@ -927,6 +930,7 @@ whose contents are not returned to the manager by default.
 @param m A manager object
 @param f A file object.
 @return A pointer to the contents of the file.  This will be freed with the file object.
+A temporary file that no worker holds is read from its checkpoint, if any (see @ref vine_checkpoint_file).
 On error, returns NULL with errno set to: ENOENT if the file was not yet created,
 EAGAIN if the fetch failed but can be tried again, EIO if some unexpected I/O error occurred.
 */
@@ -964,6 +968,31 @@ A file that a task still being executed writes, or that a recovery task is creat
 @return One if the file was reset, zero otherwise.
 */
 int vine_reset_file(struct vine_manager *m, struct vine_file *f);
+
+/** Keep a copy of a temporary file at the manager, so it outlives the workers that hold it.
+A temporary file lives only in the caches of workers, so the loss of every worker that holds it means that the tasks
+that produced it, and the tasks that produced their inputs, run again. A checkpoint copies the file from a worker
+that holds it into the manager's vault, a directory in the manager's staging directory, while the workflow goes on.
+Tasks that read the file then get it from a worker as before, or from the vault when no worker holds it: a file of
+at most 64 KiB over the worker's connection with the task, a larger one from the manager's data port
+(see @ref vine_data_port). A file in the vault is never recreated, and @ref vine_fetch_file reads it.
+The copy is made in the background. A small file comes over the connection of its worker, a larger file or a directory
+over a connection of its own to the worker's transfer port. The vault is bounded by the tuning parameter
+"vault-disk-limit", and keeps small files in memory up to "vault-memory-limit" (see @ref vine_tune).
+The copy is removed when the file is pruned or undeclared.
+@param m A manager object
+@param f A temporary file object, created by a task that completed.
+@return 1 if the copy is in the vault or being made, 0 if the manager is receiving as many copies as it receives at
+once (try again later), -1 if no connected worker holds the file, -2 if the vault limit leaves no room for it.
+*/
+int vine_checkpoint_file(struct vine_manager *m, struct vine_file *f);
+
+/** Check whether the manager's vault holds a complete copy of a temporary file (see @ref vine_checkpoint_file).
+@param m A manager object
+@param f A file object.
+@return Non-zero if the vault holds a copy of the file, zero otherwise.
+*/
+int vine_file_has_checkpoint(struct vine_manager *m, struct vine_file *f);
 
 //@}
 
@@ -1142,6 +1171,15 @@ Rather than assuming a specific port, the user should simply call this function 
 @return The port the manager is listening on.
 */
 int vine_port(struct vine_manager *m);
+
+/** Get the port on which the manager serves the checkpoints in its vault to workers.
+Workers learn it when they connect, and connect to it, besides @ref vine_port, to fetch checkpoints of temporary files
+(see @ref vine_checkpoint_file). It is a free port of the range set by TCP_LOW_PORT and TCP_HIGH_PORT, so a firewall
+in front of the manager must admit both ports.
+@param m A manager object
+@return The data port of the manager.
+*/
+int vine_data_port(struct vine_manager *m);
 
 /** Change the project name for a given manager.
 @param m A manager object
@@ -1517,6 +1555,8 @@ when such a worker exists, since the workers of one host are often lost together
  - "watch-library-logfiles" If 1, watch the output files produced by each of the library processes running on the remote workers, take them back the current logging directory. (default=0)
  - "max-library-retries" The number of library instances in a row that can fail before any of their function calls completed, after which the library template is permanently removed.
  - "max-origin-failures" A task whose workers cannot set it up because an input url or mini task failed to be fetched from its origin more than this many times fails with VINE_RESULT_INPUT_MISSING. Failed copies from peer workers and library deaths do not count. (default=-1, unlimited)
+ - "vault-disk-limit" Gigabytes of checkpoints that the manager's vault holds, including copies being made (see @ref vine_checkpoint_file). Zero is unlimited. (default=0)
+ - "vault-memory-limit" Gigabytes of small checkpoints that the vault keeps in memory before it writes the oldest to disk. Zero writes every checkpoint to disk. (default=1)
 @param value The value to set the parameter to.
 @return 0 on succes, -1 on failure.
 */

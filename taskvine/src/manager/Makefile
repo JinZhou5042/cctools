@@ -3,6 +3,7 @@ include ../../../rules.mk
 
 SOURCES = \
 	vine_manager.c \
+	vine_manager_data_service.c \
 	vine_manager_get.c \
 	vine_manager_put.c \
 	vine_manager_probe.c \
@@ -32,7 +33,9 @@ SOURCES = \
 	vine_fair.c \
 	vine_runtime_dir.c \
 	vine_task_groups.c \
-	vine_temp.c
+	vine_temp.c \
+	vine_transfer_receive.c \
+	vine_transfer_send.c
 
 PUBLIC_HEADERS = taskvine.h
 
