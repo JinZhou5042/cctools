@@ -20,19 +20,25 @@ struct vine_transfer_pair {
 	struct vine_worker_info *dest_worker;
 	struct vine_worker_info *source_worker;
 	char *source_url;
+	char *cachename; /* The file that the destination receives. */
+	int64_t bytes;	 /* The size of the source worker's replica, counted in its outgoing_xfer_bytes. */
 };
 
-static struct vine_transfer_pair *vine_transfer_pair_create(struct vine_worker_info *dest_worker, struct vine_worker_info *source_worker, const char *source_url)
+static struct vine_transfer_pair *vine_transfer_pair_create(struct vine_worker_info *dest_worker, struct vine_worker_info *source_worker, const char *source_url, const char *cachename)
 {
-	struct vine_transfer_pair *t = malloc(sizeof(struct vine_transfer_pair));
+	struct vine_transfer_pair *t = xxcalloc(1, sizeof(struct vine_transfer_pair));
 	t->dest_worker = dest_worker;
 	t->source_worker = source_worker;
 	t->source_url = source_url ? xxstrdup(source_url) : 0;
+	t->cachename = cachename ? xxstrdup(cachename) : 0;
 
 	if (t->dest_worker) {
 		t->dest_worker->incoming_xfer_counter++;
 	}
 	if (t->source_worker) {
+		struct vine_file_replica *replica = cachename ? vine_file_replica_table_lookup(source_worker, cachename) : 0;
+		t->bytes = replica ? MAX(replica->size, 0) : 0;
+		t->source_worker->outgoing_xfer_bytes += t->bytes;
 		t->source_worker->outgoing_xfer_counter++;
 	}
 
@@ -46,9 +52,11 @@ static void vine_transfer_pair_delete(struct vine_transfer_pair *p)
 			p->dest_worker->incoming_xfer_counter--;
 		}
 		if (p->source_worker) {
+			p->source_worker->outgoing_xfer_bytes -= p->bytes;
 			p->source_worker->outgoing_xfer_counter--;
 		}
 		free(p->source_url);
+		free(p->cachename);
 		free(p);
 	}
 }
@@ -75,7 +83,7 @@ static void update_url_count(struct vine_manager *q, const char *source_url, int
 }
 
 // add a current transaction to the transfer table
-char *vine_current_transfers_add(struct vine_manager *q, struct vine_worker_info *dest_worker, struct vine_worker_info *source_worker, const char *source_url)
+char *vine_current_transfers_add(struct vine_manager *q, struct vine_worker_info *dest_worker, struct vine_worker_info *source_worker, const char *source_url, const char *cachename)
 {
 	/* The id only has to be unique among the manager's records and differ from "X", which a worker sends for a file
 	 * without a record. Sixteen hex digits of a counter cost less than formatting a uuid. */
@@ -87,7 +95,7 @@ char *vine_current_transfers_add(struct vine_manager *q, struct vine_worker_info
 		number >>= 4;
 	}
 	transfer_id[16] = 0;
-	struct vine_transfer_pair *t = vine_transfer_pair_create(dest_worker, source_worker, source_url);
+	struct vine_transfer_pair *t = vine_transfer_pair_create(dest_worker, source_worker, source_url, cachename);
 
 	hash_table_insert(q->current_transfer_table, transfer_id, t);
 	update_url_count(q, t->source_url, 1);
@@ -176,6 +184,16 @@ int vine_current_transfers_from_origin(struct vine_manager *q, const char *id)
 {
 	struct vine_transfer_pair *p = hash_table_lookup(q->current_transfer_table, id);
 	return p && !p->source_worker;
+}
+
+int vine_current_transfers_source_has_room(struct vine_manager *q, struct vine_worker_info *w, int64_t size)
+{
+	if (w->outgoing_xfer_counter >= q->worker_source_max_transfers) {
+		return 0;
+	}
+	/* A size that is not known counts as none, so the count alone limits such a file. */
+	size = MAX(size, 0);
+	return w->outgoing_xfer_bytes == 0 || w->outgoing_xfer_bytes + size <= VINE_WORKER_SOURCE_MAX_BYTES;
 }
 
 int vine_current_transfers_set_failure(struct vine_manager *q, char *id, const char *cachename)
