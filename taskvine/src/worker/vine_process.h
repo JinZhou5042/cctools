@@ -57,14 +57,22 @@ struct vine_process {
 	struct link *library_read_link;
 	struct link *library_write_link;
 
-	/* If this is a library process, the number of functions it is currently running. */
-	int functions_running;
+	/* If this is a library process, the number of its slots occupied by running functions. A function occupies the
+	 * number of slots given by its function_slots line, or one without it. */
+	int function_slots_inuse;
 	
 	/* If this is a library process, whether the library is ready to execute functions. */
 	int library_ready;
 
 	/* If this is a library process, whether the library stops a function call on request. */
 	int library_can_cancel;
+
+	/* If this is a function call, whether it ran past its wall time and its library was asked to stop it. The call
+	 * keeps its resources until the library reports its end, which is MAX_WALL_TIME when the library killed it. */
+	int wall_time_cancelled;
+
+	/* The serial of this process's current entry in the worker's heap of time limits. Older entries are stale. */
+	uint64_t deadline_serial;
 
 	/* expected disk usage by the process. If no cache is used, it is the same as in task. */
 	int64_t disk;
