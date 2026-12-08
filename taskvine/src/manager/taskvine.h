@@ -1139,6 +1139,22 @@ in front of the manager must admit both ports.
 */
 int vine_data_port(struct vine_manager *m);
 
+/** Add a tier of storage below the manager's vault, for the checkpoints that the tiers above leave no room for.
+The vault keeps checkpoints of temporary files in memory and in a directory of the manager's staging directory, both
+bounded by vault-disk-limit (see @ref vine_tune). Each call adds one tier below those added before, for example first a
+directory on a local disk with a limit and then one on a shared file system without. A large checkpoint that a tier has
+no room for goes to the next tier: a file at least as large as every checkpoint file of the tier is received directly
+into the next one, and for a smaller one the largest of them is moved down to make room. No limit is exceeded. Only the
+manager reads and writes the directories, so workers need not mount them. The manager makes a private directory
+vine-vault-XXXXXX inside each, and removes it when the manager is deleted. After eight failures of a directory in a row
+the manager stops using that tier, with one notice. Add the tiers before the first task is submitted.
+@param m A manager object
+@param path An existing directory.
+@param limit_bytes The most bytes of checkpoints that the tier holds, or zero for unlimited, which only the last tier may be.
+@return One on success, zero on failure with errno set.
+*/
+int vine_add_vault_tier(struct vine_manager *m, const char *path, int64_t limit_bytes);
+
 /** Change the project name for a given manager.
 @param m A manager object
 @param name The new project name.
