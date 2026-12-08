@@ -387,7 +387,7 @@ static vine_msg_code_t handle_info(struct vine_manager *q, struct vine_worker_in
 	} else if (string_prefix_is(field, "library-update")) {
 		handle_library_update(q, w, value);
 	} else if (string_prefix_is(field, "transfer_port_bind_failed")) {
-		notice(D_VINE, "Worker %s (%s) could not bind transfer port; peer transfers disabled.", w->hostname, w->addrport);
+		notice(D_VINE, "Worker %s (%s) could not bind a transfer port in the range %s; peer transfers disabled.", w->hostname, w->addrport, value);
 	}
 
 	// Note we always mark info messages as processed, as they are optional.
