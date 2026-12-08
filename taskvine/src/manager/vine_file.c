@@ -65,6 +65,7 @@ int vine_file_delete(struct vine_file *f)
 		}
 
 		vine_task_delete(f->mini_task);
+		free(f->origin_error);
 		free(f->source);
 		free(f->cached_name);
 		free(f->data);
