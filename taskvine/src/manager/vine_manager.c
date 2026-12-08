@@ -74,6 +74,7 @@ See the file COPYING for details.
 #include <errno.h>
 #include <fcntl.h>
 #include <float.h>
+#include <pthread.h>
 #include <math.h>
 #include <stdarg.h>
 #include <stddef.h>
@@ -4092,6 +4093,30 @@ struct vine_manager *vine_create(int port)
 	return vine_ssl_create(port, NULL, NULL);
 }
 
+/* The debug log is one per process. The first open manager of the process opens it in its runtime directory and the
+ * last one closes it, so managers in several threads of one process do not close the file under each other. */
+static int open_managers = 0;
+static pthread_mutex_t open_managers_mutex = PTHREAD_MUTEX_INITIALIZER;
+
+static void open_manager_debug_log(const char *path)
+{
+	pthread_mutex_lock(&open_managers_mutex);
+	if (open_managers++ == 0) {
+		vine_enable_debug_log(path);
+	}
+	pthread_mutex_unlock(&open_managers_mutex);
+}
+
+/* Close the debug log when the last open manager goes. A manager that failed to start leaves the log open, as before. */
+static void close_manager_debug_log(int close_log)
+{
+	pthread_mutex_lock(&open_managers_mutex);
+	if (--open_managers == 0 && close_log) {
+		debug_close();
+	}
+	pthread_mutex_unlock(&open_managers_mutex);
+}
+
 struct vine_manager *vine_ssl_create(int port, const char *key, const char *cert)
 {
 	struct vine_manager *q = malloc(sizeof(*q));
@@ -4127,7 +4152,7 @@ struct vine_manager *vine_ssl_create(int port, const char *key, const char *cert
 	// as the manager has not been created yet, but we would like to have debug
 	// information of its creation.
 	char *debug_tmp = string_format("%s/vine-logs/debug", runtime_dir);
-	vine_enable_debug_log(debug_tmp);
+	open_manager_debug_log(debug_tmp);
 	cctools_version_debug(D_VINE, "TaskVine");
 	log_manager_start_timezone();
 	free(debug_tmp);
@@ -4135,6 +4160,7 @@ struct vine_manager *vine_ssl_create(int port, const char *key, const char *cert
 	q->manager_link = link_serve(port);
 	if (!q->manager_link) {
 		debug(D_NOTICE, "Could not create manager on port %i.", port);
+		close_manager_debug_log(0);
 		free(runtime_dir);
 		free(q);
 		return 0;
@@ -4220,6 +4246,7 @@ struct vine_manager *vine_ssl_create(int port, const char *key, const char *cert
 	q->stats->time_when_started = timestamp_get();
 	q->time_last_large_tasks_check = timestamp_get();
 	q->task_info_list = list_create();
+	q->task_info_limit = VINE_TASK_INFO_MIN_SIZE;
 
 	q->time_last_wait = 0;
 	q->time_last_log_stats = 0;
@@ -4648,7 +4675,7 @@ void vine_delete(struct vine_manager *q)
 
 	debug(D_VINE, "manager end\n");
 
-	debug_close();
+	close_manager_debug_log(1);
 
 	free(q);
 }

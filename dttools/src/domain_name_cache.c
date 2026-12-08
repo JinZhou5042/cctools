@@ -11,6 +11,7 @@ See the file COPYING for details.
 #include "stringtools.h"
 
 #include <errno.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -21,6 +22,9 @@ See the file COPYING for details.
 
 static struct hash_cache *name_to_addr = 0;
 static struct hash_cache *addr_to_name = 0;
+/* Guards both caches, because managers in several threads of one process look up names at the same time. The
+ * lookups themselves run without it. */
+static pthread_mutex_t cache_mutex = PTHREAD_MUTEX_INITIALIZER;
 
 static int domain_name_cache_init()
 {
@@ -52,14 +56,19 @@ int domain_name_cache_lookup(const char *name, char *addr)
 	char *found, *copy;
 	int success;
 
-	if (!domain_name_cache_init())
+	pthread_mutex_lock(&cache_mutex);
+	if (!domain_name_cache_init()) {
+		pthread_mutex_unlock(&cache_mutex);
 		return 0;
+	}
 
 	found = hash_cache_lookup(name_to_addr, name);
 	if (found) {
 		strcpy(addr, found);
+		pthread_mutex_unlock(&cache_mutex);
 		return 1;
 	}
+	pthread_mutex_unlock(&cache_mutex);
 
 	success = domain_name_lookup(name, addr);
 	if (!success)
@@ -69,9 +78,12 @@ int domain_name_cache_lookup(const char *name, char *addr)
 	if (!copy)
 		return 1;
 
+	pthread_mutex_lock(&cache_mutex);
 	success = hash_cache_insert(name_to_addr, name, copy, DOMAIN_NAME_CACHE_LIFETIME);
-	if (!success)
+	pthread_mutex_unlock(&cache_mutex);
+	if (!success) {
 		free(copy);
+	}
 
 	return 1;
 }
@@ -81,14 +93,19 @@ int domain_name_cache_lookup_reverse(const char *addr, char *name)
 	char *found, *copy;
 	int success;
 
-	if (!domain_name_cache_init())
+	pthread_mutex_lock(&cache_mutex);
+	if (!domain_name_cache_init()) {
+		pthread_mutex_unlock(&cache_mutex);
 		return 0;
+	}
 
 	found = hash_cache_lookup(addr_to_name, addr);
 	if (found) {
 		strcpy(name, found);
+		pthread_mutex_unlock(&cache_mutex);
 		return 1;
 	}
+	pthread_mutex_unlock(&cache_mutex);
 
 	success = domain_name_lookup_reverse(addr, name);
 	if (!success)
@@ -98,9 +115,12 @@ int domain_name_cache_lookup_reverse(const char *addr, char *name)
 	if (!copy)
 		return 1;
 
+	pthread_mutex_lock(&cache_mutex);
 	success = hash_cache_insert(addr_to_name, addr, copy, DOMAIN_NAME_CACHE_LIFETIME);
-	if (!success)
+	pthread_mutex_unlock(&cache_mutex);
+	if (!success) {
 		free(copy);
+	}
 
 	return 1;
 }

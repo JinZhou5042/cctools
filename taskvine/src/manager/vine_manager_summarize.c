@@ -16,18 +16,23 @@ See the file COPYING for details.
 #include <stddef.h>
 #include <stdlib.h>
 
-static size_t sort_worker_summary_offset = 0;
+/* One worker summary with the value it is sorted by. Each sort fills its own array of these, so managers in several
+ * threads of one process do not share the field to sort by. */
+struct sort_worker_entry {
+	struct rmsummary *summary; /* The summary being sorted. */
+	double value;              /* Its value of the field to sort by. */
+};
 
 static int sort_worker_cmp(const void *a, const void *b)
 {
-	const struct rmsummary *x = *((const struct rmsummary **)a);
-	const struct rmsummary *y = *((const struct rmsummary **)b);
+	const struct sort_worker_entry *x = a;
+	const struct sort_worker_entry *y = b;
 
-	double count_x = x->workers;
-	double count_y = y->workers;
+	double count_x = x->summary->workers;
+	double count_y = y->summary->workers;
 
-	double res_x = rmsummary_get_by_offset(x, sort_worker_summary_offset);
-	double res_y = rmsummary_get_by_offset(y, sort_worker_summary_offset);
+	double res_x = x->value;
+	double res_y = y->value;
 
 	if (res_x == res_y) {
 		return count_y - count_x;
@@ -39,22 +44,44 @@ static int sort_worker_cmp(const void *a, const void *b)
 // function used by other functions
 static void sort_worker_summary(struct rmsummary **worker_data, int count, const char *sortby)
 {
+	size_t offset;
 	if (!strcmp(sortby, "cores")) {
-		sort_worker_summary_offset = offsetof(struct rmsummary, cores);
+		offset = offsetof(struct rmsummary, cores);
 	} else if (!strcmp(sortby, "memory")) {
-		sort_worker_summary_offset = offsetof(struct rmsummary, memory);
+		offset = offsetof(struct rmsummary, memory);
 	} else if (!strcmp(sortby, "disk")) {
-		sort_worker_summary_offset = offsetof(struct rmsummary, disk);
+		offset = offsetof(struct rmsummary, disk);
 	} else if (!strcmp(sortby, "gpus")) {
-		sort_worker_summary_offset = offsetof(struct rmsummary, gpus);
+		offset = offsetof(struct rmsummary, gpus);
 	} else if (!strcmp(sortby, "workers")) {
-		sort_worker_summary_offset = offsetof(struct rmsummary, workers);
+		offset = offsetof(struct rmsummary, workers);
 	} else {
 		debug(D_NOTICE, "Invalid field to sort worker summaries. Valid fields are: cores, memory, disk, gpus, and workers.");
-		sort_worker_summary_offset = offsetof(struct rmsummary, memory);
+		offset = offsetof(struct rmsummary, memory);
 	}
 
-	qsort(&worker_data[0], count, sizeof(struct rmsummary *), sort_worker_cmp);
+	if (count < 1) {
+		return;
+	}
+
+	struct sort_worker_entry *entries = malloc(count * sizeof(*entries));
+	if (!entries) {
+		return;
+	}
+
+	int i;
+	for (i = 0; i < count; i++) {
+		entries[i].summary = worker_data[i];
+		entries[i].value = rmsummary_get_by_offset(worker_data[i], offset);
+	}
+
+	qsort(entries, count, sizeof(*entries), sort_worker_cmp);
+
+	for (i = 0; i < count; i++) {
+		worker_data[i] = entries[i].summary;
+	}
+
+	free(entries);
 }
 
 // round to powers of two log scale with 1/n divisions

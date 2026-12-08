@@ -4,6 +4,7 @@ This software is distributed under the GNU General Public License.
 See the file COPYING for details.
 */
 
+#include <pthread.h>
 #include <stdlib.h>
 #include <sys/stat.h>
 #include <sys/types.h>
@@ -22,11 +23,16 @@ See the file COPYING for details.
 static char *vine_runtime_info_path = "vine-run-info";
 static char *vine_runtime_info_template = "%Y-%m-%dT%H%M%S";
 
+/* The staging directories of every manager of this process, removed at exit. Managers in several threads of one
+ * process register their directories at the same time, so the list is guarded by a mutex. */
 static struct list *known_staging_dirs = NULL;
+static pthread_mutex_t known_staging_dirs_mutex = PTHREAD_MUTEX_INITIALIZER;
 
 void cleanup_staging_dirs()
 {
+	pthread_mutex_lock(&known_staging_dirs_mutex);
 	if (!known_staging_dirs) {
+		pthread_mutex_unlock(&known_staging_dirs_mutex);
 		return;
 	}
 
@@ -42,16 +48,31 @@ void cleanup_staging_dirs()
 	list_delete(known_staging_dirs);
 
 	known_staging_dirs = NULL;
+	pthread_mutex_unlock(&known_staging_dirs_mutex);
 }
 
-void register_staging_dir(const char *path)
+/* Register the staging directory of a new manager. Return 0 when another manager of this process registered it
+ * already, as two managers created in the same second with the same template do. */
+static int register_staging_dir(const char *path)
 {
+	pthread_mutex_lock(&known_staging_dirs_mutex);
 	if (!known_staging_dirs) {
 		known_staging_dirs = list_create();
 		atexit(cleanup_staging_dirs);
 	}
 
+	char *known;
+	LIST_ITERATE(known_staging_dirs, known)
+	{
+		if (!strcmp(known, path)) {
+			pthread_mutex_unlock(&known_staging_dirs_mutex);
+			return 0;
+		}
+	}
+
 	list_push_head(known_staging_dirs, xxstrdup(path));
+	pthread_mutex_unlock(&known_staging_dirs_mutex);
+	return 1;
 }
 
 char *vine_runtime_directory_create()
@@ -77,8 +98,9 @@ char *vine_runtime_directory_create()
 
 	char buf[PATH_MAX];
 	time_t now = time(NULL);
-	struct tm *tm_info = localtime(&now);
-	strftime(buf, sizeof(buf), vine_runtime_info_template, tm_info);
+	struct tm tm_info;
+	localtime_r(&now, &tm_info);
+	strftime(buf, sizeof(buf), vine_runtime_info_template, &tm_info);
 	runtime_dir = xxstrdup(buf);
 
 	symlink_most_recent = 1;
@@ -100,6 +122,25 @@ char *vine_runtime_directory_create()
 	free(runtime_dir);
 	runtime_dir = xxstrdup(pabs);
 
+	/* Another manager of this process uses this directory, so this one takes the first free suffix. */
+	char *staging = string_format("%s/staging", runtime_dir);
+	int suffix = 0;
+	while (!register_staging_dir(staging)) {
+		suffix++;
+		free(staging);
+		staging = string_format("%s.%d/staging", pabs, suffix);
+	}
+	free(staging);
+	if (suffix > 0) {
+		free(runtime_dir);
+		runtime_dir = string_format("%s.%d", pabs, suffix);
+		if (!create_dir(runtime_dir, 0755)) {
+			free(runtime_dir);
+			return NULL;
+		}
+		setenv("VINE_RUNTIME_INFO_DIR", runtime_dir, 1);
+	}
+
 	char *tmp = string_format("%s/vine-logs", runtime_dir);
 	if (!create_dir(tmp, 0755)) {
 		free(tmp);
@@ -114,7 +155,6 @@ char *vine_runtime_directory_create()
 		free(runtime_dir);
 		return NULL;
 	}
-	register_staging_dir(tmp);
 	free(tmp);
 
 	tmp = string_format("%s/../vine-cache", runtime_dir);

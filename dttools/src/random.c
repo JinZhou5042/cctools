@@ -15,15 +15,15 @@
 
 #include <assert.h>
 #include <inttypes.h>
+#include <pthread.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 
-void random_init(void)
+/* Seed the generators once, by the first thread that asks, because managers in several threads of one process
+ * start at the same time. */
+static void random_seed(void)
 {
-	static int random_initialized = 0;
-	if (random_initialized)
-		return;
 	int fd = open("/dev/urandom", O_RDONLY);
 	if (fd == -1) {
 		fd = open("/dev/random", O_RDONLY);
@@ -44,8 +44,12 @@ void random_init(void)
 		twister_init_genrand64(seed);
 	}
 	close(fd);
-	random_initialized = 1;
-	return;
+}
+
+void random_init(void)
+{
+	static pthread_once_t random_once = PTHREAD_ONCE_INIT;
+	pthread_once(&random_once, random_seed);
 }
 
 int64_t random_int64(void)

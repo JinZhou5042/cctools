@@ -53,6 +53,7 @@ http://www.math.hiroshima-u.ac.jp/~m-mat/MT/emt.html
 email: m-mat @ math.sci.hiroshima-u.ac.jp (remove spaces)
 */
 
+#include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 
@@ -66,9 +67,11 @@ email: m-mat @ math.sci.hiroshima-u.ac.jp (remove spaces)
 static uint64_t mt[NN];
 /* mti==NN+1 means mt[NN] is not initialized */
 static int mti = NN + 1;
+/* Guards mt and mti, because managers in several threads of one process draw numbers at the same time. */
+static pthread_mutex_t twister_mutex = PTHREAD_MUTEX_INITIALIZER;
 
-/* initializes mt[NN] with a seed */
-void twister_init_genrand64(uint64_t seed)
+/* initializes mt[NN] with a seed, with twister_mutex held */
+static void init_genrand64(uint64_t seed)
 {
 	mt[0] = seed;
 	for (mti = 1; mti < NN; mti++)
@@ -78,10 +81,18 @@ void twister_init_genrand64(uint64_t seed)
 /* initialize by an array with array-length */
 /* init_key is the array for initializing keys */
 /* key_length is its length */
-void twister_init_by_array64(uint64_t init_key[], uint64_t key_length)
+void twister_init_genrand64(uint64_t seed)
+{
+	pthread_mutex_lock(&twister_mutex);
+	init_genrand64(seed);
+	pthread_mutex_unlock(&twister_mutex);
+}
+
+/* initialize by an array with array-length, with twister_mutex held */
+static void init_by_array64(uint64_t init_key[], uint64_t key_length)
 {
 	uint64_t i, j, k;
-	twister_init_genrand64(19650218ULL);
+	init_genrand64(19650218ULL);
 	i = 1;
 	j = 0;
 	k = (NN > key_length ? NN : key_length);
@@ -108,8 +119,15 @@ void twister_init_by_array64(uint64_t init_key[], uint64_t key_length)
 	mt[0] = 1ULL << 63; /* MSB is 1; assuring non-zero initial array */
 }
 
-/* generates a random number on [0, 2^64-1]-interval */
-uint64_t twister_genrand64_int64(void)
+void twister_init_by_array64(uint64_t init_key[], uint64_t key_length)
+{
+	pthread_mutex_lock(&twister_mutex);
+	init_by_array64(init_key, key_length);
+	pthread_mutex_unlock(&twister_mutex);
+}
+
+/* generates a random number on [0, 2^64-1]-interval, with twister_mutex held */
+static uint64_t genrand64_int64(void)
 {
 	int i;
 	uint64_t x;
@@ -120,7 +138,7 @@ uint64_t twister_genrand64_int64(void)
 		/* if init_genrand64() has not been called, */
 		/* a default initial seed is used     */
 		if (mti == NN + 1)
-			twister_init_genrand64(5489ULL);
+			init_genrand64(5489ULL);
 
 		for (i = 0; i < NN - MM; i++) {
 			x = (mt[i] & UM) | (mt[i + 1] & LM);
@@ -143,6 +161,15 @@ uint64_t twister_genrand64_int64(void)
 	x ^= (x << 37) & 0xFFF7EEE000000000ULL;
 	x ^= (x >> 43);
 
+	return x;
+}
+
+/* generates a random number on [0, 2^64-1]-interval */
+uint64_t twister_genrand64_int64(void)
+{
+	pthread_mutex_lock(&twister_mutex);
+	uint64_t x = genrand64_int64();
+	pthread_mutex_unlock(&twister_mutex);
 	return x;
 }
 

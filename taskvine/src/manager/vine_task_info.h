@@ -18,6 +18,9 @@ Used for computing queue capacity below.
 #include "timestamp.h"
 #include "rmsummary.h"
 
+// The minimum number of task reports to keep
+#define VINE_TASK_INFO_MIN_SIZE 50
+
 struct vine_task_info {
 	timestamp_t transfer_time;
 	timestamp_t exec_time;

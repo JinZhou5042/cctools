@@ -3,3 +3,4 @@ vine_graph_workers
 vine_api_proxy
 vine_status
 vine_benchmark
+vine_manager_threads
