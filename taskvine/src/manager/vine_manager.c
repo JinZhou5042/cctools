@@ -1977,7 +1977,8 @@ static vine_result_code_t get_stdout(struct vine_manager *q, struct vine_worker_
 	}
 
 	if (retrieved_output_length > 0) {
-		debug(D_VINE, "Receiving stdout of task %d (size: %" PRId64 " bytes) from %s (%s) ...", t->task_id, retrieved_output_length, w->addrport, w->hostname);
+		/* The message that announced the output (complete or stdout) was logged with its task and length, and the
+		 * end of the read is logged below, so its start is not logged. */
 
 		// First read the bytes we keep.
 		stoptime = time(0) + vine_manager_transfer_time(q, w, retrieved_output_length);
@@ -1988,7 +1989,7 @@ static vine_result_code_t get_stdout(struct vine_manager *q, struct vine_worker_
 			t->output[actual] = '\0';
 			return VINE_WORKER_FAILURE;
 		}
-		debug(D_VINE, "Retrieved %" PRId64 " bytes from %s (%s)", actual, w->hostname, w->addrport);
+		debug(D_VINE, "Retrieved %" PRId64 " bytes of stdout of task %d from %s (%s)", actual, t->task_id, w->hostname, w->addrport);
 
 		// Then read the bytes we need to throw away.
 		if (output_length > retrieved_output_length) {
@@ -5984,8 +5985,10 @@ static struct vine_task *vine_wait_internal(struct vine_manager *q, int timeout,
 		}
 	}
 
-	if (events > 0) {
-		vine_perf_log_write_update(q, 1);
+	/* Events write a performance log entry at most once per interval, because computing the statistics takes a pass
+	 * over every worker. An event held back is written by a later wait once the interval passed. */
+	if (events > 0 || q->perf_log_pending) {
+		vine_perf_log_write_update(q, 0);
 	}
 
 	q->time_last_wait = timestamp_get();
@@ -5998,7 +6001,7 @@ struct vine_task *vine_manager_no_wait(struct vine_manager *q, const char *tag, 
 	BEGIN_ACCUM_TIME(q, time_internal);
 	struct vine_task *t = find_task_to_return(q, tag, task_id);
 	if (t) {
-		vine_perf_log_write_update(q, 1);
+		vine_perf_log_write_update(q, 0);
 	}
 	END_ACCUM_TIME(q, time_internal);
 
@@ -6314,6 +6317,27 @@ void vine_set_keepalive_timeout(struct vine_manager *q, int timeout)
 	q->keepalive_timeout = timeout;
 }
 
+/* Turn the debug log down to errors and notices, and close the performance, transactions, and taskgraph logs for the
+ * rest of the run. Their writers skip a log that is not open. */
+static void disable_logs(struct vine_manager *q)
+{
+	debug_flags_restore(D_NOTICE | D_ERROR | D_FATAL);
+	if (q->perf_logfile) {
+		fclose(q->perf_logfile);
+		q->perf_logfile = NULL;
+	}
+	if (q->txn_logfile) {
+		vine_txn_log_write_manager(q, "END");
+		fclose(q->txn_logfile);
+		q->txn_logfile = NULL;
+	}
+	if (q->graph_logfile) {
+		vine_taskgraph_log_write_footer(q);
+		fclose(q->graph_logfile);
+		q->graph_logfile = NULL;
+	}
+}
+
 void vine_set_manager_preferred_connection(struct vine_manager *q, const char *preferred_connection)
 {
 	free(q->manager_preferred_connection);
@@ -6435,6 +6459,12 @@ int vine_tune(struct vine_manager *q, const char *name, double value)
 
 	} else if (!strcmp(name, "perf-log-interval")) {
 		q->perf_log_interval = MAX(1, (int)value);
+
+	} else if (!strcmp(name, "enable-logs")) {
+		/* Logs that were turned off stay off, because reopening them would lose what they recorded. */
+		if (!(int)value) {
+			disable_logs(q);
+		}
 
 	} else if (!strcmp(name, "update-interval")) {
 		q->update_interval = MAX(1, (int)value);
