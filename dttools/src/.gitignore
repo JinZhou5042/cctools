@@ -48,3 +48,5 @@ jx_print_number_test
 trash_budget_test
 hash_table_test
 itable_test
+link_writer_test
+link_poll_set_test

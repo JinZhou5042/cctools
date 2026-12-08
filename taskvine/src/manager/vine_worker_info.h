@@ -28,6 +28,15 @@ struct vine_worker_info {
 	/* Connection to the worker or other client. */
 	struct link *link;
 
+	/* Everything sent to the worker. */
+	struct link_writer *lw;
+
+	/* Entry in the manager's sending_workers, or NULL. */
+	struct list_cursor *sending;
+
+	/* Entry in the manager's send_held_workers, or NULL. */
+	struct list_cursor *send_held;
+
 	/* Static properties reported by worker when it connects. */
 	char *hostname;
 	char *os;

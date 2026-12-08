@@ -17,6 +17,7 @@ See the file COPYING for details.
 #include "vine_manager_factory.h"
 #include "vine_manager_get.h"
 #include "vine_manager_put.h"
+#include "vine_manager_send.h"
 #include "vine_manager_summarize.h"
 #include "vine_mount.h"
 #include "vine_perf_log.h"
@@ -52,6 +53,7 @@ See the file COPYING for details.
 #include "jx_print.h"
 #include "link.h"
 #include "link_auth.h"
+#include "link_writer.h"
 #include "list.h"
 #include "load_average.h"
 #include "macros.h"
@@ -82,6 +84,7 @@ See the file COPYING for details.
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -98,6 +101,9 @@ See the file COPYING for details.
 
 /* Default value for keepalive timeout in seconds. */
 #define VINE_DEFAULT_KEEPALIVE_TIMEOUT 900
+
+/* Length of the budget for the work of one step of vine_wait(), in microseconds. */
+#define VINE_STEP_BUDGET ONE_SECOND
 
 /* Default value before entity is considered again after last failure, in usecs */
 #define VINE_DEFAULT_TRANSIENT_ERROR_INTERVAL (15 * ONE_SECOND)
@@ -282,36 +288,6 @@ static char *link_to_hash_key(struct link *link)
 This function sends a message to the worker and records the time the message is
 successfully sent. This timestamp is used to determine when to send keepalive checks.
 */
-
-__attribute__((format(printf, 3, 4))) int vine_manager_send(struct vine_manager *q, struct vine_worker_info *w, const char *fmt, ...)
-{
-	if (!w || w->pending_removal) {
-		// sending to workers about to be removed is not allowed
-		// as the link may be already down.
-		return 0;
-	}
-
-	va_list va;
-	time_t stoptime;
-	buffer_t B[1];
-	buffer_init(B);
-	buffer_abortonfailure(B, 1);
-	buffer_max(B, VINE_LINE_MAX);
-
-	va_start(va, fmt);
-	buffer_putvfstring(B, fmt, va);
-	va_end(va);
-
-	debug(D_VINE, "tx to %s (%s): %s", w->hostname, w->addrport, buffer_tostring(B));
-
-	stoptime = time(0) + q->short_timeout;
-
-	int result = link_putlstring(w->link, buffer_tostring(B), buffer_pos(B), stoptime);
-
-	buffer_free(B);
-
-	return result;
-}
 
 /* Handle a name message coming back from the worker, requesting the manager's project name. */
 
@@ -973,13 +949,59 @@ static vine_msg_code_t vine_manager_recv_no_retry(struct vine_manager *q, struct
 }
 
 /*
+Write everything queued for a worker before the manager reads its reply to a request, and read and handle the messages
+of its own that the worker sends meanwhile. A worker that writes a message of its own waits for the manager to read
+it, so a manager that only wrote would then wait for the worker while the worker waits for it, until long-timeout.
+Reading and handling the messages while writing keeps both sides moving with no buffer beyond the link's own, in the
+order the worker sent them, as the loop of vine_manager_recv() handles them once the queue is written. No reply can
+arrive before the request at the tail of the queue is written, so every message read here is asynchronous, and any
+other is an error.
+*/
+
+static int flush_worker_queue_reading(struct vine_manager *q, struct vine_worker_info *w, char *line, size_t length)
+{
+	timestamp_t deadline = timestamp_monotonic() + q->long_timeout * 1000000LL;
+	int result = 1;
+	while (!link_writer_empty(w->lw)) {
+		if (!link_writer_send_async(w->lw, deadline) || link_writer_empty(w->lw)) {
+			break;
+		}
+		struct link_info info = {w->link, LINK_READ | LINK_WRITE, 0};
+		timestamp_t now = timestamp_monotonic();
+		int msec = now < deadline ? (int)((deadline - now + 999) / 1000) : 0;
+		if (msec <= 0 || link_poll(&info, 1, msec) < 0) {
+			result = 0;
+			break;
+		}
+		if (!(info.revents & LINK_READ)) {
+			continue;
+		}
+		result = vine_manager_recv_no_retry(q, w, line, length) == VINE_MSG_PROCESSED;
+		if (!result || w->pending_removal) {
+			result = 0;
+			break;
+		}
+	}
+	/* A failed queue is handled by vine_manager_send_to_workers(). */
+	vine_manager_send_watch(q, w);
+	return result && !link_writer_failed(w->lw);
+}
+
+/*
 Call vine_manager_recv_no_retry and silently retry if the result indicates
 an asynchronous update message like 'keepalive' or 'resource'.
+
+Every caller reads the reply to a request it just queued, so the queue is written first.
 */
 
 vine_msg_code_t vine_manager_recv(struct vine_manager *q, struct vine_worker_info *w, char *line, int length)
 {
 	vine_msg_code_t result = VINE_MSG_PROCESSED;
+
+	if (!flush_worker_queue_reading(q, w, line, length)) {
+		debug(D_VINE, "failed to send a request to %s (%s)", w->hostname, w->addrport);
+		return VINE_MSG_FAILURE;
+	}
 
 	do {
 		result = vine_manager_recv_no_retry(q, w, line, length);
@@ -1382,6 +1404,23 @@ void vine_manager_remove_worker(struct vine_manager *q, struct vine_worker_info 
 
 	vine_txn_log_write_worker(q, w, 1, reason);
 
+	/* A final message, such as exit or release, is written if the link takes it now. */
+	link_writer_send_async(w->lw, 0);
+
+	/* An exit or release keeps the link: the sealed queue refuses what cleanup would still send and is written in
+	 * later steps, until it fails or takes no data for the minimum transfer timeout, and once it is written the link
+	 * stays until the worker closes it (see departing_link_drain_start()), so the worker reads the final message even
+	 * when it went out at once. Otherwise the manager never waits on a worker it removes: messages that cleanup sends,
+	 * such as unlink and kill, fail at once, and the next write fails the queue, which then refuses them. A worker
+	 * that loses its manager kills its tasks and prunes its cache itself. */
+	int departing = reason == VINE_WORKER_DISCONNECT_EXPLICIT && !link_writer_failed(w->lw);
+	if (departing) {
+		link_writer_seal(w->lw);
+	} else {
+		shutdown(link_fd(w->link), SHUT_WR);
+		link_writer_send_async(w->lw, 0);
+	}
+
 	hash_table_remove(q->worker_table, w->hashkey);
 	vine_schedule_capacity_index_remove(q, w);
 	hash_table_remove(q->workers_idle_disconnecting, w->hashkey);
@@ -1389,6 +1428,15 @@ void vine_manager_remove_worker(struct vine_manager *q, struct vine_worker_info 
 	forget_worker_state(q, w, reason);
 
 	vine_manager_factory_worker_leave(q, w);
+
+	/* Cleanup may have queued messages that the failed or sealed queue refused. */
+	vine_manager_send_unwatch(q, w);
+
+	if (departing) {
+		vine_manager_send_depart(q, w->link, w->lw);
+		w->link = NULL;
+		w->lw = NULL;
+	}
 
 	vine_worker_delete(w);
 
@@ -1480,6 +1528,9 @@ void vine_manager_mark_worker_for_removal(struct vine_manager *q, struct vine_wo
 	w->pending_removal = reason;
 	hash_table_remove(q->worker_table, w->hashkey);
 	vine_schedule_capacity_index_remove(q, w);
+	/* Like every link outside worker_table, its link is no longer polled or written in later steps. */
+	vine_manager_send_unwatch(q, w);
+	link_poll_set_remove(q->poll_set, w->link);
 	list_push_tail(q->zombie_workers, w);
 }
 
@@ -1567,6 +1618,12 @@ static void add_worker(struct vine_manager *q)
 
 	w->hashkey = link_to_hash_key(link);
 	w->addrport = string_format("%s:%d", addr, port);
+
+	if (!link_poll_set_add(q->poll_set, link, LINK_READ, w)) {
+		debug(D_NOTICE, "Cannot watch the connection of worker %s:%d.", addr, port);
+		vine_worker_delete(w);
+		return;
+	}
 
 	hash_table_insert(q->worker_table, w->hashkey, w);
 	vine_schedule_capacity_index_add(q, w);
@@ -2906,6 +2963,11 @@ static vine_msg_code_t handle_manager_status(struct vine_manager *q, struct vine
 		return VINE_MSG_FAILURE;
 	}
 
+	/* The answer is written directly, after the header lines that an http request queued. */
+	if (!vine_manager_send_flush(q, target)) {
+		jx_delete(a);
+		return VINE_MSG_FAILURE;
+	}
 	jx_print_link(a, l, stoptime);
 	jx_delete(a);
 
@@ -2988,23 +3050,12 @@ static vine_msg_code_t handle_feature(struct vine_manager *q, struct vine_worker
 }
 
 /*
-Handle activity on a network connection by looking up the mapping
-between the link and the vine_worker, then processing on or more
-messages available.
+Handle activity on the connection of a worker, the data of its link in the poll set, by processing one message.
 */
 
-static vine_result_code_t handle_worker(struct vine_manager *q, struct link *l)
+static vine_result_code_t handle_worker(struct vine_manager *q, struct vine_worker_info *w)
 {
 	char line[VINE_LINE_MAX];
-	struct vine_worker_info *w;
-
-	char *key = link_to_hash_key(l);
-	w = hash_table_lookup(q->worker_table, key);
-	free(key);
-
-	/* This should not happen, but just in case: */
-	if (!w)
-		return VINE_WORKER_FAILURE;
 
 	vine_msg_code_t mcode;
 	mcode = vine_manager_recv_no_retry(q, w, line, sizeof(line));
@@ -3019,6 +3070,8 @@ static vine_result_code_t handle_worker(struct vine_manager *q, struct link *l)
 
 	case VINE_MSG_PROCESSED_DISCONNECT:
 		// A status query was received and processed, so disconnect.
+		/* The client reads its whole answer before the link closes. */
+		vine_manager_send_flush(q, w);
 		vine_manager_mark_worker_for_removal(q, w, VINE_WORKER_DISCONNECT_STATUS_WORKER);
 		// It was not really a failure, but signals to the calling code that the worker
 		// is not available anymore.
@@ -3041,55 +3094,6 @@ static vine_result_code_t handle_worker(struct vine_manager *q, struct link *l)
 	}
 
 	return VINE_SUCCESS;
-}
-
-/*
-Construct the table of network links to be considered,
-including the manager's accepting link, and one for
-each active worker.
-*/
-
-static int build_poll_table(struct vine_manager *q)
-{
-	int n = 0;
-	char *key;
-	struct vine_worker_info *w;
-
-	// Allocate a small table, if it hasn't been done yet.
-	if (!q->poll_table) {
-		q->poll_table = malloc(sizeof(*q->poll_table) * q->poll_table_size);
-		if (!q->poll_table) {
-			// if we can't allocate a poll table, we can't do anything else.
-			fatal("allocating memory for poll table failed.");
-		}
-	}
-
-	// The first item in the poll table is the manager link, which accepts new connections.
-	q->poll_table[0].link = q->manager_link;
-	q->poll_table[0].events = LINK_READ;
-	q->poll_table[0].revents = 0;
-	n = 1;
-
-	// For every worker in the hash table, add an item to the poll table
-	HASH_TABLE_ITERATE(q->worker_table, key, w)
-	{
-		// If poll table is not large enough, reallocate it
-		if (n >= q->poll_table_size) {
-			q->poll_table_size *= 2;
-			q->poll_table = realloc(q->poll_table, sizeof(*q->poll_table) * q->poll_table_size);
-			if (q->poll_table == NULL) {
-				// if we can't allocate a poll table, we can't do anything else.
-				fatal("reallocating memory for poll table failed.");
-			}
-		}
-
-		q->poll_table[n].link = w->link;
-		q->poll_table[n].events = LINK_READ;
-		q->poll_table[n].revents = 0;
-		n++;
-	}
-
-	return n;
 }
 
 static void vine_manager_compute_input_size(struct vine_manager *q, struct vine_task *t)
@@ -3576,7 +3580,10 @@ static vine_result_code_t commit_task_to_worker(struct vine_manager *q, struct v
 	t->addrport = xxstrdup(w->addrport);
 
 	t->time_when_commit_start = timestamp_get();
+	/* The inputs and the description of the task leave in one write. */
+	vine_manager_send_hold(q);
 	result = start_one_task(q, w, t);
+	vine_manager_send_release(q);
 	t->time_when_commit_end = timestamp_get();
 
 	itable_insert(w->current_tasks, t->task_id, t);
@@ -4445,6 +4452,12 @@ static void ask_for_workers_updates(struct vine_manager *q)
 				continue;
 			}
 
+			/* A worker with queued data is judged by the progress of its queue instead, because a check would wait
+			 * behind that data, and a worker that takes data is alive. */
+			if (!link_writer_empty(w->lw)) {
+				continue;
+			}
+
 			// send new keepalive check only (1) if we received a response since last keepalive check AND
 			// (2) we are past keepalive interval
 			if (w->last_msg_recv_time > w->last_update_msg_time) {
@@ -4786,6 +4799,16 @@ struct vine_manager *vine_ssl_create(int port, const char *key, const char *cert
 		link_address_local(q->manager_link, address, &q->port);
 	}
 
+	q->poll_set = link_poll_set_create();
+	if (!q->poll_set || !link_poll_set_add(q->poll_set, q->manager_link, LINK_READ, NULL)) {
+		debug(D_NOTICE, "Could not watch the manager's port %i.", q->port);
+		link_poll_set_delete(q->poll_set);
+		link_close(q->manager_link);
+		free(runtime_dir);
+		free(q);
+		return 0;
+	}
+
 	debug(D_VINE, "manager start");
 
 	q->runtime_directory = runtime_dir;
@@ -4829,6 +4852,9 @@ struct vine_manager *vine_ssl_create(int port, const char *key, const char *cert
 
 	q->worker_table = hash_table_create(0, 0);
 	q->zombie_workers = list_create();
+	q->sending_workers = list_create();
+	q->send_held_workers = list_create();
+	q->departing_links = list_create();
 	q->file_worker_table = hash_table_create(0, 0);
 	q->temp_files_to_replicate = priority_queue_create(0);
 	q->worker_blocklist = hash_table_create(0, 0);
@@ -4855,10 +4881,6 @@ struct vine_manager *vine_ssl_create(int port, const char *key, const char *cert
 	q->stats_measure = calloc(1, sizeof(struct vine_stats));
 
 	q->workers_with_watched_file_updates = hash_table_create(0, 0);
-
-	// The poll table is initially null, and will be created
-	// (and resized) as needed by build_poll_table.
-	q->poll_table_size = 8;
 
 	q->worker_selection_algorithm = VINE_SCHEDULE_FILES;
 	q->process_pending_check = 0;
@@ -5191,6 +5213,10 @@ void vine_delete(struct vine_manager *q)
 
 	disconnect_all_workers(q);
 
+	/* Final messages of removed workers, such as exit, go out before the manager's links close. */
+	vine_manager_send_close_departing(q);
+	list_delete(q->departing_links);
+
 	vine_perf_log_write_update(q, 1);
 
 	if (q->name) {
@@ -5215,6 +5241,8 @@ void vine_delete(struct vine_manager *q)
 	hash_table_clear(q->worker_table, (void *)vine_worker_delete);
 	hash_table_delete(q->worker_table);
 	list_delete(q->zombie_workers);
+	list_delete(q->sending_workers);
+	list_delete(q->send_held_workers);
 
 	hash_table_clear(q->file_worker_table, (void *)set_delete);
 	hash_table_delete(q->file_worker_table);
@@ -5280,11 +5308,11 @@ void vine_delete(struct vine_manager *q)
 	hash_table_clear(q->properties, (void *)free);
 	hash_table_delete(q->properties);
 
-	free(q->poll_table);
 	free(q->ssl_cert);
 	free(q->ssl_key);
 
 	link_close(q->manager_link);
+	link_poll_set_delete(q->poll_set);
 	if (q->perf_logfile) {
 		fclose(q->perf_logfile);
 	}
@@ -5931,17 +5959,23 @@ struct vine_task *vine_wait_for_task_id(struct vine_manager *q, int task_id, int
 	return vine_wait_internal(q, timeout, NULL, task_id);
 }
 
+/* Return true once the work of the current step of vine_wait() has used its budget. */
+static int step_expired(struct vine_manager *q)
+{
+	return timestamp_monotonic() >= q->step_deadline;
+}
+
 /*
-Consider all of the connected workers, and act open each connection
-that has pending input data, until the input buffer is empty.
-Return the number of workers that *failed* and disconnected.
+Wait for activity on the links of the poll set, write queued data to the workers whose links have room, and act upon
+each worker connection that has pending input data, until its input buffer is empty or the step's budget expires. A
+step costs time in proportion to the links that are ready, not to all connected workers. Workers that were not reached
+keep their place ahead of workers that became ready later, and messages left in a buffer keep the next poll from
+waiting. Return the number of workers that *failed* and disconnected.
 */
 
 static int poll_active_workers(struct vine_manager *q, int stoptime)
 {
 	BEGIN_ACCUM_TIME(q, time_polling);
-
-	int n = build_poll_table(q);
 
 	// We poll in at most small time segments (of a half a second). This lets
 	// promptly dispatch tasks, while avoiding wasting cpu cycles when the
@@ -5960,30 +5994,40 @@ static int poll_active_workers(struct vine_manager *q, int stoptime)
 	BEGIN_ACCUM_TIME(q, time_polling);
 
 	// Poll all links for activity.
-	link_poll(q->poll_table, n, msec);
+	link_poll_set_wait(q->poll_set, msec);
 	q->link_poll_end = timestamp_get();
 
 	END_ACCUM_TIME(q, time_polling);
 
+	/* The work of this step starts after the poll. Message handling, accepting workers, and writing to workers stop
+	 * when its budget expires and continue in the next step. */
+	q->step_deadline = timestamp_monotonic() + VINE_STEP_BUDGET;
+
 	BEGIN_ACCUM_TIME(q, time_status_msgs);
 
-	int i;
-	int workers_failed = 0;
+	q->connections_waiting = link_poll_set_take(q->poll_set, q->manager_link, LINK_READ);
 
-	/* Consider all active connections of any kind. */
-	for (i = 1; i < n; i++) {
+	int workers_failed = vine_manager_send_to_workers(q);
+	vine_manager_send_to_departing_links(q);
 
-		/* If there is pending input data on that connection. */
-		if (q->poll_table[i].revents) {
-
-			/* Act on the next input message, until there is no more buffered data. */
-			do {
-				if (handle_worker(q, q->poll_table[i].link) == VINE_WORKER_FAILURE) {
-					workers_failed++;
-					break;
-				}
-			} while (!link_buffer_empty(q->poll_table[i].link));
+	/* Consider the ready worker connections in turn. A worker that is not reached keeps its place for the next step. */
+	int handled = 0;
+	struct link *link;
+	struct vine_worker_info *w;
+	int revents;
+	while ((handled == 0 || !step_expired(q)) && (link = link_poll_set_next(q->poll_set, &revents, (void **)&w))) {
+		if (!w || !(revents & LINK_READ)) {
+			continue;
 		}
+		handled++;
+
+		/* Act on the next input message, until there is no more buffered data. */
+		do {
+			if (handle_worker(q, w) == VINE_WORKER_FAILURE) {
+				workers_failed++;
+				break;
+			}
+		} while (!link_buffer_empty(link) && !step_expired(q));
 	}
 
 	END_ACCUM_TIME(q, time_status_msgs);
@@ -5998,11 +6042,11 @@ static int connect_new_workers(struct vine_manager *q, int stoptime, int max_new
 	// If the manager link was awake, then accept at most max_new_workers.
 	// Note we are using the information gathered in poll_active_workers, which
 	// is a little ugly.
-	if (q->poll_table[0].revents) {
+	if (q->connections_waiting) {
 		do {
 			add_worker(q);
 			new_workers++;
-		} while (link_usleep(q->manager_link, 0, 1, 0) && (stoptime >= time(0) && (max_new_workers > new_workers)));
+		} while (link_usleep(q->manager_link, 0, 1, 0) && (stoptime >= time(0) && (max_new_workers > new_workers)) && !step_expired(q));
 	}
 
 	return new_workers;
@@ -6273,6 +6317,8 @@ static struct vine_task *vine_wait_internal(struct vine_manager *q, int timeout,
 		// are retrieved.
 		int retrieved_this_cycle = 0;
 		BEGIN_ACCUM_TIME(q, time_receive);
+		/* The unlinks of task files that retrieval sends leave in one write per worker. */
+		vine_manager_send_hold(q);
 		do {
 			struct vine_task *head = list_peek_head(q->waiting_retrieval_list);
 			if (!head) {
@@ -6289,6 +6335,7 @@ static struct vine_task *vine_wait_internal(struct vine_manager *q, int timeout,
 			retrieved_this_cycle += retrieved_from_worker;
 			events += retrieved_from_worker;
 		} while (q->max_retrievals < 0 || retrieved_this_cycle < q->max_retrievals || !skip_list_size(q->ready_tasks));
+		vine_manager_send_release(q);
 		END_ACCUM_TIME(q, time_receive);
 
 		if (retrieved_this_cycle) {

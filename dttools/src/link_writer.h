@@ -1,0 +1,100 @@
+/*
+Copyright (C) 2026 The University of Notre Dame
+This software is distributed under the GNU General Public License.
+See the file COPYING for details.
+*/
+
+#ifndef LINK_WRITER_H
+#define LINK_WRITER_H
+
+/** @file link_writer.h
+The write queue of one link, in one direction. A process that serves many peers from one thread writes without waiting
+(@ref link_writer_send_async), polling for @ref LINK_WRITE while the writer is not empty, so it never stalls behind a
+peer that stops reading. A connection that serves one request writes synchronously (@ref link_writer_send_sync).
+A partly written entry stays at the head, so the stream stays intact and in order.
+<p>
+On a link where both sides send unprompted, two writers that wait for each other deadlock. The side that starts a
+synchronous exchange therefore reads and handles the peer's messages while it writes its request.
+<p>
+Deadlines and progress are times of @ref timestamp_monotonic, so a change of the time of day moves neither.
+<p>
+An entry is copied data or a byte range of a file read in chunks at the head. Small entries that reach the head
+together leave in one write. A writer that fails drops everything and refuses new data, and the owner should close the
+link.
+*/
+
+#include "link.h"
+#include "timestamp.h"
+
+#include <stdint.h>
+#include <sys/types.h>
+#include <time.h>
+
+/** The write queue of one link. */
+struct link_writer;
+
+/** Create an empty writer.
+@param link The link to write to, which the writer never closes.
+@return A new writer, or NULL if memory is exhausted.
+*/
+struct link_writer *link_writer_create(struct link *link);
+
+/** Delete a writer and what it still holds.
+@param lw The writer.
+*/
+void link_writer_delete(struct link_writer *lw);
+
+/** Append a copy of data.
+@param lw The writer.
+@param data The bytes.
+@param length The number of bytes.
+@return One if queued, zero if the writer has failed or is sealed.
+*/
+int link_writer_push(struct link_writer *lw, const char *data, size_t length);
+
+/** Append a byte range of a file, opened when it reaches the head. A file that then cannot be read in full fails the
+writer.
+@param lw The writer.
+@param path The path of the file.
+@param offset The offset of the range.
+@param length The number of bytes.
+@return One if queued, zero if the writer has failed or is sealed.
+*/
+int link_writer_push_file(struct link_writer *lw, const char *path, int64_t offset, int64_t length);
+
+/** Write without waiting until the writer is empty, the link is full, or the deadline passes, with at least one write.
+@param lw The writer.
+@param deadline The time of @ref timestamp_monotonic after which no write starts.
+@return Zero if the writer has failed, else one.
+*/
+int link_writer_send_async(struct link_writer *lw, timestamp_t deadline);
+
+/** Write everything, waiting as needed.
+@param lw The writer.
+@param deadline The time of @ref timestamp_monotonic at which to give up, or zero for none.
+@return One if the writer is empty, zero if it has failed.
+*/
+int link_writer_send_sync(struct link_writer *lw, timestamp_t deadline);
+
+/** Refuse new data and keep writing what is queued, such as a final message.
+@param lw The writer.
+*/
+void link_writer_seal(struct link_writer *lw);
+
+/** @param lw The writer.
+@return Non-zero if the writer holds nothing to write.
+*/
+int link_writer_empty(struct link_writer *lw);
+
+/** @param lw The writer.
+@return Non-zero if a write or a file read failed.
+*/
+int link_writer_failed(struct link_writer *lw);
+
+/** Report when the writer last made progress, so the owner judges its peer with its own threshold.
+@param lw The writer.
+@return The time of @ref timestamp_monotonic at which the writer last wrote a byte or became non-empty.
+*/
+timestamp_t link_writer_last_progress(struct link_writer *lw);
+
+#endif

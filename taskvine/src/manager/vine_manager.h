@@ -91,8 +91,13 @@ struct vine_manager {
 	struct hash_table *properties;   /* Set of additional properties to report to catalog server. */
 
 	struct link *manager_link;       /* Listening TCP connection for accepting new workers. */
-	struct link_info *poll_table;    /* Table for polling on all connected workers. */
-	int poll_table_size;             /* Number of entries in poll_table. */
+	struct link_poll_set *poll_set;  /* Links that a step waits on: the manager link, every worker in worker_table (with its worker as data), and departing links. */
+	struct list *sending_workers;	 /* Workers whose output queue holds data or failed. */
+	int send_holds;                  /* Nesting depth of vine_manager_send_hold(). While positive, sends only queue. */
+	struct list *send_held_workers;  /* Workers given data while sends were held, written once at the outermost release. */
+	int connections_waiting;         /* The manager link was readable at the last poll. */
+	struct list *departing_links;	 /* Removed workers' links whose sealed queues still hold a final message. */
+	timestamp_t step_deadline;       /* When the work of the current step of vine_wait() stops, a time of timestamp_monotonic(). */
 
 	/* Security configuration */
 
@@ -307,6 +312,18 @@ struct vine_file *vine_manager_lookup_file(struct vine_manager *q, const char *c
 __attribute__ (( format(printf,3,4) ))
 #endif
 int vine_manager_send( struct vine_manager *q, struct vine_worker_info *w, const char *fmt, ... );
+
+/* Queue bytes for a remote worker. Return 0, or -1 if the worker's link has failed. */
+int vine_manager_send_data(struct vine_manager *q, struct vine_worker_info *w, const char *data, size_t length);
+
+/* Queue a byte range of a local file for a remote worker, read when it reaches the head of the queue. Return 0, or -1
+ * if the worker's link has failed. */
+int vine_manager_send_file(struct vine_manager *q, struct vine_worker_info *w, const char *path, int64_t offset, int64_t length);
+
+/* Only queue sends until the matching vine_manager_send_release(), so the messages of one operation leave in one write
+ * per worker. Holds nest, and the outermost release writes each worker given data once. */
+void vine_manager_send_hold(struct vine_manager *q);
+void vine_manager_send_release(struct vine_manager *q);
 
 /* Receive a line-oriented message from a remote worker. */
 vine_msg_code_t vine_manager_recv( struct vine_manager *q, struct vine_worker_info *w, char *line, int length );
