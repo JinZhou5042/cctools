@@ -134,6 +134,20 @@ int check_worker_have_enough_disk_with_inputs(struct vine_manager *q, struct vin
 {
 	double available = w->resources->disk.total - MAX(0, t->resources_requested->disk) - w->resources->disk.inuse;
 
+	/* A function call runs inside an instance of its library, and its inputs go to the worker's cache like those
+	 * of any task. The disk box of that instance, a share of what the cache left free when it was dispatched, is
+	 * counted in disk.inuse but is not used by the library itself, so it stays available to the inputs of its
+	 * calls. Counting it as well as the cache that has grown into it since left no room for any call of that
+	 * library once the cache passed the unreserved share, and the worker never ran one again although its disk
+	 * was mostly free. Only the box of the instance that the call would run in counts, so the check stays
+	 * conservative about other libraries, whose processes may still write into their sandboxes. */
+	if (t->needs_library) {
+		struct vine_task *library = vine_schedule_find_library(q, w, t->needs_library);
+		if (library && library->current_resource_box) {
+			available += library->current_resource_box->disk;
+		}
+	}
+
 	int64_t missing = 0;
 	struct vine_mount *m;
 	LIST_ITERATE(t->input_mounts, m)
