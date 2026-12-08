@@ -57,6 +57,23 @@ struct vine_worker_info {
 	int  transfer_port_active;
 	char *transfer_url;       /* worker(ip)?://transfer_addr:transfer_port */
 
+	/* Response time X in seconds that the worker declared (info response-timeout), or zero. The manager judges the
+	 * worker failed when it makes no progress for T = 2X, see vine_manager_worker_timeout(). */
+	int  response_timeout;
+
+	/* The probe link of a worker that declared X (see "Probe link" in vine_manager_probe.c): a second connection that
+	 * carries only the manager's checks and the worker's answers, so nothing lies ahead of a check. probe_lw writes
+	 * the checks. probe_sent is when the outstanding check was handed to probe_lw, zero when none is outstanding, and
+	 * probe_answer when the last answer arrived. All are null or zero while the worker has no probe link. */
+	struct link *probe_link;
+	struct link_writer *probe_lw;
+	timestamp_t probe_sent;
+	timestamp_t probe_answer;
+
+	/* The worker id under which this connection waits in the manager's probe_rendezvous for its other half, or null:
+	 * a worker that declared X waits for its probe link, and a probe link that arrived first waits for its worker. */
+	char *probe_key;
+
 	/* Worker condition that may affect task start or cancellation. */
 	int  draining;                          // if 1, worker does not accept anymore tasks. It is shutdown if no task running.
 	int  pending_removal;                   // if not 0, the vine_worker_disconnect_reason_t with which the worker will be removed

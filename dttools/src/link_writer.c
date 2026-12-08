@@ -402,13 +402,24 @@ static time_t stoptime_of(timestamp_t deadline)
 	return time(NULL) + (time_t)((left + 999999) / 1000000);
 }
 
-int link_writer_send_sync(struct link_writer *lw, timestamp_t deadline)
+/* The stoptime of the next write: the deadline, or idle seconds from now if sooner, or never for neither. */
+static time_t next_stoptime(timestamp_t deadline, int idle)
 {
 	time_t stoptime = deadline ? stoptime_of(deadline) : LINK_FOREVER;
+	if (idle > 0 && time(NULL) + idle < stoptime) {
+		stoptime = time(NULL) + idle;
+	}
+	return stoptime;
+}
+
+int link_writer_send_sync(struct link_writer *lw, timestamp_t deadline, int idle)
+{
 	while (!lw->failed && lw->head) {
 		int full = 0;
-		ssize_t n = write_head(lw, stoptime, &full);
-		if (n < 0 || (n == 0 && lw->head)) {
+		ssize_t n = write_head(lw, next_stoptime(deadline, idle), &full);
+		/* A write that took only part of its entry ended at its stoptime or on an error, so a peer that stops in the
+		 * middle of an entry fails the writer after one idle period, not that write's and the next one's. */
+		if (n < 0 || (n == 0 && lw->head) || (full && idle > 0)) {
 			fail(lw);
 			return 0;
 		}

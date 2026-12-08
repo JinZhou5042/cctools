@@ -4,14 +4,15 @@ See the file COPYING for details.
 */
 
 /* Checks of link_writer: messages and file ranges written in order without waiting, a large file through a small
- * socket buffer, a sealed queue that still writes what it holds, a file that cannot be read, the stall rule, and
- * deadlines. */
+ * socket buffer, a sealed queue that still writes what it holds, a file that cannot be read, the stall rule, the idle
+ * limit of a synchronous send, and deadlines. */
 
 #include "link.h"
 #include "link_writer.h"
 #include "timestamp.h"
 
 #include <fcntl.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -85,6 +86,43 @@ static int write_file(const char *path, const char *data, size_t length)
 	}
 	int ok = fwrite(data, 1, length, file) == length;
 	return fclose(file) == 0 && ok;
+}
+
+/* A reader thread that takes chunk bytes every pause microseconds until it has read total bytes or the link fails. */
+struct reader {
+	struct link *link;
+	size_t total;
+	size_t chunk;
+	int pause;
+	size_t got;
+};
+
+static void *read_slowly(void *arg)
+{
+	struct reader *r = arg;
+	char *buffer = malloc(r->chunk);
+	while (r->got < r->total) {
+		size_t wanted = r->total - r->got < r->chunk ? r->total - r->got : r->chunk;
+		ssize_t n = link_read(r->link, buffer, wanted, time(0) + 30);
+		if (n <= 0) {
+			break;
+		}
+		r->got += n;
+		if (r->pause) {
+			usleep(r->pause);
+		}
+	}
+	free(buffer);
+	return NULL;
+}
+
+/* Wait a moment, read some bytes, and stop, so a write in progress moves and then stalls. */
+static void *read_some_later(void *arg)
+{
+	struct reader *r = arg;
+	usleep(300000);
+	read_slowly(r);
+	return NULL;
 }
 
 int main(int argc, char **argv)
@@ -178,17 +216,80 @@ int main(int argc, char **argv)
 	sleep(2);
 	link_writer_send_async(q, timestamp_monotonic() + 100000);
 	CHECK("a writer whose peer reads nothing reports no progress", timestamp_monotonic() - link_writer_last_progress(q) >= 1000000 && !link_writer_empty(q) && !link_writer_failed(q));
-	CHECK("a flush that cannot finish fails the queue", !link_writer_send_sync(q, timestamp_monotonic() + 1000000) && link_writer_failed(q));
+	CHECK("a flush that cannot finish fails the queue", !link_writer_send_sync(q, timestamp_monotonic() + 1000000, 0) && link_writer_failed(q));
 	unlink(path);
 	free(bytes);
 	link_writer_delete(q);
 	link_close(client);
 	link_close(peer);
 
-	/* A deadline that passed returns at once, and progress is a time of the monotonic clock. */
+	/* A synchronous send whose peer stops reading fails after the idle time, without a deadline. */
 	client = connect_pair(&peer);
 	q = link_writer_create(client);
 	bytes = pattern(huge, 6);
+	CHECK("write a file for the idle checks", write_file(path, bytes, huge));
+	link_writer_push_file(q, path, 0, huge);
+	fill_end = timestamp_monotonic() + 1000000;
+	while (timestamp_monotonic() < fill_end) {
+		link_writer_send_async(q, timestamp_monotonic() + 100000);
+		usleep(10000);
+	}
+	timestamp_t start = timestamp_monotonic();
+	int sent = link_writer_send_sync(q, 0, 1);
+	double waited = (timestamp_monotonic() - start) / 1e6;
+	printf("idle send failed after %.2f s\n", waited);
+	CHECK("a synchronous send fails when its peer reads nothing for the idle time", !sent && link_writer_failed(q) && waited >= 0.5 && waited < 2.5);
+	link_writer_delete(q);
+	link_close(client);
+	link_close(peer);
+
+	/* A peer that reads part of a write and stops fails the send after one idle period, not two. */
+	client = connect_pair(&peer);
+	q = link_writer_create(client);
+	link_writer_push_file(q, path, 0, huge);
+	fill_end = timestamp_monotonic() + 1000000;
+	while (timestamp_monotonic() < fill_end) {
+		link_writer_send_async(q, timestamp_monotonic() + 100000);
+		usleep(10000);
+	}
+	struct reader some = {peer, 256 * 1024, 256 * 1024, 0, 0};
+	pthread_t some_thread;
+	pthread_create(&some_thread, NULL, read_some_later, &some);
+	start = timestamp_monotonic();
+	sent = link_writer_send_sync(q, 0, 1);
+	waited = (timestamp_monotonic() - start) / 1e6;
+	pthread_join(some_thread, NULL);
+	printf("send stalled in the middle of a write failed after %.2f s\n", waited);
+	CHECK("a peer that stops in the middle of a write fails the send after one idle period", !sent && link_writer_failed(q) && some.got > 0 && waited < 1.8);
+	link_writer_delete(q);
+	link_close(client);
+	link_close(peer);
+
+	/* A slow peer that keeps reading never fails an idle limit shorter than the whole send. */
+	client = connect_pair(&peer);
+	q = link_writer_create(client);
+	size_t slow_total = 24 * 1024 * 1024;
+	link_writer_push_file(q, path, 0, slow_total);
+	struct reader slow = {peer, slow_total, 512 * 1024, 100000, 0};
+	pthread_t thread;
+	pthread_create(&thread, NULL, read_slowly, &slow);
+	start = timestamp_monotonic();
+	sent = link_writer_send_sync(q, 0, 1);
+	waited = (timestamp_monotonic() - start) / 1e6;
+	pthread_join(thread, NULL);
+	printf("slow send took %.2f s\n", waited);
+	CHECK("a slow peer that keeps reading completes a send longer than the idle time", sent && link_writer_empty(q) && slow.got == slow_total && waited > 1.5);
+	link_writer_delete(q);
+	link_close(client);
+	link_close(peer);
+
+	unlink(path);
+	free(bytes);
+
+	/* A deadline that passed returns at once, and progress is a time of the monotonic clock. */
+	client = connect_pair(&peer);
+	q = link_writer_create(client);
+	bytes = pattern(huge, 7);
 	CHECK("write a file for the deadline checks", write_file(path, bytes, huge));
 	link_writer_push_file(q, path, 0, huge);
 	timestamp_t before = timestamp_monotonic();
@@ -197,9 +298,9 @@ int main(int argc, char **argv)
 	CHECK("progress is a time of the monotonic clock", progress >= before && progress <= timestamp_monotonic());
 	link_writer_send_async(q, timestamp_monotonic() + 100000);
 	CHECK("progress never goes back", link_writer_last_progress(q) >= progress);
-	timestamp_t start = timestamp_monotonic();
-	int sent = link_writer_send_sync(q, start - 1);
-	double waited = (timestamp_monotonic() - start) / 1e6;
+	start = timestamp_monotonic();
+	sent = link_writer_send_sync(q, start - 1, 0);
+	waited = (timestamp_monotonic() - start) / 1e6;
 	CHECK("a synchronous send with a deadline that passed returns at once", !sent && waited < 0.5);
 	unlink(path);
 	free(bytes);

@@ -188,6 +188,29 @@ int main(int argc, char **argv)
 	link_readline(c, line, sizeof(line), time(0) + 10);
 	CHECK("c is dropped once its data was read elsewhere", link_poll_set_wait(set, 0) == 0);
 
+	/* An urgent link comes ahead of links that became ready before it, and only it is taken by next_urgent. */
+	send_text(ca, "a3\n");
+	send_text(cb, "b3\n");
+	CHECK("a and b are ready", link_poll_set_wait(set, 1000) == 2);
+	send_text(cc, "c3\n");
+	CHECK("mark c urgent", link_poll_set_urgent(set, c, 1));
+	CHECK("c is ready too", link_poll_set_wait(set, 1000) == 3);
+	first = link_poll_set_next_urgent(set, &revents, &data);
+	CHECK("the urgent link comes first", first == c && revents == LINK_READ && !strcmp(data, "c"));
+	CHECK("no other urgent link", link_poll_set_next_urgent(set, &revents, NULL) == NULL);
+	link_readline(c, line, sizeof(line), time(0) + 10);
+	send_text(cc, "c4\n");
+	CHECK("all three are ready again", link_poll_set_wait(set, 1000) == 3);
+	first = link_poll_set_next(set, &revents, &data);
+	CHECK("next takes the urgent link first, though it was served", first == c);
+	link_readline(c, line, sizeof(line), time(0) + 10);
+	CHECK("making a ready link urgent moves it ahead", link_poll_set_urgent(set, b, 1) && link_poll_set_next(set, &revents, NULL) == b);
+	link_readline(b, line, sizeof(line), time(0) + 10);
+	CHECK("then the ordinary link", link_poll_set_next(set, &revents, NULL) == a);
+	link_readline(a, line, sizeof(line), time(0) + 10);
+	CHECK("make b and c ordinary", link_poll_set_urgent(set, b, 0) && link_poll_set_urgent(set, c, 0));
+	CHECK("nothing is left after the urgent links", link_poll_set_next(set, &revents, NULL) == NULL && link_poll_set_wait(set, 0) == 0);
+
 	/* Data that a read left in the buffer is reported although the socket holds nothing. */
 	send_text(ca, "x\ny\n");
 	link_poll_set_wait(set, 1000);
