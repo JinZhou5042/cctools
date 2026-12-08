@@ -117,6 +117,10 @@ See the file COPYING for details.
 /* Default value for how frequently to check for tasks that do not fit any worker. */
 #define VINE_LARGE_TASK_CHECK_INTERVAL 180000000 // 3 minutes in usecs
 
+/* An unexpected loss of a worker is not charged to the tasks it ran if another worker was lost in a way that no task
+ * explains within this time before. See cleanup_worker(). */
+#define VINE_WORKER_LOSS_EXCUSE_WINDOW (5 * ONE_SECOND)
+
 /* Default value for how frequently to allow calls to vine_hungry_computation. */
 #define VINE_HUNGRY_CHECK_INTERVAL 5000000 // 5 seconds in usecs
 
@@ -1146,8 +1150,28 @@ static int enforce_worker_eviction_interval(struct vine_manager *q)
 	return vine_manager_release_random_worker(q);
 }
 
+/* Whether the unexpected loss of a worker at time now is excused for task t, because another worker was lost shortly
+ * before in a way that no task explains: it held tasks, none of which had been charged a loss. A loss of t itself never
+ * excuses t. Only the two most recent unexplained losses are consulted, and those of t are among its own two most
+ * recent unexplained losses, which t remembers. A task is excused at most max_retries + 1 losses, as many as it may be
+ * charged, because tasks that make their workers exit provide each other's evidence while none of them is charged:
+ * two of them, once another loss had excused their first losses, excused each other without end. See cleanup_worker(). */
+static int worker_loss_is_excused(struct vine_manager *q, struct vine_task *t, timestamp_t now)
+{
+	if (t->max_retries > 0 && t->worker_losses_excused > t->max_retries) {
+		return 0;
+	}
+	for (int i = 0; i < 2; i++) {
+		timestamp_t evidence = q->time_unexplained_worker_losses[i];
+		if (evidence && evidence != t->time_unexplained_losses[0] && evidence != t->time_unexplained_losses[1] && now - evidence <= VINE_WORKER_LOSS_EXCUSE_WINDOW) {
+			return 1;
+		}
+	}
+	return 0;
+}
+
 /* Remove all tasks and other associated state from a given worker. */
-static void cleanup_worker(struct vine_manager *q, struct vine_worker_info *w)
+static void cleanup_worker(struct vine_manager *q, struct vine_worker_info *w, vine_worker_disconnect_reason_t reason)
 {
 	struct vine_task *t;
 	uint64_t task_id;
@@ -1156,6 +1180,32 @@ static void cleanup_worker(struct vine_manager *q, struct vine_worker_info *w)
 		return;
 
 	vine_current_transfers_wipe_worker(q, w);
+
+	/* Each dispatch counts as a try. A loss is charged to the tasks the worker ran only when the worker disconnected
+	 * unexpectedly and no other worker was lost shortly before in a way that no task explains, that is, while it held
+	 * only tasks that had never been charged a loss; a task's own losses never excuse it. A task that makes every
+	 * worker it lands on exit, such as one that exceeds the memory of its worker, is charged once it loses a worker
+	 * with no such loss of another worker shortly before, then explains each later loss of its workers, which keep
+	 * being charged, and it returns once it is out of retries instead of taking every worker in turn. Losses during a
+	 * mass loss or a cascade of external removals are excused and give the try back, as forsaken tasks do, and the
+	 * tasks they excuse stay uncharged, so their later losses still count as evidence while the cascade continues. A
+	 * task is excused at most max_retries + 1 losses, so it loses at most 2 * (max_retries + 1) workers. A task charged
+	 * once is quarantined only after a second charged loss (see vine_schedule.h), but it already explains the loss of
+	 * any worker that holds it: it is the suspect, so that loss excuses no other task, as before. */
+	timestamp_t now = timestamp_get();
+	int unexpected = reason == VINE_WORKER_DISCONNECT_FAILURE;
+	int unexplained = 0;
+	ITABLE_ITERATE(w->current_tasks, task_id, t)
+	{
+		if (t->type == VINE_TASK_TYPE_LIBRARY) {
+			continue;
+		}
+		if (t->worker_losses_charged) {
+			unexplained = 0;
+			break;
+		}
+		unexplained = 1;
+	}
 
 	ITABLE_ITERATE(w->current_tasks, task_id, t)
 	{
@@ -1170,9 +1220,38 @@ static void cleanup_worker(struct vine_manager *q, struct vine_worker_info *w)
 			t->time_workers_execute_all += delta_time;
 		}
 
-		/* Remove the unfinished task and update data structures. */
-		reap_task_from_worker(q, w, t, VINE_TASK_READY);
-		vine_task_clean(t);
+		/* Remove the unfinished task and update data structures. A task out of retries returns to the application
+		 * instead of going to another worker. */
+		vine_task_state_t new_state = VINE_TASK_READY;
+		if (t->type != VINE_TASK_TYPE_LIBRARY) {
+			if (!unexpected) {
+				t->try_count -= 1;
+			} else if (worker_loss_is_excused(q, t, now)) {
+				t->try_count -= 1;
+				t->worker_losses_excused += 1;
+			} else {
+				t->worker_losses_charged += 1;
+				if (t->max_retries > 0 && t->try_count > t->max_retries) {
+					vine_task_set_result(t, VINE_RESULT_MAX_RETRIES);
+					new_state = VINE_TASK_RETRIEVED;
+				}
+			}
+			if (unexpected && unexplained) {
+				/* The loss becomes evidence below, which never excuses this task. */
+				t->time_unexplained_losses[1] = t->time_unexplained_losses[0];
+				t->time_unexplained_losses[0] = now;
+			}
+			debug(D_VINE, "task %d lost worker %s (%s): %d of %d tries used", t->task_id, w->hostname, w->addrport, t->try_count, t->max_retries);
+		}
+		reap_task_from_worker(q, w, t, new_state);
+		if (new_state == VINE_TASK_READY) {
+			vine_task_clean(t);
+		}
+	}
+
+	if (unexpected && unexplained) {
+		q->time_unexplained_worker_losses[1] = q->time_unexplained_worker_losses[0];
+		q->time_unexplained_worker_losses[0] = now;
 	}
 
 	itable_clear(w->current_tasks, 0);
@@ -1219,6 +1298,7 @@ void vine_manager_remove_worker(struct vine_manager *q, struct vine_worker_info 
 
 	hash_table_remove(q->worker_table, w->hashkey);
 	vine_schedule_capacity_index_remove(q, w);
+	vine_schedule_quarantine_remove_worker(q, w);
 	hash_table_remove(q->workers_with_watched_file_updates, w->hashkey);
 	hash_table_remove(q->workers_idle_disconnecting, w->hashkey);
 
@@ -1226,7 +1306,7 @@ void vine_manager_remove_worker(struct vine_manager *q, struct vine_worker_info 
 		recall_worker_lost_temp_files(q, w);
 	}
 
-	cleanup_worker(q, w);
+	cleanup_worker(q, w, reason);
 
 	vine_manager_factory_worker_leave(q, w);
 
@@ -3263,6 +3343,7 @@ static vine_result_code_t commit_task_to_worker(struct vine_manager *q, struct v
 
 	itable_insert(w->current_tasks, t->task_id, t);
 	t->worker = w;
+	vine_schedule_quarantine_commit(q, w, t);
 
 	change_task_state(q, t, VINE_TASK_RUNNING);
 
@@ -3458,6 +3539,8 @@ static void reap_task_from_worker(struct vine_manager *q, struct vine_worker_inf
 
 	/* Make sure the task and worker agree before changing anything. */
 	assert(t->worker == w);
+
+	vine_schedule_quarantine_reap(q, w, t);
 
 	/* Tell worker to remove the task sandbox (and if necessary, the running process) */
 	vine_manager_send(q, w, "kill %d\n", t->task_id);
@@ -4975,6 +5058,10 @@ static vine_task_state_t change_task_state(struct vine_manager *q, struct vine_t
 		break;
 	case VINE_TASK_READY:
 		c->vine_stats->tasks_waiting--;
+		/* A task that is no longer ready keeps no worker reserved for it. */
+		if (new_state != VINE_TASK_READY) {
+			vine_schedule_quarantine_release(t);
+		}
 		break;
 	case VINE_TASK_RUNNING:
 		c->vine_stats->tasks_running--;

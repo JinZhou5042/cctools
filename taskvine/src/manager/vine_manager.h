@@ -180,6 +180,8 @@ struct vine_manager {
 	timestamp_t time_last_large_tasks_check;
 	timestamp_t time_last_ready_tasks_check; /* When the ready tasks were last checked while no worker had room. */
 	timestamp_t time_last_worker_checks; /* When keepalives, slow and drained workers, and blocks were last checked. */
+	timestamp_t time_unexplained_worker_losses[2]; /* The two most recent unexpected losses of workers that held tasks
+							  that had never lost a worker, newest first, or zero. See cleanup_worker(). */
 	timestamp_t link_poll_end;
 	time_t      catalog_last_update_time;
 	time_t      resources_last_update_time;
