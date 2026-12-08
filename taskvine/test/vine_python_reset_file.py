@@ -112,8 +112,9 @@ try:
     big = writer(h, "head -c 200000000 /dev/zero")
     check(wait_for(big) and big.successful(), "large writer")
     stop = time.time() + 30
+    # A wait of one second runs the Manager's replication step, which a wait of zero skips.
     while time.time() < stop and "puturl_now " not in debug_log():
-        m.wait(0)
+        m.wait(1)
     for w in workers:
         os.kill(w.pid, signal.SIGSTOP)
     check("puturl_now " in debug_log(), "no replication of the large file started")
