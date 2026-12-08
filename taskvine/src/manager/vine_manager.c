@@ -4246,7 +4246,11 @@ static void vine_manager_create_recovery_tasks(struct vine_manager *q, struct vi
 				recovery_task->type = VINE_TASK_TYPE_RECOVERY;
 			}
 
+			/* A file reset by vine_reset_file() has no recovery task. Otherwise another task writes a file that an
+			 * earlier task wrote without a reset, and the newest one replaces the earlier recovery task. */
+			struct vine_task *previous = m->file->recovery_task;
 			m->file->recovery_task = vine_task_addref(recovery_task);
+			vine_task_delete(previous);
 			m->file->original_producer_task_id = t->task_id;
 		}
 	}
@@ -8046,6 +8050,58 @@ int vine_prune_file(struct vine_manager *m, struct vine_file *f)
 	}
 
 	return pruned_replica_count;
+}
+
+/* Whether a task that writes a temporary file is still being executed. */
+static int vine_file_writer_is_active(struct vine_manager *m, struct vine_file *f)
+{
+	if (f->recovery_task && f->recovery_task->state != VINE_TASK_INITIAL && f->recovery_task->state != VINE_TASK_DONE) {
+		return 1;
+	}
+	if (f->original_producer_task_id > 0) {
+		struct vine_task *t = itable_lookup(m->tasks, f->original_producer_task_id);
+		if (t && t->state != VINE_TASK_DONE) {
+			return 1;
+		}
+	}
+	return 0;
+}
+
+/*
+Reset a temporary file to the state of a fresh declaration, so that a new task can be its creator.
+The file object stays, so tasks and declarations that refer to it keep doing so.
+*/
+
+int vine_reset_file(struct vine_manager *m, struct vine_file *f)
+{
+	if (!m || !f) {
+		return 0;
+	}
+
+	if (f->type != VINE_TEMP) {
+		debug(D_NOTICE | D_VINE, "%s: %s is not a temporary file.", __func__, f->cached_name);
+		return 0;
+	}
+
+	if (vine_file_writer_is_active(m, f)) {
+		debug(D_NOTICE | D_VINE, "%s: a task still writes %s.", __func__, f->cached_name);
+		return 0;
+	}
+
+	vine_prune_file(m, f);
+
+	vine_task_delete(f->recovery_task);
+	f->recovery_task = NULL;
+	f->original_producer_task_id = 0;
+
+	f->state = VINE_FILE_STATE_PENDING;
+	f->size = 0;
+	f->mtime = 0;
+	f->change_message_shown = 0;
+	f->checkpoint_deferred = 0;
+	f->vault_store_refused = 0;
+
+	return 1;
 }
 
 /*
