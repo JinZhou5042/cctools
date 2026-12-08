@@ -99,8 +99,17 @@ def start_function(in_pipe_fd, thread_limit=1):
         else:
             buffer_len += c
     buffer_len = int(buffer_len)
-    # now read the buffer to get invocation details
-    line = str(os.read(in_pipe_fd, buffer_len), encoding="utf-8")
+    # now read the buffer to get invocation details, which the worker may write in several pieces
+    chunks = []
+    remaining = buffer_len
+    while remaining > 0:
+        chunk = os.read(in_pipe_fd, remaining)
+        if chunk == b"":
+            stdout_timed_message(f"can't read the invocation from in_pipe_fd {in_pipe_fd}")
+            exit(1)
+        chunks.append(chunk)
+        remaining -= len(chunk)
+    line = str(b"".join(chunks), encoding="utf-8")
 
     try:
         (
