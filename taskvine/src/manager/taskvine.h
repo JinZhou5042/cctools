@@ -1173,6 +1173,15 @@ process).
 */
 struct vine_task *vine_wait(struct vine_manager *m, int timeout);
 
+/** Make a blocking @ref vine_wait return soon, from any thread.
+An application whose thread waits in @ref vine_wait can call this from another thread to regain control, for example
+after it queued work that the waiting thread hands to the manager. The wait returns after its current step, with or
+without a completed task. A wake that arrives while no wait runs makes the next wait return after one step.
+This is the only manager function that is safe to call from another thread, and only while the manager exists.
+@param m A manager object
+*/
+void vine_wake(struct vine_manager *m);
+
 /** Wait for a task with a given task to complete.
 Similar to @ref vine_wait, but guarantees that the returned task has the specified tag.
 @param m A manager object
@@ -1608,9 +1617,15 @@ This allows for tasks to wait at a worker rather than the manager. (default = 1.
  - "disconnect-slow-workers-factor" Set the multiplier of the average task time at which point to disconnect;
 deactivated if less than 1. (default=0)
  - "keepalive-interval" Set the minimum number of seconds to wait before sending new keepalive checks to workers.
-(default=300)
+(default=120, or T/2 with a response time, see response-timeout)
  - "keepalive-timeout" Set the minimum number of seconds to wait for a keepalive response from worker before marking it
-as dead. (default=30)
+as dead. (default=900, or T with a response time, see response-timeout)
+ - "response-timeout" The response time X in seconds of a worker that has not declared its own (vine_worker
+--response-timeout). If positive, a worker that makes no progress for T = 2X is removed. (default=0, off)
+ - "manager-response-timeout" The manager's own response time X_M in seconds, sent to workers with a probe link,
+which then leave the manager when a check on the probe link stays unanswered for 2 X_M. (default=0, off)
+ - "queue-stall-timeout" Seconds that the control queue of a worker judged by its probe link may take no data before the
+worker is removed. (default=0, meaning T + 372 s)
  - "short-timeout" Set the minimum timeout when sending a brief message to a single worker. (default=5s)
  - "monitor-interval" Maximum number of seconds between resource monitor measurements. If less than 1, use default (5s).
 (default=5)

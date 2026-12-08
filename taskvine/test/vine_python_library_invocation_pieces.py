@@ -38,7 +38,8 @@ def main():
     r, w = os.pipe()
     writer = threading.Thread(target=write_in_pieces, args=(w, message))
     writer.start()
-    pid, function_id = library.start_function(r)
+    # The library reads the invocation with read_message() and starts the call from its text.
+    pid, function_id = library.start_function(library.read_message(r))
     writer.join()
     os.close(r)
 

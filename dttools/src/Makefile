@@ -2,6 +2,7 @@ include ../../config.mk
 include ../../rules.mk
 
 SOURCES = \
+	thread_pool.c \
 	address.c \
 	auth.c \
 	auth_address.c \
@@ -106,6 +107,7 @@ SOURCES = \
 	rmonitor.c \
 	rmonitor_poll.c \
 	rmsummary.c \
+	round_timer.c \
 	set.c \
 	semaphore.c \
 	sha1.c \
@@ -121,7 +123,6 @@ SOURCES = \
 	string_set.c \
 	text_array.c \
 	text_list.c \
-	thread_pool.c \
 	timer.c \
 	timestamp.c \
 	tlq_config.c \
@@ -184,6 +185,7 @@ HEADERS_PUBLIC = \
 	progress_bar.h \
 	rmonitor_poll.h \
 	rmsummary.h \
+	round_timer.h \
 	skip_list.h \
 	stringtools.h \
 	text_array.h \

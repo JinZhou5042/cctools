@@ -1,5 +1,5 @@
 /*
-Copyright (C) 2022- The University of Notre Dame
+Copyright (C) 2026 The University of Notre Dame
 This software is distributed under the GNU General Public License.
 See the file COPYING for details.
 */
@@ -10,7 +10,6 @@ See the file COPYING for details.
 #include "debug.h"
 #include "stringtools.h"
 #include "url_encode.h"
-#include "xxmalloc.h"
 
 #include <dirent.h>
 #include <errno.h>
@@ -22,49 +21,33 @@ See the file COPYING for details.
 #include <sys/stat.h>
 #include <unistd.h>
 
-/*
-This module implements the streaming directory transfer,
-making it efficient to move large directory trees without
-multiple round trips needed for remote procedure calls.
+/* Bytes of headers that one call of walk_produce() queues at most. */
+#define WALK_CHUNK (64 * 1024)
 
-Each file, directory, or symlink is represented by a single
-header line giving the name, length, and mode of the entry.
-Files and symlinks are followed by the raw contents of the file
-or link, respectively, while directories are followed by more
-lines containing the contents of the directory, until an "end"
-is received.
+/* A directory of a walk, identified by device and inode: one being sent, open while its entries are queued, or one that
+ * contains the requested item, which is never opened. A link that leads to one of them is sent as a link instead of
+ * being followed, which would send the tree again without end. */
+struct walk_frame {
+	DIR *dir;		   /* The open directory, or NULL for a directory that contains the requested item. */
+	char *path;		   /* Its full path, or NULL for a directory that contains the requested item. */
+	dev_t device;		   /* Device of the directory. */
+	ino_t inode;		   /* Inode of the directory. */
+	struct walk_frame *parent; /* The directory that contains it, or NULL at the top of its list. */
+};
 
-For example, the following directory tree:
+/* The walk of a directory being sent, which queues its next entries each time it reaches the head of the writer. */
+struct walk {
+	struct walk_frame *top;	  /* The innermost directory being walked, or NULL when the walk is done. */
+	struct walk_frame *above; /* The directories that contain the requested item, the innermost first. */
+	size_t queued;		  /* Bytes of headers queued by the current call. */
+	char *name;		  /* Name of the requested directory, for its log line, or NULL before it is queued. */
+	int64_t entries;	  /* Entries queued inside the requested directory. */
+	int64_t bytes;		  /* Bytes of files and symlinks queued inside it. */
+};
 
-- mydir
--- 1.txt
--- 2.txt
--- mysubdir
---- a.txt
---- b.txt
--- z.jpb
-
-Is represented as follows:
-
-dir mydir
-file 1.txt 35291 0600
-  (35291 bytes of 1.txt)
-file 2.txt 502 0666
-  (502 bytes of 2.txt)
-dir mysubdir
-file a.txt 321 0600
-  (321 bytes of a.txt)
-file b.txt 456 0600
-  (456 bytes of a.txt)
-end
-file z.jpg 40001 0644
-  (40001 bytes of z.jpg)
-end
-
-*/
-
-/* Send one header line of the protocol, and log it as a message. */
-__attribute__((format(printf, 3, 4))) static void send_line(struct link *lnk, time_t stoptime, const char *fmt, ...)
+/* Queue a header line, counting its bytes in the walk. The log gets the header of the requested item and, for a
+ * directory, one line when it ends, as a receive logs, not a line per entry. */
+__attribute__((format(printf, 3, 4))) static int queue_line(struct link_writer *lw, struct walk *w, const char *fmt, ...)
 {
 	char line[2 * VINE_LINE_MAX];
 	va_list va;
@@ -72,160 +55,314 @@ __attribute__((format(printf, 3, 4))) static void send_line(struct link *lnk, ti
 	int length = vsnprintf(line, sizeof(line), fmt, va);
 	va_end(va);
 	if (length < 0 || (size_t)length >= sizeof(line)) {
-		return;
+		return 0;
 	}
-	debug(D_VINE, "tx: %s", line);
-	link_write(lnk, line, length, stoptime);
+	if (!w || !w->name) {
+		debug(D_VINE, "tx: %s", line);
+	}
+	if (w) {
+		w->queued += length;
+	}
+	return link_writer_push(lw, line, length);
 }
 
-/* A directory being sent, or one that contains the requested item, identified by device and inode, with the directory
- * that contains it. A link that leads to one of them is sent as a link instead of being followed, which would send the
- * tree again without end. */
-struct sent_directory {
-	dev_t device;
-	ino_t inode;
-	const struct sent_directory *parent;
-};
-
-/*
-Send one item. Links are followed and sent as what they lead to, except a link to a directory being sent or to one
-that contains the requested item, which is sent as a link. Inside a directory, a FIFO, a socket, or a device has no
-data to send and is skipped. Any other item that cannot be read is sent as "error", which fails the transfer.
-ancestors holds the directories around the item, the innermost first, and nested is zero for the requested item.
-*/
-
-static int put_internal(struct link *lnk, const char *full_name, const char *relative_name, vine_transfer_mode_t xfer_mode, time_t stoptime, const struct sent_directory *ancestors, int nested)
+static void walk_pop(struct walk *w)
 {
-	struct stat info;
-	int64_t actual, length;
-	int mode;
+	struct walk_frame *f = w->top;
+	w->top = f->parent;
+	closedir(f->dir);
+	free(f->path);
+	free(f);
+}
 
-	/* URL encode filename to handle spaces and unprintable characters. */
-	char relative_name_encoded[VINE_LINE_MAX];
-	url_encode(relative_name, relative_name_encoded, sizeof(relative_name_encoded));
-
-	/* Links are followed and sent as what they point to. A link that cannot be followed, such as one whose target
-	 * does not exist, is sent as a link. */
-	if (stat(full_name, &info) != 0 && lstat(full_name, &info) != 0) {
-		goto access_failure;
+static void walk_delete(void *arg)
+{
+	struct walk *w = arg;
+	while (w->top) {
+		walk_pop(w);
 	}
+	while (w->above) {
+		struct walk_frame *f = w->above;
+		w->above = f->parent;
+		free(f);
+	}
+	free(w->name);
+	free(w);
+}
 
-	if (S_ISDIR(info.st_mode)) {
-		for (const struct sent_directory *a = ancestors; a; a = a->parent) {
-			if (a->device == info.st_dev && a->inode == info.st_ino) {
-				/* A link to a directory being sent or containing the item. A loop without a link, such as a bind
-				 * mount, cannot be sent. */
-				if (lstat(full_name, &info) != 0) {
-					goto access_failure;
-				}
-				if (!S_ISLNK(info.st_mode)) {
-					errno = ELOOP;
-					goto access_failure;
-				}
-				break;
-			}
+/* Check whether a directory is being sent or contains the requested item. */
+static int walk_holds(struct walk *w, const struct stat *info)
+{
+	for (const struct walk_frame *f = w->top; f; f = f->parent) {
+		if (f->device == info->st_dev && f->inode == info->st_ino) {
+			return 1;
 		}
 	}
-
-	/* Send only the normal mode bits. */
-	mode = info.st_mode & 0777;
-
-	if (S_ISREG(info.st_mode)) {
-		int fd = open(full_name, O_RDONLY, 0);
-		if (fd >= 0) {
-			length = info.st_size;
-			send_line(lnk, stoptime, "file %s %" PRId64 " 0%o %lld\n", relative_name_encoded, length, mode, (long long)info.st_mtime);
-			actual = link_stream_from_fd(lnk, fd, length, stoptime);
-			close(fd);
-			if (actual != length)
-				goto send_failure;
-		} else {
-			goto access_failure;
+	for (const struct walk_frame *f = w->above; f; f = f->parent) {
+		if (f->device == info->st_dev && f->inode == info->st_ino) {
+			return 1;
 		}
-	} else if (xfer_mode == VINE_TRANSFER_MODE_FILE_ONLY) {
-		/*
-		The caller only wants a file, but full_name is something else.
-		Choose a suitable error number to return in the error message.
-		*/
-		if (S_ISDIR(info.st_mode)) {
-			errno = EISDIR;
-		} else {
-			errno = EINVAL;
-		}
-		goto access_failure;
-	} else if (S_ISDIR(info.st_mode)) {
-		DIR *dir = opendir(full_name);
-		if (!dir)
-			goto access_failure;
-
-		send_line(lnk, stoptime, "dir %s %o %lld\n", relative_name_encoded, mode, (long long)info.st_mtime);
-
-		struct sent_directory sent = {info.st_dev, info.st_ino, ancestors};
-		struct dirent *dent;
-		while ((dent = readdir(dir))) {
-			if (!strcmp(dent->d_name, ".") || !strcmp(dent->d_name, ".."))
-				continue;
-			char *sub_full_name = string_format("%s/%s", full_name, dent->d_name);
-			int sub_result = put_internal(lnk, sub_full_name, dent->d_name, xfer_mode, stoptime, &sent, 1);
-			free(sub_full_name);
-
-			// Bail out of transfer if we cannot send any more
-			if (!sub_result)
-				break;
-		}
-		closedir(dir);
-		send_line(lnk, stoptime, "end\n");
-
-	} else if (S_ISLNK(info.st_mode)) {
-		char link_target[VINE_LINE_MAX];
-		int result = readlink(full_name, link_target, sizeof(link_target));
-		if (result > 0) {
-			send_line(lnk, stoptime, "symlink %s %d\n", relative_name_encoded, result);
-			link_write(lnk, link_target, result, stoptime);
-		} else {
-			goto access_failure;
-		}
-	} else if (nested) {
-		debug(D_VINE, "not sending %s: a FIFO, socket, or device holds no data", full_name);
-	} else {
-		errno = EINVAL;
-		goto access_failure;
 	}
-
-	return 1;
-
-access_failure:
-	// An error here is not a failure from our perspective, keep going.
-	send_line(lnk, stoptime, "error %s %d\n", relative_name_encoded, errno);
-	return 1;
-
-send_failure:
-	debug(D_VINE, "Sending back output file - %s failed: bytes to send = %" PRId64 " and bytes actually sent = %" PRId64 ".", full_name, length, actual);
 	return 0;
 }
 
-int vine_transfer_put_path(struct link *lnk, const char *full_name, const char *relative_name, vine_transfer_mode_t xfer_mode, time_t stoptime)
+/* Record the directories that contain the item at path, from the root down, so the innermost ends first in the list.
+ * Return zero if memory is exhausted. */
+static int walk_find_above(struct walk *w, const char *path)
 {
-	/* The directories that contain the item, from the root down. */
-	struct sent_directory *above = NULL;
-	char *prefix = xxstrdup(full_name);
+	char *prefix = strdup(path);
+	if (!prefix) {
+		return 0;
+	}
 	for (char *slash = strchr(prefix, '/'); slash; slash = strchr(slash + 1, '/')) {
 		char kept = slash[1];
 		slash[1] = 0;
 		struct stat info;
-		if (stat(prefix, &info) == 0) {
-			struct sent_directory *directory = xxmalloc(sizeof(*directory));
-			*directory = (struct sent_directory){info.st_dev, info.st_ino, above};
-			above = directory;
-		}
+		int found = stat(prefix, &info) == 0;
 		slash[1] = kept;
+		if (found) {
+			struct walk_frame *f = calloc(1, sizeof(*f));
+			if (!f) {
+				free(prefix);
+				return 0;
+			}
+			f->device = info.st_dev;
+			f->inode = info.st_ino;
+			f->parent = w->above;
+			w->above = f;
+		}
 	}
 	free(prefix);
-	int r = put_internal(lnk, full_name, relative_name, xfer_mode, stoptime, above, 0);
-	while (above) {
-		struct sent_directory *parent = (struct sent_directory *)above->parent;
-		free(above);
-		above = parent;
+	return 1;
+}
+
+/* Queue a symbolic link as a link, with its target. Return zero if the writer refused it, or -1 if the link cannot be
+ * read, with errno set and nothing queued. */
+static int queue_link(struct link_writer *lw, struct walk *w, const char *path, const char *encoded)
+{
+	char target[VINE_LINE_MAX];
+	int length = readlink(path, target, sizeof(target));
+	if (length <= 0) {
+		if (length == 0) {
+			errno = EINVAL;
+		}
+		return -1;
 	}
-	return r;
+	w->bytes += length;
+	return queue_line(lw, w, "symlink %s %d\n", encoded, length) && link_writer_push(lw, target, length);
+}
+
+/* Queue an open file or directory, taking its descriptor. A directory becomes the innermost frame of the walk, and its
+ * entries follow in later calls. Return 2 for a file, whose contents fill the writer's next chunks, 1 for a directory,
+ * zero if the writer refused it, or -1 if the directory cannot be read, with errno set and nothing queued. */
+static int queue_open_item(struct link_writer *lw, struct walk *w, int fd, const struct stat *info, const char *path, const char *encoded)
+{
+	/* Send only the normal mode bits. */
+	int mode = info->st_mode & 0777;
+
+	if (S_ISREG(info->st_mode)) {
+		int64_t length = info->st_size;
+		if (!queue_line(lw, w, "file %s %" PRId64 " 0%o %lld\n", encoded, length, mode, (long long)info->st_mtime)) {
+			close(fd);
+			return 0;
+		}
+		w->bytes += length;
+		return link_writer_push_fd(lw, fd, 0, length) ? 2 : 0;
+	}
+
+	DIR *dir = fdopendir(fd);
+	if (!dir) {
+		int saved = errno;
+		close(fd);
+		errno = saved;
+		return -1;
+	}
+	struct walk_frame *f = malloc(sizeof(*f));
+	char *copy = strdup(path);
+	if (!f || !copy) {
+		free(f);
+		free(copy);
+		closedir(dir);
+		return 0;
+	}
+	*f = (struct walk_frame){dir, copy, info->st_dev, info->st_ino, w->top};
+	w->top = f;
+	return queue_line(lw, w, "dir %s %o %lld\n", encoded, mode, (long long)info->st_mtime);
+}
+
+/*
+Queue one entry of a directory. Links are followed and sent as what they lead to, except a link that cannot be followed,
+such as one whose target does not exist, and a link to a directory being sent or to one that contains the requested
+item, which are sent as links. A FIFO, a socket, or a device has no data to send and is skipped. Any other entry that
+cannot be read is sent as "error", which fails the transfer: the receiver cannot hold the item as it is. Return 2 for a
+file, 1 for any other entry, or zero if the writer refused it.
+*/
+static int queue_entry(struct link_writer *lw, struct walk *w, const char *path, const char *name)
+{
+	/* URL encode the name to handle spaces and unprintable characters. */
+	char encoded[VINE_LINE_MAX];
+	url_encode(name, encoded, sizeof(encoded));
+
+	struct stat info;
+	int fd = -1;
+	int result;
+	w->entries++;
+	if (stat(path, &info) != 0 && lstat(path, &info) != 0) {
+		goto failure;
+	}
+	if (S_ISDIR(info.st_mode) && walk_holds(w, &info)) {
+		/* A link to a directory being sent or containing the item. A loop without a link, such as a bind mount, cannot
+		 * be sent. */
+		if (lstat(path, &info) != 0) {
+			goto failure;
+		}
+		if (!S_ISLNK(info.st_mode)) {
+			errno = ELOOP;
+			goto failure;
+		}
+	}
+	if (S_ISLNK(info.st_mode)) {
+		result = queue_link(lw, w, path, encoded);
+		if (result >= 0) {
+			return result;
+		}
+		goto failure;
+	}
+	if (!S_ISREG(info.st_mode) && !S_ISDIR(info.st_mode)) {
+		debug(D_VINE, "not sending %s: a FIFO, socket, or device holds no data", path);
+		return 1;
+	}
+	fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+	if (fd < 0 || fstat(fd, &info) != 0) {
+		goto failure;
+	}
+	result = queue_open_item(lw, w, fd, &info, path, encoded);
+	if (result >= 0) {
+		return result;
+	}
+	fd = -1;
+
+failure:
+	if (fd >= 0) {
+		int saved = errno;
+		close(fd);
+		errno = saved;
+	}
+	int errnum = errno;
+	debug(D_VINE, "cannot send %s: %s", path, strerror(errnum));
+	return queue_line(lw, w, "error %s %d\n", encoded, errnum);
+}
+
+/* Queue the next entries of a walk, up to a file or WALK_CHUNK bytes of headers. Return one while entries remain, zero
+ * when the walk is done, or -1 if the writer refused an entry. */
+static int walk_produce(struct link_writer *lw, void *arg)
+{
+	struct walk *w = arg;
+	w->queued = 0;
+
+	while (w->top && w->queued < WALK_CHUNK) {
+		struct dirent *dent = readdir(w->top->dir);
+		if (!dent) {
+			walk_pop(w);
+			if (!queue_line(lw, w, "end\n")) {
+				return -1;
+			}
+			if (!w->top) {
+				debug(D_VINE, "tx: sent directory %s: %" PRId64 " entries, %" PRId64 " bytes", w->name, w->entries, w->bytes);
+			}
+			continue;
+		}
+		if (!strcmp(dent->d_name, ".") || !strcmp(dent->d_name, "..")) {
+			continue;
+		}
+		char *sub_path = string_format("%s/%s", w->top->path, dent->d_name);
+		int result = queue_entry(lw, w, sub_path, dent->d_name);
+		free(sub_path);
+		if (!result) {
+			return -1;
+		}
+		/* One open file at a time. */
+		if (result == 2) {
+			break;
+		}
+	}
+	return w->top ? 1 : 0;
+}
+
+int vine_transfer_queue_item(struct link_writer *lw, const char *path, const char *name, vine_transfer_mode_t mode)
+{
+	struct stat info;
+	int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+	if (fd < 0 || fstat(fd, &info) != 0) {
+		goto failure;
+	}
+	if (!S_ISREG(info.st_mode) && (mode == VINE_TRANSFER_MODE_FILE_ONLY || !S_ISDIR(info.st_mode))) {
+		/* Choose a suitable error number for what the receiver cannot take. */
+		errno = S_ISDIR(info.st_mode) ? EISDIR : EINVAL;
+		goto failure;
+	}
+
+	struct walk *w = calloc(1, sizeof(*w));
+	if (!w) {
+		close(fd);
+		return -1;
+	}
+
+	char encoded[VINE_LINE_MAX];
+	url_encode(name, encoded, sizeof(encoded));
+	int result;
+	if (!S_ISDIR(info.st_mode)) {
+		result = queue_open_item(lw, w, fd, &info, path, encoded);
+	} else if (!walk_find_above(w, path)) {
+		close(fd);
+		result = 0;
+	} else if (walk_holds(w, &info)) {
+		/* A link to a directory that contains the item is sent as a link. A loop without a link cannot be sent. */
+		close(fd);
+		struct stat link_info;
+		if (lstat(path, &link_info) != 0) {
+			result = -1;
+		} else if (!S_ISLNK(link_info.st_mode)) {
+			errno = ELOOP;
+			result = -1;
+		} else {
+			result = queue_link(lw, w, path, encoded);
+		}
+	} else {
+		result = queue_open_item(lw, w, fd, &info, path, encoded);
+	}
+	if (result < 0) {
+		int saved = errno;
+		walk_delete(w);
+		return saved;
+	}
+	if (!result) {
+		walk_delete(w);
+		return -1;
+	}
+	if (!w->top) {
+		walk_delete(w);
+		return 0;
+	}
+	w->bytes = 0;
+	w->name = strdup(name);
+	if (!w->name) {
+		walk_delete(w);
+		return -1;
+	}
+	return link_writer_push_producer(lw, walk_produce, walk_delete, w) ? 0 : -1;
+
+failure:;
+	int saved = errno;
+	if (fd >= 0) {
+		close(fd);
+	}
+	return saved;
+}
+
+int vine_transfer_queue_error(struct link_writer *lw, const char *name, int errnum)
+{
+	char encoded[VINE_LINE_MAX];
+	url_encode(name, encoded, sizeof(encoded));
+	return queue_line(lw, NULL, "error %s %d\n", encoded, errnum);
 }

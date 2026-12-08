@@ -4,17 +4,26 @@ This software is distributed under the GNU General Public License.
 See the file COPYING for details.
 */
 
+/* Send and receive cached files and directories using the Worker transfer protocol. */
+
 #ifndef VINE_TRANSFER_H
 #define VINE_TRANSFER_H
 
 #include "vine_cache.h"
 #include "vine_transfer_receive.h"
-#include "vine_transfer_send.h"
 #include "link.h"
+#include "link_writer.h"
+#include "vine_transfer_send.h"
 
-/* Send any cached file/dir along the connection to a remote party. */
+/* These prefixes identify sources handled by the native transfer protocols. */
+#define VINE_TRANSFER_MANAGER_PREFIX "manager://"
+#define VINE_TRANSFER_WORKER_PREFIX "worker://"
+#define VINE_TRANSFER_WORKER_IP_PREFIX "workerip://"
 
-int vine_transfer_put_any( struct link *lnk, struct vine_cache *cache, const char *filename, vine_transfer_mode_t mode, time_t stoptime );
+/* Queue a cached file or directory to be sent, or the error of one that cannot be sent. A directory is walked as the
+ * writer writes it. Return 0 if the writer refused it. */
+
+int vine_transfer_put_any(struct link_writer *lw, struct vine_cache *cache, const char *filename, vine_transfer_mode_t mode);
 
 /* Request an item by name, and then receive it in the same way as vine_transfer_get_any. */
 

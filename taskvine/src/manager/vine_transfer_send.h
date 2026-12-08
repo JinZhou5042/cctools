@@ -1,5 +1,5 @@
 /*
-Copyright (C) 2022- The University of Notre Dame
+Copyright (C) 2026 The University of Notre Dame
 This software is distributed under the GNU General Public License.
 See the file COPYING for details.
 */
@@ -8,14 +8,12 @@ See the file COPYING for details.
 #define VINE_TRANSFER_SEND_H
 
 /*
-The sending half of the streaming transfer protocol (file, dir, symlink, end, error), shared by the Worker, which sends
-cached files to peers and to the Manager, and by the Manager data service, which sends vault entries to Workers. The
-receiving half is in vine_transfer_receive.h.
+The sending half of the transfer protocol (file, dir, symlink, end, error), shared by every sender of files and
+directories, so its rules live in one place. An item is queued to a link writer, and a directory is walked as the
+writer reaches it, one open file at a time.
 */
 
-#include "link.h"
-
-#include <time.h>
+#include "link_writer.h"
 
 /* What a receiver accepts. */
 typedef enum {
@@ -23,8 +21,12 @@ typedef enum {
 	VINE_TRANSFER_MODE_FILE_ONLY, /* Only a file: any other item is sent as an error. */
 } vine_transfer_mode_t;
 
-/* Send the item at full_name under relative_name. An item that cannot be read is sent as "error", which fails its
-receiver. Return zero if the link failed while a file was sent, else one. */
-int vine_transfer_put_path(struct link *lnk, const char *full_name, const char *relative_name, vine_transfer_mode_t xfer_mode, time_t stoptime);
+/* Queue the item at path, sent under name. The item itself is opened now, so a caller learns at once that it cannot be
+ * sent. Return zero once it is queued, an errno for an item that cannot be sent, of which nothing was queued, or -1 if
+ * the writer refused it. */
+int vine_transfer_queue_item(struct link_writer *lw, const char *path, const char *name, vine_transfer_mode_t mode);
+
+/* Queue the error of an item that cannot be sent, which fails its receiver. Return zero if the writer refused it. */
+int vine_transfer_queue_error(struct link_writer *lw, const char *name, int errnum);
 
 #endif

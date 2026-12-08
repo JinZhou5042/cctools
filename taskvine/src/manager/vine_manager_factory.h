@@ -11,6 +11,8 @@ See the file COPYING for details.
 #include "vine_worker_info.h"
 #include "vine_factory_info.h"
 
+#include "list.h"
+
 #include <time.h>
 
 /*

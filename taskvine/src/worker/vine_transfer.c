@@ -9,10 +9,13 @@ See the file COPYING for details.
 #include "vine_worker.h"
 
 #include "debug.h"
+#include "host_disk_info.h"
 #include "link.h"
 #include "macros.h"
 #include "path.h"
 #include "stringtools.h"
+#include "trash.h"
+#include "unlink_recursive.h"
 #include "url_encode.h"
 #include "xxmalloc.h"
 
@@ -24,44 +27,83 @@ See the file COPYING for details.
 #include <sys/stat.h>
 #include <unistd.h>
 
-/* Temporary hacks to access global values. */
-
-__attribute__((format(printf, 2, 3))) void send_message(struct link *l, const char *fmt, ...);
-int flush_async_messages(struct link *l, time_t stoptime);
-
-/* The streaming transfer protocol is described in vine_transfer_send.c. */
-
 /*
-Send a cached object of any type down the wire.
+This module implements the streaming directory transfer,
+making it efficient to move large directory trees without
+multiple round trips needed for remote procedure calls.
+
+Each file, directory, or symlink is represented by a single
+header line giving the name, length, and mode of the entry.
+Files and symlinks are followed by the raw contents of the file
+or link, respectively, while directories are followed by more
+lines containing the contents of the directory, until an "end"
+is received.
+
+For example, the following directory tree:
+
+- mydir
+-- 1.txt
+-- 2.txt
+-- mysubdir
+--- a.txt
+--- b.txt
+-- z.jpb
+
+Is represented as follows:
+
+dir mydir
+file 1.txt 35291 0600
+  (35291 bytes of 1.txt)
+file 2.txt 502 0666
+  (502 bytes of 2.txt)
+dir mysubdir
+file a.txt 321 0600
+  (321 bytes of a.txt)
+file b.txt 456 0600
+  (456 bytes of a.txt)
+end
+file z.jpg 40001 0644
+  (40001 bytes of z.jpg)
+end
+
 */
 
-int vine_transfer_put_any(struct link *lnk, struct vine_cache *cache, const char *filename, vine_transfer_mode_t xfer_mode, time_t stoptime)
-{
-	/* The protocol writes to the link directly, so the messages queued for it go first. */
-	if (!flush_async_messages(lnk, stoptime)) {
-		return 0;
-	}
+/*
+Queue a cached object of any type to be sent. Return zero if the writer refused it.
+*/
 
+int vine_transfer_put_any(struct link_writer *lw, struct vine_cache *cache, const char *filename, vine_transfer_mode_t xfer_mode)
+{
 	char *cached_path = vine_cache_data_path(cache, filename);
-	int r;
+	int result;
 
 	if (path_within_dir(cached_path, workspace->cache_dir)) {
-		r = vine_transfer_put_path(lnk, cached_path, path_basename(filename), xfer_mode, stoptime);
+		result = vine_transfer_queue_item(lw, cached_path, path_basename(filename), xfer_mode);
 	} else {
-		/* Same reply as an unreadable file in vine_transfer_put_path(). */
 		debug(D_VINE, "refusing to send %s: not within %s", cached_path, workspace->cache_dir);
-		char filename_encoded[VINE_LINE_MAX];
-		url_encode(path_basename(filename), filename_encoded, sizeof(filename_encoded));
-		send_message(lnk, "error %s %d\n", filename_encoded, EACCES);
-		r = 1;
+		result = EACCES;
+	}
+	if (result > 0) {
+		result = vine_transfer_queue_error(lw, path_basename(filename), result) ? 0 : -1;
 	}
 
 	free(cached_path);
-	return r;
+	return result == 0;
 }
 
 int vine_transfer_request_any(struct link *lnk, const char *request_path, const char *dirname, int64_t *totalsize, int *mode, int *mtime, int timeout, char **error_message)
 {
-	send_message(lnk, "get %s\n", request_path);
+	debug(D_VINE, "tx: get %s", request_path);
+	struct link_writer *lw = link_writer_create(lnk);
+	if (!lw) {
+		return 0;
+	}
+	char *request = string_format("get %s\n", request_path);
+	int sent = link_writer_push(lw, request, strlen(request)) && link_writer_send_sync(lw, timestamp_monotonic() + timeout * 1000000LL, 0);
+	free(request);
+	link_writer_delete(lw);
+	if (!sent) {
+		return 0;
+	}
 	return vine_transfer_get_any(lnk, dirname, totalsize, mode, mtime, timeout, error_message);
 }

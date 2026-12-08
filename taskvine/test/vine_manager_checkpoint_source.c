@@ -99,8 +99,7 @@ static void stop_worker(pid_t pid)
 /* Finish a recorded transfer as a success, as a cache-update from its destination does. */
 static void finish_transfer(char *id)
 {
-	vine_current_transfers_set_success(m, id);
-	vine_current_transfers_remove(m, id);
+	vine_current_transfers_remove_success(m, id);
 	free(id);
 }
 

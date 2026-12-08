@@ -13,6 +13,8 @@ This module is private to the manager and should not be invoked by the end user.
 */
 
 #include "taskvine.h"
+#include "budget.h"
+#include "round_timer.h"
 #include <limits.h>
 
 /*
@@ -86,21 +88,27 @@ struct vine_manager {
 	int   priority;      /* Priority of this manager relative to other managers with the same name. */
 	char *catalog_hosts; /* List of catalogs to which this manager reports. */
 	struct vine_manager_catalog *catalog; /* Thread that sends catalog updates and factory queries, once one is sent. */
-	char *owner;         /* Name of the user running the manager, looked up once when first needed. */
+	char *owner;         /* Name of the user running the manager, looked up once. */
 	char *manager_preferred_connection; /* Recommended method for connecting to this manager.  @ref vine_set_manager_preferred_connection */
 	char  workingdir[PATH_MAX];         /* Current working dir, for reporting to the catalog server. */
 	char *uuid;          /* Unique identifier of manager when reported to catalog. */
 	struct hash_table *properties;   /* Set of additional properties to report to catalog server. */
 
+	struct vine_manager_data_service *ds; /* Own the data listener and bidirectional transfer executors. */
 	struct link *manager_link;       /* Listening TCP connection for accepting new workers. */
-	struct link_poll_set *poll_set;  /* Links that a step waits on: the manager link, every worker in worker_table (with its worker as data), and departing links. */
-	struct vine_manager_data_service *ds; /* The data port, the vault of checkpoints, and the executors that move their data. */
+	struct link_poll_set *poll_set;  /* Links that a step waits on: the manager link, the data service, the wake pipe, every worker in worker_table (with its worker as data), and departing links. */
 	struct list *sending_workers;	 /* Workers whose output queue holds data or failed. */
 	int send_holds;                  /* Nesting depth of vine_manager_send_hold(). While positive, sends only queue. */
 	struct list *send_held_workers;  /* Workers given data while sends were held, written once at the outermost release. */
 	int connections_waiting;         /* The manager link was readable at the last poll. */
 	struct list *departing_links;	 /* Removed workers' links whose sealed queues still hold a final message. */
-	timestamp_t step_deadline;       /* When the work of the current step of vine_wait() stops, a time of timestamp_monotonic(). */
+	struct budget round;             /* Time for the work of one step of vine_wait(), started after its poll. */
+	struct round_timer round_timer;  /* The parts of the current step of vine_wait(), see vine_manager_round_step(). */
+	int round_running;               /* A step is being timed: its poll ended and its next poll has not begun. */
+	struct round_window round_summary; /* Steps since the last round summary in the debug log. */
+	struct link *wake_link;          /* Read end of the pipe that vine_wake() writes to from other threads. */
+	int wake_fd;                     /* Write end of that pipe. */
+	int woken;                       /* A wake arrived during the current vine_wait(), which then returns. */
 
 	/* Security configuration */
 
@@ -199,8 +207,9 @@ struct vine_manager {
 	timestamp_t time_last_wait;
 	timestamp_t time_last_log_stats;
 	timestamp_t time_last_large_tasks_check;
-	timestamp_t time_last_ready_tasks_check; /* When the ready tasks were last checked while no worker had room. */
+	timestamp_t time_last_ready_tasks_check;
 	timestamp_t time_last_worker_checks; /* When keepalives, slow and drained workers, and blocks were last checked. */
+	timestamp_t time_last_compaction;    /* When the tables were last compacted, see compact_tables(). */
 	timestamp_t time_unexplained_worker_losses[2]; /* The two most recent unexpected losses of workers that held tasks
 							  that had never lost a worker, newest first, or zero. See cleanup_worker(). */
 	timestamp_t link_poll_end;
@@ -244,6 +253,9 @@ struct vine_manager {
 
 	/* Various performance knobs that can be tuned. */
 	int short_timeout;            /* Timeout in seconds to send/recv a brief message from worker */
+	int response_timeout;         /* Response time X in seconds of a worker that declared none, or zero: see "Timeouts". */
+	int manager_response_timeout; /* The manager's own response time X_M in seconds, which workers with a probe link judge it by, or zero: see "Probe link". */
+	int queue_stall_timeout;      /* Seconds a control queue of a worker judged by its probe link may take no data, or zero for T + VINE_QUEUE_STALL_SLACK. */
 	int long_timeout;             /* Timeout if in the middle of an incomplete message. */
 	int minimum_transfer_timeout; /* Minimum number of seconds to allow for a manager<-> worker file transfer. */
 	int transfer_outlier_factor;  /* Factor to consider a given transfer time to be an outlier justifying cancellation. */
@@ -251,9 +263,6 @@ struct vine_manager {
 	int process_pending_check;    /* Enables check for waiting processes in main loop via @ref process_pending */
 	int keepalive_interval;	      /* Time between keepalive request transmissions. Negative: the default, see "Timeouts". */
 	int keepalive_timeout;	      /* Keepalive response must be received within this time, otherwise worker disconnected. Negative: the default. */
-	int response_timeout;         /* Response time X in seconds of a worker that declared none, or zero: see "Timeouts". */
-	int manager_response_timeout; /* The manager's own response time X_M in seconds, which workers with a probe link judge it by, or zero: see "Probe link". */
-	int queue_stall_timeout;      /* Seconds a control queue of a worker judged by its probe link may take no data, or zero for T + VINE_QUEUE_STALL_SLACK. */
 	int hungry_minimum;           /* Minimum number of waiting tasks to consider queue not hungry. */
 	int hungry_minimum_factor;    /* queue is hungry if number of waiting tasks is less than hungry_minimum_factor * number of connected workers. */
 	int wait_for_workers;         /* Wait for these many workers to connect before dispatching tasks at start of execution. */
@@ -318,7 +327,7 @@ be called on the manager object by other elements of the manager process.
 struct vine_file *vine_manager_declare_file(struct vine_manager *m, struct vine_file *f);
 struct vine_file *vine_manager_lookup_file(struct vine_manager *q, const char *cached_name);
 
-/* Send a printf-style message to a remote worker. */
+/* Queue a printf-style message for a remote worker. Return its length, or -1 if the worker's link has failed. */
 #ifndef SWIG
 __attribute__ (( format(printf,3,4) ))
 #endif
@@ -327,24 +336,24 @@ int vine_manager_send( struct vine_manager *q, struct vine_worker_info *w, const
 /* Queue bytes for a remote worker. Return 0, or -1 if the worker's link has failed. */
 int vine_manager_send_data(struct vine_manager *q, struct vine_worker_info *w, const char *data, size_t length);
 
-/* Queue a byte range of a local file for a remote worker, read when it reaches the head of the queue. Return 0, or -1
- * if the worker's link has failed. */
-int vine_manager_send_file(struct vine_manager *q, struct vine_worker_info *w, const char *path, int64_t offset, int64_t length);
-
-/* Queue a reference to shared data for a remote worker, so data that many workers are sent is held once. Return 0, or
- * -1 if the worker's link has failed. */
-struct link_writer_shared;
-int vine_manager_send_shared(struct vine_manager *q, struct vine_worker_info *w, struct link_writer_shared *s);
-
 /* Only queue sends until the matching vine_manager_send_release(), so the messages of one operation leave in one write
  * per worker. Holds nest, and the outermost release writes each worker given data once. */
 void vine_manager_send_hold(struct vine_manager *q);
 void vine_manager_send_release(struct vine_manager *q);
 
+/* Queue a byte range of a local file for a remote worker, read when it reaches the head of the queue. Return 0, or -1
+ * if the worker's link has failed. */
+int vine_manager_send_file(struct vine_manager *q, struct vine_worker_info *w, const char *path, int64_t offset, int64_t length);
+
+/* Queue a reference to shared data for a remote worker, so data sent to many workers is held once. Return 0, or -1 if
+ * the worker's link has failed. */
+struct link_writer_shared;
+int vine_manager_send_shared(struct vine_manager *q, struct vine_worker_info *w, struct link_writer_shared *s);
+
 /* Handle an info message from a worker, also one that arrives on its probe link. */
 vine_msg_code_t vine_manager_handle_info(struct vine_manager *q, struct vine_worker_info *w, char *line);
 
-/* Receive a line-oriented message from a remote worker. */
+/* Receive a line-oriented message from a remote worker, after writing everything queued for it. */
 vine_msg_code_t vine_manager_recv( struct vine_manager *q, struct vine_worker_info *w, char *line, int length );
 
 /* Compute the expected wait time for a transfer of length bytes. */
@@ -396,6 +405,7 @@ int vine_manager_limits_sends(struct vine_manager *q, struct vine_file *f);
 
 /* Check if an input that a worker does not hold can be fetched now, whatever the worker. */
 int vine_manager_transfer_source_available(struct vine_manager *q, struct vine_file *f);
+
 
 /* Delete a file from a worker. */
 int delete_worker_file(struct vine_manager *q, struct vine_worker_info *w, const char *filename, vine_cache_level_t cache_level, vine_cache_level_t delete_upto_level);

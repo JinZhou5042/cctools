@@ -16,8 +16,8 @@ See the file COPYING for details.
 /* Size of a file chunk, of merged small pushes, and of a gathered write. */
 #define LINK_WRITER_CHUNK (64 * 1024)
 
-/* Data that queues hold by reference, in memory, in a file, or both. Data in both keeps its bytes in memory only while
- * entries write them in place, as an SSL retry requires. */
+/* Data that queues hold by reference, in memory, in a file, or both. Data in both keeps its bytes in memory only
+ *  * while entries write them in place, as an SSL retry requires. */
 struct link_writer_shared {
 	int refs;      /* References of the creator and of the queue entries that hold the data. */
 	int writers;   /* Queue entries that write the bytes in memory in place. */
@@ -27,38 +27,46 @@ struct link_writer_shared {
 };
 
 typedef enum {
-	ENTRY_DATA,   /* Bytes copied into the entry. */
-	ENTRY_FILE,   /* A byte range of a file, opened when it reaches the head. */
-	ENTRY_SHARED, /* A reference to shared data, written in place from memory or read like a file range. */
+	ENTRY_DATA,	/* Bytes copied into the entry. */
+	ENTRY_FILE,	/* A byte range of a file, given by path and opened at the head, or given open. */
+	ENTRY_SHARED,	/* A reference to shared data, written in place from memory or read like a file range. */
+	ENTRY_PRODUCER, /* A function that pushes the data ahead of the entry when it reaches the head. */
 } entry_kind_t;
 
-/* A data entry holds its bytes, a file entry its range and its current chunk, and a shared entry a reference. */
+/* A data entry holds its bytes, a file entry its range and current chunk, a shared entry a reference, and a producer
+ *  * entry its function. */
 struct link_writer_entry {
 	entry_kind_t kind;
-	char *data;			   /* Bytes to write: all of a data entry, or the current chunk of a file. */
-	size_t length;			   /* Number of bytes to write, in data or in place in shared data. */
-	size_t capacity;		   /* Bytes allocated for data. */
-	size_t offset;			   /* Bytes of data already written. */
-	char *path;			   /* File of a file entry, or NULL. */
+	char *data;		       /* Bytes to write: all of a data entry, or the current chunk of a file. */
+	size_t length;		       /* Number of bytes to write, in data or in place in shared data. */
+	size_t capacity;	       /* Bytes allocated for data. */
+	size_t offset;		       /* Bytes of data already written. */
+	char *path;		       /* File of a file entry, or NULL. */
 	struct link_writer_shared *shared; /* Shared data of a shared entry, or NULL. */
-	int fd;				   /* Descriptor of a file entry from when it reaches the head, or -1. */
-	int64_t file_offset;		   /* Offset in the file of the next chunk to read. */
-	int64_t file_left;		   /* Bytes not yet read into a chunk, or not yet made ready in shared data. */
-	int started;			   /* A write was attempted, so the bytes stay in place and take no further pushes. */
-	int writing;			   /* The entry writes shared bytes in place, counted in their writers. */
-	struct link_writer_entry *next;	   /* The entry after this one, or NULL at the tail. */
+	int fd;				  /* Descriptor of a file entry: open from the push, or from when its path reaches the head. */
+	int64_t file_offset;	       /* Offset in the file of the next chunk to read. */
+	int64_t file_left;	       /* Bytes not yet read into a chunk, or not yet made ready in shared data. */
+	link_writer_producer_t produce; /* Function of a producer entry. */
+	void (*release)(void *arg);    /* Frees the argument of a producer entry, or NULL. */
+	void *arg;		       /* Argument of a producer entry. */
+	int started;		       /* A write was attempted, so the bytes stay in place and take no further pushes. */
+	int writing;		       /* The entry writes shared bytes in place, counted in their writers. */
+	struct link_writer_entry *next; /* The entry after this one, or NULL at the tail. */
 };
 
-/* A list of entries written from the head. */
+/* A list of entries written from the head. A running producer's pushes go to the made list, then ahead of it. */
 struct link_writer {
-	struct link *link;		/* Link written to, owned by the caller. */
-	struct link_writer_entry *head; /* Next entry to write, or NULL when the writer is empty. */
-	struct link_writer_entry *tail; /* Last entry, where pushes go. */
-	timestamp_t last_progress;	/* When the writer last wrote a byte, or became non-empty. */
-	int failed;			/* A write or file read failed, so the writer drops everything. */
-	int sealed;			/* The writer refuses new data, and writes what it holds. */
-	char *spare;			/* Bytes of the last data entry written, kept for the next one, or NULL. */
-	size_t spare_capacity;		/* Bytes allocated for spare. */
+	struct link *link;		    /* Link written to, owned by the caller. */
+	struct link_writer_entry *head;	    /* Next entry to write, or NULL when the writer is empty. */
+	struct link_writer_entry *tail;	    /* Last entry, where pushes go. */
+	struct link_writer_entry *made_head; /* First entry pushed by the running producer, or NULL. */
+	struct link_writer_entry *made_tail; /* Last entry pushed by the running producer, or NULL. */
+	int producing;			    /* A producer runs, so pushes go to the made list, even into a sealed writer. */
+	timestamp_t last_progress;	    /* When the writer last wrote a byte, or became non-empty. */
+	int failed;			    /* A write, file read, or producer failed, so the writer drops everything. */
+	int sealed;			    /* The writer refuses new data, and writes what it holds. */
+	char *spare;			    /* Bytes of the last data entry written, kept for the next one, or NULL. */
+	size_t spare_capacity;		    /* Bytes allocated for spare. */
 };
 
 struct link_writer *link_writer_create(struct link *link)
@@ -81,21 +89,30 @@ static void entry_delete(struct link_writer_entry *e)
 		free(e->shared->data);
 		e->shared->data = NULL;
 	}
+	if (e->release) {
+		e->release(e->arg);
+	}
 	free(e->data);
 	free(e->path);
 	link_writer_shared_release(e->shared);
 	free(e);
 }
 
-static void drop_entries(struct link_writer *lw)
+static void delete_list(struct link_writer_entry *e)
 {
-	struct link_writer_entry *e = lw->head;
 	while (e) {
 		struct link_writer_entry *next = e->next;
 		entry_delete(e);
 		e = next;
 	}
+}
+
+static void drop_entries(struct link_writer *lw)
+{
+	delete_list(lw->head);
+	delete_list(lw->made_head);
 	lw->head = lw->tail = NULL;
+	lw->made_head = lw->made_tail = NULL;
 }
 
 void link_writer_delete(struct link_writer *lw)
@@ -127,11 +144,16 @@ static struct link_writer_entry *entry_create(entry_kind_t kind)
 
 static int accepts(struct link_writer *lw)
 {
-	return !lw->failed && !lw->sealed;
+	return !lw->failed && (!lw->sealed || lw->producing);
+}
+
+static struct link_writer_entry *last_entry(struct link_writer *lw)
+{
+	return lw->producing ? lw->made_tail : lw->tail;
 }
 
 /* Delete an entry, keeping a small data buffer as the spare for the next one, which saves allocations per batch of
- * messages. */
+ *  * messages. */
 static void entry_retire(struct link_writer *lw, struct link_writer_entry *e)
 {
 	if (!lw->spare && e->kind == ENTRY_DATA && e->data && e->capacity <= LINK_WRITER_CHUNK) {
@@ -154,6 +176,15 @@ static void take_spare(struct link_writer *lw, struct link_writer_entry *e)
 
 static void append(struct link_writer *lw, struct link_writer_entry *e)
 {
+	if (lw->producing) {
+		if (!lw->made_head) {
+			lw->made_head = e;
+		} else {
+			lw->made_tail->next = e;
+		}
+		lw->made_tail = e;
+		return;
+	}
 	if (!lw->head) {
 		lw->head = e;
 		lw->last_progress = timestamp_monotonic();
@@ -173,7 +204,7 @@ int link_writer_push(struct link_writer *lw, const char *data, size_t length)
 	}
 
 	/* Small consecutive pushes, such as the lines of a message, share an entry that no write has touched yet. */
-	struct link_writer_entry *e = lw->tail;
+	struct link_writer_entry *e = last_entry(lw);
 	if (!e || e->kind != ENTRY_DATA || e->started || e->length + length > LINK_WRITER_CHUNK) {
 		e = entry_create(ENTRY_DATA);
 		if (!e) {
@@ -228,15 +259,59 @@ int link_writer_push_file(struct link_writer *lw, const char *path, int64_t offs
 	return 1;
 }
 
+int link_writer_push_fd(struct link_writer *lw, int fd, int64_t offset, int64_t length)
+{
+	if (!accepts(lw) || length <= 0) {
+		close(fd);
+		return accepts(lw);
+	}
+
+	struct link_writer_entry *e = entry_create(ENTRY_FILE);
+	if (!e) {
+		close(fd);
+		fail(lw);
+		return 0;
+	}
+	e->fd = fd;
+	e->file_offset = offset;
+	e->file_left = length;
+	append(lw, e);
+	return 1;
+}
+
+int link_writer_push_producer(struct link_writer *lw, link_writer_producer_t produce, void (*release)(void *arg), void *arg)
+{
+	if (!accepts(lw)) {
+		if (release) {
+			release(arg);
+		}
+		return 0;
+	}
+
+	struct link_writer_entry *e = entry_create(ENTRY_PRODUCER);
+	if (!e) {
+		if (release) {
+			release(arg);
+		}
+		fail(lw);
+		return 0;
+	}
+	e->produce = produce;
+	e->release = release;
+	e->arg = arg;
+	append(lw, e);
+	return 1;
+}
+
 /* Name the file of an entry in messages. Shared data loaded meanwhile has no path, but the open file still reads. */
 static const char *entry_name(struct link_writer_entry *e)
 {
 	if (e->path) {
 		return e->path;
-	} else if (e->shared && e->shared->path) {
-		return e->shared->path;
+	} else if (e->shared) {
+		return e->shared->path ? e->shared->path : "loaded shared data";
 	}
-	return "loaded shared data";
+	return "an open file";
 }
 
 /* Return zero if the file cannot be read or ends early. */
@@ -255,6 +330,18 @@ static int read_range(int fd, const char *name, char *data, size_t length, int64
 		got += n;
 	}
 	return 1;
+}
+
+static int read_file(const char *path, char *data, size_t length, int64_t offset)
+{
+	int fd = open(path, O_RDONLY);
+	if (fd < 0) {
+		debug(D_NOTICE, "cannot open %s to send it: %s", path, strerror(errno));
+		return 0;
+	}
+	int result = read_range(fd, path, data, length, offset);
+	close(fd);
+	return result;
 }
 
 struct link_writer_shared *link_writer_shared_create(char *data, size_t length)
@@ -337,15 +424,7 @@ int link_writer_shared_load(struct link_writer_shared *s)
 	if (!data) {
 		return 0;
 	}
-	int fd = open(s->path, O_RDONLY);
-	if (fd < 0) {
-		debug(D_NOTICE, "cannot open %s to send it: %s", s->path, strerror(errno));
-		free(data);
-		return 0;
-	}
-	int loaded = read_range(fd, s->path, data, s->length, 0);
-	close(fd);
-	if (!loaded) {
+	if (!read_file(s->path, data, s->length, 0)) {
 		free(data);
 		return 0;
 	}
@@ -390,7 +469,7 @@ static int entry_open(struct link_writer_entry *e)
 }
 
 /* Make the next bytes of a file or shared entry ready to write: shared bytes in memory in place, a file in chunks.
- * Return zero if the file cannot be read or ends early. */
+ *  * Return zero if the file cannot be read or ends early. */
 static int read_chunk(struct link_writer_entry *e)
 {
 	if (e->kind == ENTRY_SHARED && e->shared->data && !e->data) {
@@ -447,13 +526,13 @@ static int entry_copy(struct link_writer_entry *e, char *data)
 }
 
 /* Copy the untouched entries at the head that fit in one chunk into one data entry, so small files between message
- * lines leave in one write. */
+ *  * lines leave in one write. A producer ends the run. */
 static int gather_head(struct link_writer *lw)
 {
 	struct link_writer_entry *end = lw->head;
 	size_t total = 0;
 	int count = 0;
-	while (end && !end->started && total + entry_size(end) <= LINK_WRITER_CHUNK) {
+	while (end && !end->started && end->kind != ENTRY_PRODUCER && total + entry_size(end) <= LINK_WRITER_CHUNK) {
 		total += entry_size(end);
 		count++;
 		end = end->next;
@@ -504,15 +583,56 @@ static void pop_head(struct link_writer *lw)
 	entry_retire(lw, e);
 }
 
+/* Run the producers at the head until the head holds data or the writer is empty. Return zero if a producer failed. */
+static int produce_head(struct link_writer *lw)
+{
+	while (lw->head && lw->head->kind == ENTRY_PRODUCER) {
+		struct link_writer_entry *p = lw->head;
+		lw->producing = 1;
+		int result = p->produce(lw, p->arg);
+		lw->producing = 0;
+
+		struct link_writer_entry *made = lw->made_head;
+		struct link_writer_entry *made_tail = lw->made_tail;
+		lw->made_head = lw->made_tail = NULL;
+		if (lw->failed) {
+			delete_list(made);
+			return 0;
+		}
+		if (result < 0 || (result > 0 && !made)) {
+			if (result > 0) {
+				debug(D_NOTICE, "a producer of a link writer reported more data but pushed none");
+			}
+			delete_list(made);
+			fail(lw);
+			return 0;
+		}
+		if (result == 0) {
+			pop_head(lw);
+		}
+		if (made) {
+			made_tail->next = lw->head;
+			if (!lw->head) {
+				lw->tail = made_tail;
+			}
+			lw->head = made;
+		}
+	}
+	return 1;
+}
+
 static int entry_done(struct link_writer_entry *e)
 {
 	return e->offset == e->length && e->file_left == 0;
 }
 
 /* Write from the head entry once. Return the bytes written, zero if there was no room or nothing to write, or -1 if
- * the writer failed. Set full when the link took less than offered. */
+ *  * the writer failed. Set full when the link took less than offered. */
 static ssize_t write_head(struct link_writer *lw, time_t stoptime, int *full)
 {
+	if (!produce_head(lw)) {
+		return -1;
+	}
 	if (!lw->head) {
 		return 0;
 	}

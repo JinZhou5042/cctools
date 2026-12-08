@@ -141,12 +141,10 @@ timestamp_t vine_current_transfers_host_load(struct vine_worker_info *w, int *se
 	return h && h->oldest ? h->oldest->start_time : 0;
 }
 
-double vine_current_transfers_host_rate(struct vine_manager *q, struct vine_worker_info *w, int *slow)
+int vine_current_transfers_host_is_slow(struct vine_manager *q, struct vine_worker_info *w)
 {
 	struct vine_transfer_host *h = w->transfer_host_load;
-	double rate = h ? h->rate : 0;
-	*slow = rate > 0 && rate * HOST_RATE_SLOW_FACTOR < q->transfer_rate_peak;
-	return rate;
+	return h && h->rate > 0 && h->rate * HOST_RATE_SLOW_FACTOR < q->transfer_rate_peak;
 }
 
 static struct vine_transfer_pair *vine_transfer_pair_create(struct vine_manager *q, struct vine_worker_info *dest_worker, struct vine_worker_info *source_worker, const char *source_url, const char *cachename, const char *id, int checkpoint)

@@ -8,19 +8,23 @@ See the file COPYING for details.
 #define LINK_WRITER_H
 
 /** @file link_writer.h
-The write queue of one link, in one direction. A process that serves many peers from one thread writes without waiting
+The write queue of one link, in one direction: every write to a link goes through its writer, and the link itself only
+connects, accepts, reads, polls, and closes. A process that serves many peers from one thread writes without waiting
 (@ref link_writer_send_async), polling for @ref LINK_WRITE while the writer is not empty, so it never stalls behind a
 peer that stops reading. A connection that serves one request writes synchronously (@ref link_writer_send_sync).
 A partly written entry stays at the head, so the stream stays intact and in order.
 <p>
 On a link where both sides send unprompted, two writers that wait for each other deadlock. The side that starts a
-synchronous exchange therefore reads and handles the peer's messages while it writes its request.
+synchronous exchange reads and handles the peer's messages while it writes its request, and the side that answers
+never waits to read while one of its pushes is partly written: it reads only what has arrived and keeps writing in
+every round. A link where only
+one side sends data, such as a transfer or a pipe to a library, may use @ref link_writer_send_sync freely.
 <p>
 Deadlines and progress are times of @ref timestamp_monotonic, so a change of the time of day moves neither.
 <p>
-An entry is copied data, a byte range of a file read in chunks at the head, or shared data that many writers hold by
-reference. Small entries that reach the head together leave in one write. A writer that fails drops everything and refuses new data, and the owner should close the
-link.
+An entry is copied data, a byte range of a file read in chunks at the head, shared data that many writers hold by
+reference, or a producer that makes its data when it reaches the head. Small entries that reach the head together leave in one write. A writer that fails drops everything
+and refuses new data, and the owner should close the link.
 */
 
 #include "link.h"
@@ -36,6 +40,14 @@ struct link_writer;
 /** Immutable data that many writers send without a copy each, held in memory, in a file read at the head, or both. It
 may move between the two while writers hold it, and is freed with its last reference. It belongs to one thread. */
 struct link_writer_shared;
+
+/** Makes the data of a producer entry when it reaches the head. What it pushes goes ahead of it, and is written before
+it is called again.
+@param lw The writer.
+@param arg The argument given to @ref link_writer_push_producer.
+@return One if more data follows, in which case it must have pushed some, zero when done, or -1 to fail the writer.
+*/
+typedef int (*link_writer_producer_t)(struct link_writer *lw, void *arg);
 
 /** Create an empty writer.
 @param link The link to write to, which the writer never closes.
@@ -65,6 +77,25 @@ writer.
 @return One if queued, zero if the writer has failed or is sealed.
 */
 int link_writer_push_file(struct link_writer *lw, const char *path, int64_t offset, int64_t length);
+
+/** Append a byte range of an open file. The writer owns the descriptor, also when it refuses the range, so a file
+removed meanwhile still reads.
+@param lw The writer.
+@param fd The open descriptor.
+@param offset The offset of the range.
+@param length The number of bytes.
+@return One if queued, zero if the writer has failed or is sealed.
+*/
+int link_writer_push_fd(struct link_writer *lw, int fd, int64_t offset, int64_t length);
+
+/** Append a producer (see @ref link_writer_producer_t).
+@param lw The writer.
+@param produce The function that makes the data.
+@param release Frees the argument when the producer is done or dropped, also when the writer refuses it, or NULL.
+@param arg The argument of both functions.
+@return One if queued, zero if the writer has failed or is sealed.
+*/
+int link_writer_push_producer(struct link_writer *lw, link_writer_producer_t produce, void (*release)(void *arg), void *arg);
 
 /** Create shared data in memory, with one reference for the caller.
 @param data Bytes from malloc, owned by the shared data from now on, or still the caller's on failure.
@@ -145,11 +176,12 @@ void link_writer_seal(struct link_writer *lw);
 int link_writer_empty(struct link_writer *lw);
 
 /** @param lw The writer.
-@return Non-zero if a write or a file read failed.
+@return Non-zero if a write, a file read, or a producer failed.
 */
 int link_writer_failed(struct link_writer *lw);
 
-/** Report when the writer last made progress, so the owner judges its peer with its own threshold.
+/** Report when the writer last made progress, so the owner judges its peer with its own threshold, together with what
+it reads from the peer.
 @param lw The writer.
 @return The time of @ref timestamp_monotonic at which the writer last wrote a byte or became non-empty.
 */

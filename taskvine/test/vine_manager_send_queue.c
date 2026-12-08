@@ -296,7 +296,9 @@ int main(int argc, char **argv)
 		}
 	}
 	char *large_path = write_file("large", LARGE_BYTES, 'L');
-	struct vine_file *large = vine_declare_file(q, large_path, VINE_CACHE_LEVEL_WORKFLOW, 0);
+	/* Every stopped worker must be sent its own copy at once, so the copies are not limited to a few at a time as a
+	 * file that peers may share would be (file-source-max-transfers). */
+	struct vine_file *large = vine_declare_file(q, large_path, VINE_CACHE_LEVEL_WORKFLOW, VINE_PEER_NOSHARE);
 	if (!large) {
 		fail_setup("cannot declare the large file");
 	}

@@ -8,6 +8,7 @@ See the file COPYING for details.
 #include "vine_manager.h"
 #include "vine_manager_send.h"
 #include "vine_protocol.h"
+#include "vine_schedule.h"
 #include "vine_worker_info.h"
 
 #include "debug.h"
@@ -36,9 +37,10 @@ makes no progress for T = 2X (vine_manager_worker_timeout()):
   keepalive-interval and keepalive-timeout are set; a worker that declared X gets its checks on its probe link (see
   "Probe link" below), where nothing waits ahead of them, and its control queue is judged after a stall bound much
   longer than T while the probe link answers (vine_manager_queue_stall_timeout());
+- a data service transfer from or to it fails after T without progress, and a connect-back waits at most 2T;
 - the TLS handshake and the password check of a new connection share a deadline of T.
 
-Declared limits: the manager's own steps work under VINE_STEP_BUDGET, except the synchronous exchanges listed above
+Declared limits: the manager's own steps work under VINE_ROUND_BUDGET, except the synchronous exchanges listed above
 vine_manager_recv(), so a worker's X must exceed the longest of those as the worker sees them; and, for a worker
 without a probe link, the network must drain the buffers on the path within X/2, or a keepalive check that waits
 behind them arrives late.
@@ -53,12 +55,13 @@ int vine_manager_worker_timeout(struct vine_manager *q, struct vine_worker_info 
 /*
 Probe link. With the timeout framework on, a check on the control link waits behind everything queued ahead of it:
 the manager's queue, both kernel buffers, task descriptions, and inline files of up to 64 KiB, so its answer may take
-as long as the worker takes to read all of that however healthy the worker is, minutes on a full path with large
-buffers, and T = 2X there is a heuristic. A worker
+as long as the worker takes to read all of that however healthy the worker is: Lemma NF(c) bounds it by about 328 s
+(about 813 s on buffers of 10 MB, timeout/theory-appendix.md, Appendix E.3), and T = 2X there is a heuristic. A worker
 that declares X (--response-timeout) therefore opens a second connection to the manager's port once it has sent its
 greeting, authenticated as the control link is (TLS and password), whose first line is probe <worker-id>. The
 manager pairs it with the worker of that id in probe_rendezvous, whichever half arrives first, and from then on sends
-its keepalive checks there. The probe link carries only check from the manager and the answer alive from the worker; any other line is a protocol error that removes the worker. The manager sends a check only
+its keepalive checks there. The probe link carries only check from the manager and the answers info round-stats and
+alive from the worker; any other line is a protocol error that removes the worker. The manager sends a check only
 after the last one was answered, so at most one check lies ahead of a check, and the worker reads the link in every
 round of its main loop and answers in the round that reads it. Losing the probe link removes the worker, through the
 same removal as the control link. The control link keeps its own judgment of a queue that makes no progress
@@ -67,14 +70,16 @@ A worker that declares no X opens no probe link, and its checks stay on the cont
 worker's checks of the manager the other way (see "Workers judge the manager" below): the manager declares its own X_M
 there (response-timeout), the worker sends check, and the manager answers alive.
 
-The timeout on the probe link. The X that a worker declares bounds the wall-clock
+The timeout on the probe link (timeout/theory.md, section 6.1). The X that a worker declares bounds the wall-clock
 time of one of its rounds plus one crossing of the path. Nothing lies ahead of a check, since the manager sends the
 next one only after the answer, so the worker reads it in the round in progress when it arrives or in the next, and
 answers in the round that reads it, on a link that holds nothing else. The answer therefore reaches the manager
 within two rounds and two crossings of the check's handover: at most 2X. The check is written when it is handed
 over, and the manager reads the probe link before it declares (vine_manager_probe_worker()), so neither its notice delay
-nor its service interval enters. T = 2X therefore never removes a worker that keeps its declared X. The worker serves the probe link at the start of every round of its main loop, and the answer on the probe link is
-the only evidence of the judgment (vine_manager_probe_worker()). A stopped worker is
+nor its service interval enters. T = 2X is the accuracy floor on the probe link (tolerance 1) while the worker keeps its
+declared X. The worker reads the bodies of puts and tasks in pieces within its rounds (the whole-message rule above
+ROUND_BUDGET in vine_worker.c), so it answers on the probe link in every round, also in the middle of a large put,
+and the answer on the probe link is the only evidence of the judgment (vine_manager_probe_worker()). A stopped worker is
 removed within about 1.5 T with the interval T/2, whatever the manager keeps sending it. On the control link the same 2X
 is a heuristic, since everything queued ahead of a check delays its answer.
 */
@@ -89,13 +94,16 @@ static int vine_manager_probe_timeout(struct vine_manager *q, struct vine_worker
 /*
 The control queue of a worker judged by its probe link. The answers on the probe link show that the worker's loop
 runs, and that loop reads its control link in every round. A queue on the control link that takes no data meanwhile
-therefore waits only for room that the worker's reads made and that the worker's kernel has not yet shown the
-manager's. After a lost window update that takes up to the longest TCP retransmission timeout (TCP_RTO_MAX, 120 s)
-plus a few round trips, and a judgment by room must allow about three such periods before it is accurate: about 372 s.
-A stalled control queue of such a worker is therefore judged after T + VINE_QUEUE_STALL_SLACK, not after T, which on a
-lossy path or behind a slow proxy would remove a healthy worker. A worker whose probe link is silent is removed by
-vine_manager_probe_worker() after T, so a stopped worker is removed as fast as before. The tuning queue-stall-timeout
-sets the bound instead.
+therefore waits only for room that the worker's reads made and that the worker's kernel has not yet shown the manager's,
+which takes up to d_L = o_max + RTO_cap + 4d + d_a after a lost window update (timeout/theory-appendix.md, Lemma W).
+A judgment by room is accurate only from the accuracy floor of the room constructions (Theorem A.8(b) and (e)): c_W =
+3d + d_a + 3 d_L + epsilon_W + 4 J_W above the time the party takes to make the room, which the probe's T bounds here,
+since the worker reads everything that arrived within a round. With the numbers of Appendix E.4 (o_max = 0, RTO_cap =
+TCP_RTO_MAX = 120 s, d = 0.2 s, d_a = d + 0.2 s, epsilon_W and J_W of 1.5 s each), d_L is about 121 s and c_W about
+372 s. A stalled control queue of such a worker is therefore judged after T + VINE_QUEUE_STALL_SLACK, not after T:
+at T = 4 s the judgment after T was a judgment by room about 90 times below its accuracy floor, which a full socket on a
+lossy path or a slow proxy could fail. A worker whose probe link is silent is removed by vine_manager_probe_worker()
+after T, so a stopped worker is removed as fast as before. The tuning queue-stall-timeout sets the bound instead.
 Synchronous exchanges (flush_worker_queue_reading()) keep T, because the manager's own loop waits in them, and a worker
 without a probe link keeps T too.
 */
@@ -155,11 +163,11 @@ and whenever it changes) sends check on its probe link when it has heard nothing
 T_M / 2, T_M = VINE_PROBE_ROUNDS X_M, and leaves the manager when that check stays unanswered for T_M with nothing read
 on either link since it was sent. The manager reads urgent links first in each step (probe links are urgent in the
 poll set, poll_active_workers()) and answers alive at once, so X_M must bound one step of vine_wait() as a worker sees
-it, VINE_STEP_BUDGET and the synchronous exchanges included, plus one crossing. Without X_M a worker keeps the old
+it, VINE_ROUND_BUDGET and the synchronous exchanges included, plus one crossing. Without X_M a worker keeps the old
 judgment of its control queue.
 */
 
-/* The most lines that one read of a probe link handles. More is left for the next step. */
+/* The most lines that one read of a probe link handles. An answer is two lines, so more is left for the next step. */
 #define VINE_PROBE_LINES 8
 
 /*
@@ -188,6 +196,8 @@ int vine_manager_probe_read(struct vine_manager *q, struct vine_worker_info *w)
 			if (!link_writer_send_async(w->probe_lw, 0)) {
 				return 0;
 			}
+		} else if (string_prefix_is(line, "info round-stats ")) {
+			vine_manager_handle_info(q, w, line);
 		} else {
 			debug(D_VINE, "worker %s (%s) sent an unexpected message on its probe link: %s", w->hostname, w->addrport, line);
 			return 0;
@@ -201,7 +211,7 @@ Keepalives on the probe link: a check after the interval without one outstanding
 unanswered for T. Unless set, the interval and the timeout are T/2 and T of the probe link. Returns zero when the
 worker has failed.
 
-The judgment counts only the answers on the probe link: the
+The judgment counts only the answers on the probe link, the probe channel of timeout/theory.md (Definition 1.20): the
 worker never waits for the manager in its main loop and serves the probe link first in every round, so a healthy
 worker answers within 2X however much the manager sends it on the control link, and nothing written there can delay
 the removal of a stopped worker. A queue on the control link that stops moving is still judged by
@@ -271,6 +281,7 @@ static void probe_attach(struct vine_manager *q, struct vine_worker_info *w, str
 	vine_manager_probe_unregister(q, temp);
 	vine_manager_send_unwatch(q, temp);
 	hash_table_remove(q->worker_table, temp->hashkey);
+	vine_schedule_capacity_index_remove(q, temp);
 
 	w->probe_link = temp->link;
 	temp->link = NULL;

@@ -13,6 +13,7 @@ See the file COPYING for details.
 #include "domain_name.h"
 #include "hash_table.h"
 #include "link.h"
+#include "link_writer.h"
 #include "itable.h"
 
 typedef enum {
@@ -20,6 +21,8 @@ typedef enum {
 	VINE_WORKER_TYPE_WORKER  = 2,    // connection is known to be a worker
 	VINE_WORKER_TYPE_STATUS  = 4,    // connection is known to be a status client
 } vine_worker_type_t;
+
+struct vine_transfer_pair;
 
 struct vine_worker_info {
 	/* Type of connection: unknown, worker, status client. */
@@ -58,6 +61,23 @@ struct vine_worker_info {
 	char *transfer_url;       /* worker(ip)?://transfer_addr:transfer_port */
 	int  transfer_connect_back; /* The Manager cannot reach the transfer port, so the Worker connects back to send files. */
 
+	/* Response time X in seconds that the worker declared (info response-timeout), or zero. The manager judges the
+	 * worker failed when it makes no progress for T = 2X, see vine_manager_worker_timeout(). */
+	int  response_timeout;
+
+	/* The probe link of a worker that declared X (see "Probe link" in vine_manager.c): a second connection that
+	 * carries only the manager's checks and the worker's answers, so nothing lies ahead of a check. probe_lw writes
+	 * the checks. probe_sent is when the outstanding check was handed to probe_lw, zero when none is outstanding, and
+	 * probe_answer when the last answer arrived. All are null or zero while the worker has no probe link. */
+	struct link *probe_link;
+	struct link_writer *probe_lw;
+	timestamp_t probe_sent;
+	timestamp_t probe_answer;
+
+	/* The worker id under which this connection waits in the manager's probe_rendezvous for its other half, or null:
+	 * a worker that declared X waits for its probe link, and a probe link that arrived first waits for its worker. */
+	char *probe_key;
+
 	/* Scratch space of vine_schedule_task_to_worker(): bytes of the task's inputs cached on this worker, and whether it
 	 * holds the task's first input without a transfer source, valid only while schedule_stamp equals the manager's
 	 * schedule_stamp. */
@@ -73,22 +93,6 @@ struct vine_worker_info {
 	/* Blocking inputs of ready tasks that this worker holds, each with a reference. When the worker frees a transfer
 	 * slot, gains room for a task, or leaves, each of them is woken (see vine_schedule.h). */
 	struct set *blocked_files;
-	/* Response time X in seconds that the worker declared (info response-timeout), or zero. The manager judges the
-	 * worker failed when it makes no progress for T = 2X, see vine_manager_worker_timeout(). */
-	int  response_timeout;
-
-	/* The probe link of a worker that declared X (see "Probe link" in vine_manager_probe.c): a second connection that
-	 * carries only the manager's checks and the worker's answers, so nothing lies ahead of a check. probe_lw writes
-	 * the checks. probe_sent is when the outstanding check was handed to probe_lw, zero when none is outstanding, and
-	 * probe_answer when the last answer arrived. All are null or zero while the worker has no probe link. */
-	struct link *probe_link;
-	struct link_writer *probe_lw;
-	timestamp_t probe_sent;
-	timestamp_t probe_answer;
-
-	/* The worker id under which this connection waits in the manager's probe_rendezvous for its other half, or null:
-	 * a worker that declared X waits for its probe link, and a probe link that arrived first waits for its worker. */
-	char *probe_key;
 
 	/* Worker condition that may affect task start or cancellation. */
 	int  draining;                          // if 1, worker does not accept anymore tasks. It is shutdown if no task running.
@@ -150,14 +154,21 @@ struct vine_worker_info {
 
 	int incoming_xfer_counter;
 	int outgoing_xfer_counter;
-	/* Bytes of the files that this worker sends as a source in the manager's transfer records, and the smallest file
+	/* Checkpoints of the data service that this worker sends over connections. They are counted apart from
+	 * outgoing_xfer_counter and limited by worker-source-max-checkpoints, so a worker that anchors its outputs still
+	 * serves the tasks that read them. */
+	int outgoing_checkpoints;
+	/* Stores into the Manager's shared vault tier that this worker is writing, at most VINE_DATA_SHARED_STORES_PER_WORKER. */
+	int shared_stores;
+
+	/* Bytes of the files that this worker sends to other workers in the manager's transfer records, and the smallest file
 	 * refused since the last wake because it would not fit beside them (-1 if none). See
 	 * vine_current_transfers_source_has_room(). */
 	int64_t outgoing_xfer_bytes;
 	int64_t outgoing_refused_bytes;
 
-	/* The records of current_transfer_table with this worker as destination or source, linked through the records,
-	 * so the records of a removed worker are found without a pass over the table. */
+	/* The manager's transfer records with this worker as destination and as source, so removing the worker drops its
+	 * records without a pass over the records of all workers. See vine_current_transfers.c. */
 	struct vine_transfer_pair *incoming_transfers;
 	struct vine_transfer_pair *outgoing_transfers;
 
@@ -167,14 +178,9 @@ struct vine_worker_info {
 	int quarantine_task_id;
 	int quarantine_reserved_id;
 
-	int outgoing_checkpoints; /* Checkpoints that the worker sends to the manager's data service, counted apart. */
-
-	/* The host whose network link the worker shares with the other workers of its hostname, from the time it reported
-	 * one (vine_current_transfers_attach_host()), else NULL. */
+	/* The outgoing transfers of every worker on this worker's host, named by its hostname, or null before the worker
+	 * reported it (see vine_current_transfers.h). */
 	struct vine_transfer_host *transfer_host_load;
-
-	/* Stores into the Manager's shared vault tier that this worker is writing, at most VINE_DATA_SHARED_STORES_PER_WORKER. */
-	int shared_stores;
 };
 
 struct vine_worker_info * vine_worker_create( struct link * lnk );

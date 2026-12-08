@@ -37,14 +37,14 @@ struct catalog_update {
 struct vine_manager_catalog {
 	pthread_t thread;
 	pthread_mutex_t lock;
-	pthread_cond_t changed;		/* Signal a new update, a stop, or the end of the thread. */
-	struct catalog_update *pending; /* The update posted last that the thread has not started, or NULL. */
-	struct list *answer_names;	/* Names of the last completed query whose answer was not taken. */
-	struct list *answer_records;	/* Its factory records, or NULL if the catalog could not be queried. */
-	int answered;			/* Set while an answer waits to be taken. */
-	int stopping;			/* Set when the manager no longer posts updates. */
-	int finished;			/* Set when the thread has sent its last update. */
-	int references;			/* Holders of the updater: the manager and the thread. */
+	pthread_cond_t changed;		     /* Signal a new update, a stop, or the end of the thread. */
+	struct catalog_update *pending;	     /* The update posted last that the thread has not started, or NULL. */
+	struct list *answer_names;	     /* Names of the last completed query whose answer was not taken. */
+	struct list *answer_records;	     /* Its factory records, or NULL if the catalog could not be queried. */
+	int answered;			     /* Set while an answer waits to be taken. */
+	int stopping;			     /* Set when the manager no longer posts updates. */
+	int finished;			     /* Set when the thread has sent its last update. */
+	int references;			     /* Holders of the updater: the manager and the thread. */
 };
 
 /* catalog_query and domain_name_cache keep process-wide state without a lock of their own, so the updaters of all

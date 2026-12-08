@@ -1,8 +1,12 @@
 #include "vine_temp.h"
+
+#include <string.h>
+
 #include "vine_current_transfers.h"
 #include "vine_file.h"
 #include "vine_worker_info.h"
 #include "vine_file_replica_table.h"
+#include "vine_current_transfers.h"
 #include "vine_manager.h"
 #include "vine_manager_data_service.h"
 #include "vine_manager_put.h"
@@ -249,8 +253,8 @@ static int attempt_replication(struct vine_manager *q, struct vine_file *f)
 /*************************************************************/
 
 /**
-Check if a temporary file exists somewhere: as a checkpoint in the manager's vault, or in a worker.
-Returns 1 for a vault entry or at least one CREATING or READY replica, 0 otherwise.
+Check whether a temporary file has a complete vault entry at the Manager or a Worker replica.
+Returns 1 for a vault entry or at least one CREATING or READY Worker replica, 0 otherwise.
 
 We accept both CREATING and READY replicas as available sources, since a CREATING
 replica may already exist physically but hasn't yet received the cache-update
