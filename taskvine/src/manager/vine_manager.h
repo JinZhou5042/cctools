@@ -306,10 +306,17 @@ const struct rmsummary *vine_manager_task_resources_max(struct vine_manager *q, 
 /* Find a library template on the manager */
 struct vine_task *vine_manager_find_library_template(struct vine_manager *q, const char *library_name);
 
+/* Internal: Return true if t is a function call of a library in pool mode, whose calls take their cores and memory from
+ * the worker (see vine_task_set_library_pool). */
+int vine_manager_function_call_in_pool(struct vine_manager *q, struct vine_task *t);
+
 /* Internal: Enable shortcut of main loop upon child process completion. Needed for Makeflow to interleave local and remote execution. */
 void vine_manager_enable_process_shortcut(struct vine_manager *q);
 
 struct rmsummary *vine_manager_choose_resources_for_task( struct vine_manager *q, struct vine_worker_info *w, struct vine_task *t );
+
+/* Return the number of function slots a library instance gets with the given resources, or, with none, on every worker (zero when that depends on the worker). */
+int vine_manager_library_slots(struct vine_task *library, const struct rmsummary *limits);
 
 int64_t overcommitted_resource_total(struct vine_manager *q, int64_t total);
 

@@ -220,6 +220,7 @@ struct vine_task *vine_task_copy(const struct vine_task *task)
 	}
 
 	new->function_slots_requested = task->function_slots_requested;
+	new->library_pool = task->library_pool;
 
 	/* Scheduling features of task are copied. */
 	new->resource_request = task->resource_request;
@@ -311,6 +312,11 @@ void vine_task_set_function_slots(struct vine_task *t, int nslots)
 	t->function_slots_requested = nslots;
 }
 
+void vine_task_set_library_pool(struct vine_task *t, int pool)
+{
+	t->library_pool = pool ? 1 : 0;
+}
+
 void vine_task_set_function_exec_mode(struct vine_task *t, vine_task_func_exec_mode_t exec_mode)
 {
 	if (t->provides_library) {
@@ -369,6 +375,14 @@ void vine_task_set_disk(struct vine_task *t, int64_t disk)
 	} else {
 		t->resources_requested->disk = disk;
 	}
+}
+
+int vine_task_function_call_slots(const struct vine_task *t)
+{
+	if (t->resources_requested->cores >= 1) {
+		return (int)ceil(t->resources_requested->cores);
+	}
+	return 1;
 }
 
 void vine_task_set_cores(struct vine_task *t, int cores)

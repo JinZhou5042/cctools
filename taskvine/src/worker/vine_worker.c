@@ -57,6 +57,7 @@ See the file COPYING for details.
 #include "unlink_recursive.h"
 #include "url_encode.h"
 #include "xpu_tracker.h"
+#include "priority_queue.h"
 #include "xxmalloc.h"
 
 #include <assert.h>
@@ -126,8 +127,34 @@ static struct itable *procs_complete = NULL;
  * These are additional pointers into procs_table and should not be deleted. */
 static struct list *procs_stageout = NULL;
 
-/* Table of killed function calls still running in their library, indexed by task_id, with the library as value. */
+/* A killed function call still running in its library, which keeps the call's slots, and the cores and memory it takes
+ * from the worker in pool mode, until the library confirms the end. */
+struct killed_function {
+	/* The library process that runs the call. */
+	struct vine_process *library;
+	/* The number of slots of the library the call occupies. */
+	int slots;
+	/* The cores and memory of the worker the call holds, zero unless its library is in pool mode. */
+	int64_t cores;
+	int64_t memory;
+};
+
+/* Table of killed function calls still running in their library, indexed by task_id, with a struct killed_function as
+ * value. */
 static struct itable *procs_killed_functions = NULL;
+
+/*
+Time limits of running processes, a min-heap keyed by monotonic deadline in microseconds (stored negated, since the
+priority queue returns the highest priority first). Each entry is a struct process_deadline. An entry whose process
+ended, or whose serial no longer matches the process, is stale and skipped when popped. A round thus peeks the nearest
+deadline in O(1) and pays O(log n) only for entries that come due.
+*/
+static struct priority_queue *procs_deadlines = NULL;
+
+/* The serial of the newest deadline entry, so entries of an ended process are told from those of its successor. */
+static uint64_t procs_deadline_serial = 0;
+
+static void schedule_process_deadline(struct vine_process *p);
 
 /* Table of current transfers and their id. */
 static struct hash_table *current_transfers = NULL;
@@ -829,6 +856,15 @@ static void report_worker_ready(struct link *manager)
 }
 
 /*
+Return the number of library slots a function task occupies, which the manager sends as its function_slots line.
+*/
+
+static int function_slots_needed(struct vine_task *t)
+{
+	return MAX(1, t->function_slots_total);
+}
+
+/*
 Start executing the given process on the local host,
 accounting for the resources as necessary.
 Should maintain parallel structure to reap_process() above.
@@ -873,15 +909,16 @@ static int start_process(struct vine_process *p, struct link *manager)
 			sigchld_received_flag = 1;
 		}
 
-		/* If this process represents a function, update the number running. */
+		/* If this process represents a function, occupy its slots of the library. */
 		if (t->needs_library) {
-			p->library_process->functions_running++;
+			p->library_process->function_slots_inuse += function_slots_needed(t);
 		}
 	} else {
 		fatal("unable to start task_id %d!", p->task->task_id);
 	}
 
 	itable_insert(procs_running, p->task->task_id, p);
+	schedule_process_deadline(p);
 
 	return 1;
 }
@@ -919,7 +956,7 @@ static void reap_process(struct vine_process *p, struct link *manager)
 	xpu_tracker_free(core_tracker, p->task->task_id);
 
 	if (p->type == VINE_PROCESS_TYPE_FUNCTION) {
-		p->library_process->functions_running--;
+		p->library_process->function_slots_inuse -= function_slots_needed(p->task);
 	}
 
 	itable_remove(procs_running, p->task->task_id);
@@ -955,24 +992,186 @@ static void continue_stageout(struct link *manager, const struct budget *b)
 	}
 }
 
-/*
-Find any processes that have overrun their declared absolute end time,
-and send a kill signal.  The actual exit of the process will be detected at a later time.
-*/
+/* An entry of procs_deadlines: the process by task id, and the serial it had when the entry was pushed. */
+struct process_deadline {
+	uint64_t task_id;
+	uint64_t serial;
+};
 
+static timestamp_t monotonic_usec()
+{
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (timestamp_t)ts.tv_sec * USECOND + ts.tv_nsec / 1000;
+}
+
+/*
+The monotonic deadline in microseconds of the next time limit of a running process not yet acted on, or 0 without
+one. The absolute end time and the wall time are given in the realtime clock, and are converted once here.
+*/
+static timestamp_t process_next_deadline(struct vine_process *p)
+{
+	timestamp_t now = timestamp_get();
+	timestamp_t mono = monotonic_usec();
+	timestamp_t deadline = 0;
+
+	/* A process killed for a time limit has none left to act on. */
+	if (p->result & (VINE_RESULT_MAX_END_TIME | VINE_RESULT_MAX_WALL_TIME)) {
+		return 0;
+	}
+
+	double end = p->task->resources_requested->end;
+	if (end > 0) {
+		double left = end * USECOND - (double)now;
+		deadline = mono + (left > 0 ? (timestamp_t)left : 0);
+	}
+
+	double wall_time = p->task->resources_requested->wall_time;
+	if (wall_time >= 1 && !p->wall_time_cancelled) {
+		double left = (double)p->execution_start + wall_time * USECOND - (double)now;
+		timestamp_t d = mono + (left > 0 ? (timestamp_t)left : 0);
+		if (deadline == 0 || d < deadline) {
+			deadline = d;
+		}
+	}
+
+	return deadline;
+}
+
+/* Drop stale entries once they outnumber running processes, so the heap stays O(running processes). */
+static void compact_process_deadlines()
+{
+	int size = priority_queue_size(procs_deadlines);
+	if (size < 2 * itable_size(procs_running) + 64) {
+		return;
+	}
+
+	struct priority_queue *fresh = priority_queue_create(itable_size(procs_running) + 1);
+	if (!fresh) {
+		return;
+	}
+
+	struct process_deadline *d;
+	while (priority_queue_size(procs_deadlines) > 0) {
+		double priority = priority_queue_get_top_priority(procs_deadlines);
+		d = priority_queue_pop(procs_deadlines);
+		struct vine_process *p = itable_lookup(procs_running, d->task_id);
+		if (p && p->deadline_serial == d->serial) {
+			priority_queue_push(fresh, d, priority);
+		} else {
+			free(d);
+		}
+	}
+	priority_queue_delete(procs_deadlines);
+	procs_deadlines = fresh;
+}
+
+/* Push the next time limit of a running process, replacing (lazily) any earlier entry it had. */
+static void schedule_process_deadline(struct vine_process *p)
+{
+	p->deadline_serial = ++procs_deadline_serial;
+
+	timestamp_t deadline = process_next_deadline(p);
+	if (deadline == 0) {
+		return;
+	}
+
+	struct process_deadline *d = malloc(sizeof(*d));
+	if (!d) {
+		return;
+	}
+	d->task_id = p->task->task_id;
+	d->serial = p->deadline_serial;
+	priority_queue_push(procs_deadlines, d, -(double)deadline);
+
+	compact_process_deadlines();
+}
+
+/*
+Milliseconds until the nearest time limit of a running process, at least 0, or max_msec when none comes sooner. The
+top entry may be stale, which only wakes the worker early once.
+*/
+static int process_deadline_wait_msec(int max_msec)
+{
+	if (priority_queue_size(procs_deadlines) == 0) {
+		return max_msec;
+	}
+
+	timestamp_t deadline = (timestamp_t)(-priority_queue_get_top_priority(procs_deadlines));
+	timestamp_t now = monotonic_usec();
+	if (deadline <= now) {
+		return 0;
+	}
+
+	timestamp_t msec = (deadline - now + 999) / 1000;
+	return msec < (timestamp_t)max_msec ? (int)msec : max_msec;
+}
+
+/*
+Act on a process past its time limits. Past its absolute end time it is killed. Past its wall time a standard task is
+killed, and a function call is handed to its library to stop. The actual exit is detected later.
+*/
+static void expire_process(struct vine_process *p)
+{
+	timestamp_t now = timestamp_get();
+
+	double end = p->task->resources_requested->end;
+	if (end > 0 && !(p->result & VINE_RESULT_MAX_END_TIME) && now / (double)USECOND > end) {
+		p->result = VINE_RESULT_MAX_END_TIME;
+		vine_process_kill(p);
+		return;
+	}
+
+	double wall_time = p->task->resources_requested->wall_time;
+	if (wall_time < 1 || p->wall_time_cancelled) {
+		return;
+	}
+	if (now <= p->execution_start + (1e6 * wall_time)) {
+		return;
+	}
+
+	debug(D_VINE,
+			"Task %d went over its running time limit: %s > %s\n",
+			p->task->task_id,
+			rmsummary_resource_to_str("wall_time", (now - p->execution_start) / 1e6, 1),
+			rmsummary_resource_to_str("wall_time", wall_time, 1));
+	if (p->type == VINE_PROCESS_TYPE_FUNCTION) {
+		/* A call runs in a child of its library, which kills the child on request. The call keeps its slots and
+		 * resources until the library reports its end. A library that cannot stop a call (direct mode) lets it run
+		 * to its end, which is reported as it ended. */
+		p->wall_time_cancelled = 1;
+		if (p->library_process && p->library_process->library_can_cancel) {
+			vine_process_cancel_function(p);
+		} else {
+			debug(D_VINE, "function call %d is past its wall time, but its library cannot stop it", p->task->task_id);
+		}
+		return;
+	}
+	p->result = VINE_RESULT_MAX_WALL_TIME;
+	vine_process_kill(p);
+}
+
+/*
+Act on every process whose time limit has come, popping due entries from procs_deadlines in O(log n) each. A process
+with a later limit not yet acted on is pushed again.
+*/
 static void expire_procs_running()
 {
-	struct vine_process *p;
-	uint64_t task_id;
+	timestamp_t now = monotonic_usec();
 
-	double current_time = timestamp_get() / USECOND;
-
-	ITABLE_ITERATE(procs_running, task_id, p)
-	{
-		if (p->task->resources_requested->end > 0 && current_time > p->task->resources_requested->end) {
-			p->result = VINE_RESULT_MAX_END_TIME;
-			vine_process_kill(p);
+	while (priority_queue_size(procs_deadlines) > 0) {
+		timestamp_t deadline = (timestamp_t)(-priority_queue_get_top_priority(procs_deadlines));
+		if (deadline > now) {
+			break;
 		}
+
+		struct process_deadline *d = priority_queue_pop(procs_deadlines);
+		struct vine_process *p = itable_lookup(procs_running, d->task_id);
+		if (p && p->deadline_serial == d->serial) {
+			expire_process(p);
+			schedule_process_deadline(p);
+		}
+		free(d);
 	}
 }
 
@@ -997,6 +1196,15 @@ static void finish_running_tasks(vine_result_t result)
 	}
 }
 
+/* Release what a killed function call held once its library confirmed its end or ended itself. */
+static void release_killed_function(struct killed_function *killed)
+{
+	killed->library->function_slots_inuse -= killed->slots;
+	cores_allocated -= killed->cores;
+	memory_allocated -= killed->memory;
+	free(killed);
+}
+
 /*
 Reap the functions running in a library process that ends. They run in children of the library and end with it, so
 they are forsaken, and the manager runs them again. A function thus never runs without its library, and no process
@@ -1018,10 +1226,12 @@ static void reap_library_functions(struct vine_process *library)
 		}
 	}
 
-	ITABLE_ITERATE(procs_killed_functions, task_id, p)
+	struct killed_function *killed;
+	ITABLE_ITERATE(procs_killed_functions, task_id, killed)
 	{
-		if (p == library) {
+		if (killed->library == library) {
 			itable_remove(procs_killed_functions, task_id);
+			release_killed_function(killed);
 		}
 	}
 }
@@ -1084,14 +1294,20 @@ static int handle_completed_tasks(struct link *manager)
 
 		/* If p is a library, check to see if any results waiting. */
 		while (vine_process_library_get_result(p, &done_task_id, &done_exit_code)) {
-			if (itable_lookup(procs_killed_functions, done_task_id) == p) {
+			struct killed_function *killed = itable_lookup(procs_killed_functions, done_task_id);
+			if (killed && killed->library == p) {
 				itable_remove(procs_killed_functions, done_task_id);
-				p->functions_running--;
+				release_killed_function(killed);
 				continue;
 			}
 			fp = itable_lookup(procs_table, done_task_id);
 			if (fp) {
 				fp->exit_code = done_exit_code;
+				/* A call stopped at its wall time ran past it only if the library killed it. One that ended first
+				 * is reported as it ended. */
+				if (fp->wall_time_cancelled && WIFSIGNALED(done_exit_code) && WTERMSIG(done_exit_code) == SIGKILL) {
+					fp->result = VINE_RESULT_MAX_WALL_TIME;
+				}
 				reap_process(fp, manager);
 			}
 		}
@@ -1172,6 +1388,8 @@ static struct vine_task *do_task_body(struct link *manager, int task_id, time_t 
 			task->function_slots_requested = n;
 			/* Also set the total number determined by the manager. */
 			task->function_slots_total = n;
+		} else if (sscanf(line, "library_pool %" PRId64, &n) == 1) {
+			vine_task_set_library_pool(task, n);
 		} else if (sscanf(line, "func_exec_mode %" PRId64, &n) == 1) {
 			vine_task_func_exec_mode_t func_exec_mode = n;
 			if (func_exec_mode == VINE_TASK_FUNC_EXEC_MODE_INVALID) {
@@ -1239,6 +1457,10 @@ static int do_task(struct link *manager, int task_id, time_t stoptime)
 		type = VINE_PROCESS_TYPE_FUNCTION;
 	} else if (task->provides_library) {
 		type = VINE_PROCESS_TYPE_LIBRARY;
+		/* A library in pool mode has one slot per core of this worker, and its calls hold their own cores. */
+		if (task->library_pool && task->func_exec_mode != VINE_TASK_FUNC_EXEC_MODE_DIRECT) {
+			task->function_slots_total = MAX(1, (int)total_resources->cores.total);
+		}
 	} else {
 		type = VINE_PROCESS_TYPE_STANDARD;
 	}
@@ -1385,8 +1607,17 @@ static int do_kill(int task_id)
 		}
 		reap_process(p, /* do not stage out */ NULL);
 		if (p->type == VINE_PROCESS_TYPE_FUNCTION) {
-			p->library_process->functions_running++;
-			itable_insert(procs_killed_functions, task_id, p->library_process);
+			/* The library keeps running the call until it confirms its end, so its slots, and its cores and memory in
+			 * pool mode, stay occupied. */
+			struct killed_function *killed = xxmalloc(sizeof(*killed));
+			killed->library = p->library_process;
+			killed->slots = function_slots_needed(p->task);
+			killed->cores = p->task->resources_requested->cores;
+			killed->memory = p->task->resources_requested->memory;
+			p->library_process->function_slots_inuse += killed->slots;
+			cores_allocated += killed->cores;
+			memory_allocated += killed->memory;
+			itable_insert(procs_killed_functions, task_id, killed);
 			if (p->library_process->library_can_cancel) {
 				vine_process_cancel_function(p);
 			}
@@ -1455,39 +1686,6 @@ static void kill_all_tasks()
 	assert(gpus_allocated == 0);
 
 	debug(D_VINE, "all data structures are clean");
-}
-
-/*
-We check maximum_running_time by itself (not in enforce_processes_limits),
-as other running tasks should not be affected by a task timeout.
-*/
-
-static void enforce_processes_max_running_time()
-{
-	struct vine_process *p;
-	uint64_t task_id;
-
-	timestamp_t now = timestamp_get();
-
-	ITABLE_ITERATE(procs_running, task_id, p)
-	{
-
-		/* If the task did not set wall_time, return right away. */
-		if (p->task->resources_requested->wall_time < 1)
-			continue;
-
-		if (now > p->execution_start + (1e6 * p->task->resources_requested->wall_time)) {
-			debug(D_VINE,
-					"Task %d went over its running time limit: %s > %s\n",
-					p->task->task_id,
-					rmsummary_resource_to_str("wall_time", (now - p->execution_start) / 1e6, 1),
-					rmsummary_resource_to_str("wall_time", p->task->resources_requested->wall_time, 1));
-			p->result = VINE_RESULT_MAX_WALL_TIME;
-			vine_process_kill(p);
-		}
-	}
-
-	return;
 }
 
 /* Handle a release message from the manager, asking the worker to cleanly exit. */
@@ -1675,10 +1873,10 @@ static int task_resources_fit_eventually(struct vine_task *t)
 }
 
 /*
-Find a suitable library process that can provide a slot to run this library right NOW.
+Find a suitable library process that has enough free slots to run this function right NOW.
 */
 
-static struct vine_process *find_running_library_for_function(const char *library_name)
+static struct vine_process *find_running_library_for_function(const char *library_name, int slots)
 {
 	uint64_t task_id;
 	struct vine_process *p;
@@ -1686,7 +1884,7 @@ static struct vine_process *find_running_library_for_function(const char *librar
 	ITABLE_ITERATE(procs_running, task_id, p)
 	{
 		if (p->task->provides_library && !strcmp(p->task->provides_library, library_name)) {
-			if (p->library_ready && p->functions_running < p->task->function_slots_total) {
+			if (p->library_ready && p->function_slots_inuse + slots <= p->task->function_slots_total) {
 				return p;
 			}
 		}
@@ -1710,7 +1908,7 @@ static int process_ready_to_run_now(struct vine_process *p, struct vine_cache *c
 		}
 
 		/* Here is where we attach a function to a specific library. */
-		p->library_process = find_running_library_for_function(p->task->needs_library);
+		p->library_process = find_running_library_for_function(p->task->needs_library, function_slots_needed(p->task));
 		if (!p->library_process)
 			return 0;
 	}
@@ -2035,6 +2233,9 @@ static void vine_worker_serve_manager(struct link *manager)
 		 * signal that arrives in between. Work left by the last round also skips it. */
 		int wait_msec = 5000;
 
+		/* Wake at the nearest time limit of a running process. */
+		wait_msec = process_deadline_wait_msec(wait_msec);
+
 		if (sigchld_received_flag) {
 			wait_msec = 0;
 			sigchld_received_flag = 0;
@@ -2081,8 +2282,6 @@ static void vine_worker_serve_manager(struct link *manager)
 			abort_flag = 1;
 			break;
 		}
-
-		enforce_processes_max_running_time();
 
 		/* end a running processes if goes above its declared limits.
 		 * Mark offending process as RESOURCE_EXHASTION. */
@@ -2574,6 +2773,7 @@ void vine_worker_create_structures()
 	procs_killed_functions = itable_create(0);
 	procs_stageout = list_create();
 	procs_killed = itable_create(0);
+	procs_deadlines = priority_queue_create(0);
 	disk_measurement_tasks = list_create();
 
 	current_transfers = hash_table_create(0, 0);
@@ -2609,8 +2809,22 @@ static void vine_worker_delete_structures()
 		list_delete(procs_stageout);
 	if (procs_killed)
 		itable_delete(procs_killed);
-	if (procs_killed_functions)
+	if (procs_killed_functions) {
+		struct killed_function *killed;
+		uint64_t task_id;
+		ITABLE_ITERATE(procs_killed_functions, task_id, killed)
+		{
+			free(killed);
+		}
 		itable_delete(procs_killed_functions);
+	}
+	if (procs_deadlines) {
+		struct process_deadline *d;
+		while ((d = priority_queue_pop(procs_deadlines))) {
+			free(d);
+		}
+		priority_queue_delete(procs_deadlines);
+	}
 	if (disk_measurement_tasks)
 		list_delete(disk_measurement_tasks);
 	if (procs_waiting)

@@ -87,8 +87,9 @@ int vine_schedule_in_ramp_down(struct vine_manager *q)
 int check_worker_have_enough_resources(struct vine_manager *q, struct vine_worker_info *w, struct vine_task *t, struct rmsummary *tr)
 {
 	/* Skip if it is a function task. Resource guarantees for function calls are handled at the end of @check_worker_against_task, which calls
-	 * @vine_schedule.c:vine_schedule_find_library to locate a suitable library for the function call, it directly returns false if no appropriate library is found  */
-	if (t->needs_library) {
+	 * @vine_schedule.c:vine_schedule_find_library to locate a suitable library for the function call, it directly returns false if no appropriate library is found.
+	 * A call of a library in pool mode takes its cores and memory from the worker, so it is checked like other tasks. */
+	if (t->needs_library && !vine_manager_function_call_in_pool(q, t)) {
 		return 1;
 	}
 
@@ -100,7 +101,7 @@ int check_worker_have_enough_resources(struct vine_manager *q, struct vine_worke
 	struct vine_task *ti;
 	ITABLE_ITERATE(w->current_tasks, task_id, ti)
 	{
-		if (ti->state == VINE_TASK_RUNNING && ti->provides_library && ti->function_slots_inuse == 0) {
+		if (ti->state == VINE_TASK_RUNNING && ti->provides_library && !ti->library_pool && ti->function_slots_inuse == 0) {
 			worker_net_resources->disk.inuse -= ti->current_resource_box->disk;
 			worker_net_resources->cores.inuse -= ti->current_resource_box->cores;
 			worker_net_resources->memory.inuse -= ti->current_resource_box->memory;
@@ -159,13 +160,14 @@ int check_worker_have_enough_disk_with_inputs(struct vine_manager *q, struct vin
  */
 static int check_worker_have_committable_resources(struct vine_manager *q, struct vine_worker_info *w, int count_gpus)
 {
-	/* Check if there are free slots on any of the running libraries */
+	/* Check if there are free slots on any of the running libraries. The free slots of a library in pool mode are the
+	 * worker's free cores, which are checked below. */
 	if (w->current_libraries && itable_size(w->current_libraries) > 0) {
 		uint64_t task_id;
 		struct vine_task *t;
 		ITABLE_ITERATE(w->current_libraries, task_id, t)
 		{
-			if (t->function_slots_inuse < t->function_slots_total) {
+			if (!t->library_pool && t->function_slots_inuse < t->function_slots_total) {
 				return 1;
 			}
 		}
@@ -187,6 +189,15 @@ static int check_worker_have_committable_resources(struct vine_manager *q, struc
 
 	/* If reach here, no free slots for function calls, and no committable resources for other tasks. */
 	return 0;
+}
+
+/* Return true if an instance of the library template started on this worker would have at least slots slots. */
+static int library_has_slots_on_worker(struct vine_manager *q, struct vine_worker_info *w, struct vine_task *library, int slots)
+{
+	struct rmsummary *l = vine_manager_choose_resources_for_task(q, w, library);
+	int library_slots = vine_manager_library_slots(library, l);
+	rmsummary_delete(l);
+	return library_slots >= slots;
 }
 
 /* Check the conditions under which a worker accepts no task at all, apart from its free resources. */
@@ -347,13 +358,17 @@ int check_worker_against_task(struct vine_manager *q, struct vine_worker_info *w
 	/* Finally check to see if a function task has the needed library task */
 
 	if (t->needs_library) {
-		struct vine_task *library = vine_schedule_find_library(q, w, t->needs_library);
+		int slots = vine_task_function_call_slots(t);
+		struct vine_task *library = vine_schedule_find_library(q, w, t->needs_library, slots);
 		if (library) {
-			/* The worker already has the library with a free slot. */
+			/* The worker already has the library with enough free slots. */
 		} else {
 			library = vine_manager_find_library_template(q, t->needs_library);
 			if (library) {
-				if (check_worker_against_task(q, w, library)) {
+				if (slots > 1 && !library->library_pool && !library_has_slots_on_worker(q, w, library, slots)) {
+					/* A new instance of the library would have too few slots for this call. */
+					return 0;
+				} else if (check_worker_against_task(q, w, library)) {
 					/* The library would fit this worker if it was sent. */
 				} else {
 					/* The library would not fit the worker. */
@@ -368,16 +383,16 @@ int check_worker_against_task(struct vine_manager *q, struct vine_worker_info *w
 	return 1;
 }
 
-/* Find a library task running on a specific worker that has an available slot.
+/* Find a library task running on a specific worker that has at least slots free slots.
  * @return pointer to the library task if there's one, 0 otherwise. */
 
-struct vine_task *vine_schedule_find_library(struct vine_manager *q, struct vine_worker_info *w, const char *library_name)
+struct vine_task *vine_schedule_find_library(struct vine_manager *q, struct vine_worker_info *w, const char *library_name, int slots)
 {
 	uint64_t task_id;
 	struct vine_task *library_task;
 	ITABLE_ITERATE(w->current_libraries, task_id, library_task)
 	{
-		if (!strcmp(library_task->provides_library, library_name) && (library_task->function_slots_inuse < library_task->function_slots_total)) {
+		if (!strcmp(library_task->provides_library, library_name) && (library_task->function_slots_inuse + slots <= library_task->function_slots_total)) {
 			return library_task;
 		}
 	}
@@ -391,12 +406,15 @@ static int count_worker_free_cores(struct vine_manager *q, struct vine_worker_in
 {
 	int free_cores = 0;
 
-	/* library tasks may themselves consume many cores but can have free slots */
+	/* library tasks may themselves consume many cores but can have free slots. The free slots of a library in pool
+	 * mode are free cores of the worker, which are counted below. */
 	uint64_t task_id;
 	struct vine_task *t;
 	ITABLE_ITERATE(w->current_libraries, task_id, t)
 	{
-		free_cores += t->function_slots_total - t->function_slots_inuse;
+		if (!t->library_pool) {
+			free_cores += t->function_slots_total - t->function_slots_inuse;
+		}
 	}
 
 	/* count the free cores on the worker */
@@ -823,6 +841,50 @@ static vine_resource_bitmask_t is_task_larger_than_any_worker(struct vine_manage
 }
 
 /*
+Return true if a function call needs more slots than any instance of its library has, or would have if started, on
+each connected worker. Like is_task_larger_than_any_worker(), a worker that has not reported its resources counts as
+one that fits, and with no workers nothing is reported.
+*/
+
+static int is_function_call_larger_than_any_library(struct vine_manager *q, struct vine_task *t)
+{
+	int slots = vine_task_function_call_slots(t);
+	if (slots <= 1) {
+		return 0;
+	}
+
+	/* A call without its library fails as VINE_RESULT_MISSING_LIBRARY. */
+	struct vine_task *library_template = vine_manager_find_library_template(q, t->needs_library);
+	if (!library_template) {
+		return 0;
+	}
+
+	char *key;
+	struct vine_worker_info *w;
+	HASH_TABLE_ITERATE(q->worker_table, key, w)
+	{
+		if (w->resources->tag < 0) {
+			return 0;
+		}
+
+		uint64_t task_id;
+		struct vine_task *library;
+		ITABLE_ITERATE(w->current_libraries, task_id, library)
+		{
+			if (!strcmp(library->provides_library, t->needs_library) && library->function_slots_total >= slots) {
+				return 0;
+			}
+		}
+
+		if (library_has_slots_on_worker(q, w, library_template, slots)) {
+			return 0;
+		}
+	}
+
+	return hash_table_size(q->worker_table) > 0;
+}
+
+/*
 Determine if there exists a ready task that cannot be satisfied
 by *any* connected worker, even if all other tasks finish.
 If so, then display a suitable message to the user.
@@ -836,6 +898,8 @@ void vine_schedule_check_for_large_tasks(struct vine_manager *q)
 	int unfit_mem = 0;
 	int unfit_disk = 0;
 	int unfit_gpu = 0;
+	int unfit_slots = 0;
+	int largest_unfit_slots = 0;
 
 	struct rmsummary *largest_unfit_task = rmsummary_create(-1);
 
@@ -845,6 +909,16 @@ void vine_schedule_check_for_large_tasks(struct vine_manager *q)
 		// advance cursor to the next task first,
 		// in case there are continues, etc. below.
 		skip_list_next(cur);
+
+		/* A function call uses no resources of its own, only slots of a library instance, unless its library is in
+		 * pool mode, whose calls take the worker's cores and memory and are compared with the workers. */
+		if (t->needs_library && !vine_manager_function_call_in_pool(q, t)) {
+			if (is_function_call_larger_than_any_library(q, t)) {
+				unfit_slots++;
+				largest_unfit_slots = MAX(largest_unfit_slots, vine_task_function_call_slots(t));
+			}
+			continue;
+		}
 
 		// check each task against the queue of connected workers
 		vine_resource_bitmask_t bit_set = is_task_larger_than_any_worker(q, t);
@@ -867,7 +941,7 @@ void vine_schedule_check_for_large_tasks(struct vine_manager *q)
 	}
 	skip_list_cursor_delete(cur);
 
-	if (unfit_core || unfit_mem || unfit_disk || unfit_gpu) {
+	if (unfit_core || unfit_mem || unfit_disk || unfit_gpu || unfit_slots) {
 		notice(D_VINE, "There are tasks that cannot fit any currently connected worker:\n");
 	}
 
@@ -885,6 +959,10 @@ void vine_schedule_check_for_large_tasks(struct vine_manager *q)
 
 	if (unfit_gpu) {
 		notice(D_VINE, "    %d waiting task(s) need more than %s", unfit_gpu, rmsummary_resource_to_str("gpus", largest_unfit_task->gpus, 1));
+	}
+
+	if (unfit_slots) {
+		notice(D_VINE, "    %d waiting function call(s) need up to %d slots, more than any instance of their library has on a connected worker", unfit_slots, largest_unfit_slots);
 	}
 
 	rmsummary_delete(largest_unfit_task);

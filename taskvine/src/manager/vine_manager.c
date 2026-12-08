@@ -1625,6 +1625,31 @@ static int library_template_exists(struct vine_manager *q, const char *name)
 }
 
 /*
+Return true if a function call needs more slots than every instance of its library can have. That holds when the
+library's slots do not depend on the worker (direct mode, requested slots, or requested cores) and are fewer than the
+call's core request. Such a call could never run, so it returns as VINE_RESULT_MISSING_LIBRARY: no library that can
+serve it exists. A library whose slots follow the size of each worker is reported by
+vine_schedule_check_for_large_tasks() instead, since a larger worker may still connect.
+*/
+
+static int function_call_exceeds_library(struct vine_manager *q, struct vine_task *t)
+{
+	int slots = vine_task_function_call_slots(t);
+	if (slots <= 1) {
+		return 0;
+	}
+
+	struct vine_task *library = hash_table_lookup(q->library_templates, t->needs_library);
+	int library_slots = vine_manager_library_slots(library, NULL);
+	if (library_slots < 1 || slots <= library_slots) {
+		return 0;
+	}
+
+	notice(D_VINE, "function call %d needs %d slots, but every instance of library %s has %d slots", t->task_id, slots, t->needs_library, library_slots);
+	return 1;
+}
+
+/*
 Retrieve task that cannot run for unfixable policy reasons,
 such as exceeded the absolute end time, no library task available, etc.
 This is done in a separate iteration outside of scheduling
@@ -1643,6 +1668,8 @@ static int retrieve_ready_task(struct vine_manager *q, struct vine_task *t, doub
 		result = VINE_RESULT_MAX_END_TIME;
 	} else if (t->needs_library && !library_template_exists(q, t->needs_library)) {
 		debug(D_VINE, "task %d does not match any submitted library named \"%s\"", t->task_id, t->needs_library);
+		result = VINE_RESULT_MISSING_LIBRARY;
+	} else if (t->needs_library && function_call_exceeds_library(q, t)) {
 		result = VINE_RESULT_MISSING_LIBRARY;
 	}
 	if (q->fixed_location_in_queue && t->has_fixed_locations) {
@@ -2857,13 +2884,28 @@ struct rmsummary *vine_manager_choose_resources_for_task(struct vine_manager *q,
 {
 	struct rmsummary *limits = rmsummary_create(-1);
 
-	/* Special case: A function-call task consumes no resources. */
-	/* Return early, otherwise these zeroes are expanded to use the whole worker. */
+	/* Special case: A function-call task consumes no resources, since its library holds them. A call of a library in
+	 * pool mode takes its cores and memory from the worker instead. Return early, otherwise these values are expanded
+	 * to use the whole worker. The call's wall time goes with its box, so the worker stops the call at that time. */
 
 	if (t->needs_library) {
 		limits->cores = 0;
 		limits->memory = 0;
 		limits->disk = 0;
+		limits->gpus = 0;
+		if (vine_manager_function_call_in_pool(q, t)) {
+			limits->cores = vine_task_function_call_slots(t);
+			limits->memory = MAX(0, t->resources_requested->memory);
+		}
+		limits->wall_time = t->resources_requested->wall_time;
+		return limits;
+	}
+
+	/* A library in pool mode reserves nothing but the disk it requests, since its calls take their own resources. */
+	if (t->provides_library && t->library_pool) {
+		limits->cores = 0;
+		limits->memory = 0;
+		limits->disk = MAX(0, t->resources_requested->disk);
 		limits->gpus = 0;
 		return limits;
 	}
@@ -3027,6 +3069,30 @@ struct rmsummary *vine_manager_choose_resources_for_task(struct vine_manager *q,
 }
 
 /*
+Return the number of function slots a library instance gets when it runs with the given resources: one in direct mode,
+else the slots the user requested, else one per core. With no resources, return the number it gets on every worker,
+or zero when that depends on the worker.
+*/
+
+int vine_manager_library_slots(struct vine_task *t, const struct rmsummary *limits)
+{
+	if (t->func_exec_mode == VINE_TASK_FUNC_EXEC_MODE_DIRECT) {
+		return 1;
+	} else if (t->library_pool) {
+		/* A library in pool mode has one slot per core of its worker, set when it is dispatched. */
+		return 0;
+	} else if (t->function_slots_requested > 0) {
+		return t->function_slots_requested;
+	} else if (limits) {
+		return limits->cores;
+	} else if (t->resources_requested->cores > 0) {
+		/* The library's own core request overrides the resources chosen for it on any worker. */
+		return t->resources_requested->cores;
+	}
+	return 0;
+}
+
+/*
 Start one task on a given worker by specializing the task to the worker,
 sending the appropriate input files, and then sending the details of the task.
 Note that the "infile" and "outfile" components of the task refer to
@@ -3043,12 +3109,10 @@ static vine_result_code_t start_one_task(struct vine_manager *q, struct vine_wor
 	*/
 
 	if (t->provides_library) {
-		if (t->func_exec_mode == VINE_TASK_FUNC_EXEC_MODE_DIRECT) {
-			t->function_slots_total = 1;
-		} else if (t->function_slots_requested <= 0) {
-			t->function_slots_total = limits->cores;
-		} else {
-			t->function_slots_total = t->function_slots_requested;
+		t->function_slots_total = vine_manager_library_slots(t, limits);
+		/* A library in pool mode has one slot per core of the worker, so only the worker's cores bound its calls. */
+		if (t->library_pool && t->func_exec_mode != VINE_TASK_FUNC_EXEC_MODE_DIRECT) {
+			t->function_slots_total = MAX(1, (int)w->resources->cores.total);
 		}
 	}
 
@@ -3185,13 +3249,17 @@ static void find_max_worker(struct vine_manager *q)
  * the task is a function call and the library can run it.
  * This code corresponds to the assumption of
  * @vine.schedule.c:check_worker_have_enough_resources() - empty libraries
- * are not counted towards the resources in use and will be killed if needed. */
+ * are not counted towards the resources in use and will be killed if needed.
+ * A library in pool mode holds no resources, so it is never killed for room. */
 static void kill_empty_libraries_on_worker(struct vine_manager *q, struct vine_worker_info *w, struct vine_task *t)
 {
 	uint64_t libtask_id;
 	struct vine_task *libtask;
 	ITABLE_ITERATE(w->current_libraries, libtask_id, libtask)
 	{
+		if (libtask->library_pool) {
+			continue;
+		}
 		if (libtask->function_slots_inuse == 0 && (!t->needs_library || strcmp(t->needs_library, libtask->provides_library))) {
 			vine_cancel_by_task_id(q, libtask_id);
 		}
@@ -3218,8 +3286,11 @@ static vine_result_code_t commit_task_to_worker(struct vine_manager *q, struct v
 
 	/* If this is a function needing a library, dispatch the library. */
 	if (t->needs_library) {
+		/* The call occupies this many slots of its library instance until it is reaped. */
+		t->function_slots_total = vine_task_function_call_slots(t);
+
 		/* Consider whether the library task is already on that machine. */
-		t->library_task = vine_schedule_find_library(q, w, t->needs_library);
+		t->library_task = vine_schedule_find_library(q, w, t->needs_library, t->function_slots_total);
 		if (!t->library_task) {
 			/* Otherwise send the library to the worker. */
 			/* Note that this call will re-enter commit_task_to_worker. */
@@ -3247,7 +3318,7 @@ static vine_result_code_t commit_task_to_worker(struct vine_manager *q, struct v
 		 * and decrement it when the function task completes. */
 		vine_task_addref(t->library_task);
 		/* If start_one_task_fails, this will be decremented in handle_failure below. */
-		t->library_task->function_slots_inuse++;
+		t->library_task->function_slots_inuse += t->function_slots_total;
 	}
 	/* If this is a library task, bookkeep it on the worker's side */
 	if (t->provides_library) {
@@ -3476,7 +3547,7 @@ static void reap_task_from_worker(struct vine_manager *q, struct vine_worker_inf
 	/* if t is a function task, t->library_task should not be invalidated, and we decrement the reference count of the library task.
 	 * if t->library_task is NULL or it had been released before, then something is going wrong. */
 	if (t->needs_library && t->library_task) {
-		t->library_task->function_slots_inuse = MAX(0, t->library_task->function_slots_inuse - 1);
+		t->library_task->function_slots_inuse = MAX(0, t->library_task->function_slots_inuse - t->function_slots_total);
 		vine_task_delete(t->library_task);
 		t->library_task = NULL;
 	}
@@ -5305,6 +5376,15 @@ void vine_manager_remove_library(struct vine_manager *q, const char *name)
 struct vine_task *vine_manager_find_library_template(struct vine_manager *q, const char *library_name)
 {
 	return hash_table_lookup(q->library_templates, library_name);
+}
+
+int vine_manager_function_call_in_pool(struct vine_manager *q, struct vine_task *t)
+{
+	if (!t->needs_library) {
+		return 0;
+	}
+	struct vine_task *library = vine_manager_find_library_template(q, t->needs_library);
+	return library && library->library_pool;
 }
 
 static void handle_library_update(struct vine_manager *q, struct vine_worker_info *w, const char *line)
