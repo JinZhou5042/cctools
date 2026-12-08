@@ -182,8 +182,6 @@ void vine_graph_executor_delete(struct vine_graph_executor *e);
  *                        bucket holds anything and takes the size of its output, so the bytes of the checkpoints
  *                        that start follow the limit over times long against one output. It bounds small and large
  *                        outputs together, and never an output that the frontend fetches.
- * progress-bar           Draw a progress bar on standard output: 1 (default) or 0.
- * progress-bar-update-interval-sec  Seconds between progress bar updates (default 0.1).
  * checkpoint-cut         Anchoring of large outputs: auto (default) anchors every output while the vault keeps up,
  *                        and only the outputs on the boundaries of bands of generations while large outputs complete
  *                        faster than it anchors them, with bands just wide enough for it to keep up. 0 anchors every

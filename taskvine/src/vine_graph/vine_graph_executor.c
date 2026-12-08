@@ -15,7 +15,6 @@
 #include "macros.h"
 #include "path_disk_size_info.h"
 #include "priority_queue.h"
-#include "progress_bar.h"
 #include "set.h"
 #include "stringtools.h"
 #include "timestamp.h"
@@ -151,15 +150,10 @@ struct vine_graph_executor {
 	int checkpoint_sync;			  // checkpoint-sync: 1 starts the readers of a node only once it is anchored
 	int sync_noticed;			  // the user was told once that readers started before their inputs were anchored
 	struct set *sync_waiting;		  // borrowed completed nodes whose children wait for them to be anchored (sync_wait)
-	int show_progress_bar;			  // draw a progress bar while the run advances
-	double progress_bar_update_interval_sec;
 
 	uint64_t submitted_nodes;	       // nodes linked into the graph
 	uint64_t completed_nodes;	       // nodes whose own task succeeded
 	uint64_t finished_nodes;	       // nodes that completed or failed
-	struct ProgressBar *progress_bar;      // drawn while the run advances, or NULL
-	struct ProgressBarPart *node_part;     // completed nodes out of submitted nodes
-	struct ProgressBarPart *recovery_part; // completed recovery tasks out of submitted ones
 
 	timestamp_t time_first_task_dispatched; // earliest dispatch time among node tasks
 	timestamp_t time_last_task_retrieved;	// latest node task retrieval time
@@ -279,8 +273,6 @@ struct vine_graph_executor *vine_graph_executor_create(struct vine_manager *mana
 	e->max_retries = 5;
 	e->release_outputs = 1;
 	e->checkpoint_outputs = 1;
-	e->show_progress_bar = 1;
-	e->progress_bar_update_interval_sec = 0.1;
 	e->time_first_task_dispatched = UINT64_MAX;
 	e->cut_setting = -1;
 	e->window.start = e->window.sampled = timestamp_get();
@@ -321,16 +313,6 @@ static void vine_graph_executor_cancel_tasks(struct vine_graph_executor *e)
 	list_delete(tasks);
 }
 
-/* Finish the progress bar of a run that stopped advancing. */
-static void vine_graph_executor_finish_progress_bar(struct vine_graph_executor *e)
-{
-	if (e->progress_bar) {
-		progress_bar_finish(e->progress_bar);
-		progress_bar_delete(e->progress_bar);
-		e->progress_bar = NULL;
-	}
-}
-
 /* Forget the vault path of an output whose vault entry is going away. */
 static void vine_graph_executor_forget_vault_path(struct vine_graph_executor *e, struct vine_file *file)
 {
@@ -342,7 +324,6 @@ void vine_graph_executor_delete(struct vine_graph_executor *e)
 	if (!e) {
 		return;
 	}
-	vine_graph_executor_finish_progress_bar(e);
 	vine_graph_executor_cancel_tasks(e);
 	uint64_t file_id;
 	struct vine_file *file;
@@ -563,12 +544,6 @@ static const char *vine_graph_executor_apply_setting(struct vine_graph_executor 
 		e->rate_limit = rate;
 		e->rate_tokens = 0;
 		e->rate_time = timestamp_get();
-		return NULL;
-	} else if (strcmp(name, "progress-bar") == 0) {
-		return vine_graph_parse_count(value, &e->show_progress_bar);
-	} else if (strcmp(name, "progress-bar-update-interval-sec") == 0) {
-		double interval = atof(value);
-		e->progress_bar_update_interval_sec = interval > 0 ? interval : 0.1;
 		return NULL;
 	} else if (strcmp(name, "checkpoint-cut") == 0) {
 		int cut = -1;
@@ -2300,13 +2275,7 @@ static void vine_graph_executor_handle_node_task(struct vine_graph_executor *e, 
 		vine_graph_executor_handle_failure(e, node, task, result, missing_output, is_recovery);
 		return;
 	}
-	if (!restores && e->progress_bar && e->completed_nodes == 0) {
-		progress_bar_set_start_time(e->progress_bar, vine_task_get_metric(task, "time_when_commit_start"));
-	}
 	vine_graph_executor_handle_success(e, node, task, restores);
-	if (e->progress_bar) {
-		progress_bar_update_part(e->progress_bar, restores ? e->recovery_part : e->node_part, 1);
-	}
 }
 
 /* Handle one task returned by the Manager. */
@@ -2389,9 +2358,6 @@ int vine_graph_executor_complete_node(struct vine_graph_executor *e, uint64_t no
 	e->completed_nodes++;
 	e->finished_nodes++;
 	vine_graph_executor_report(e->finished, node);
-	if (e->progress_bar) {
-		progress_bar_update_part(e->progress_bar, e->node_part, 1);
-	}
 	/* Its readers are submitted after it, often in the same batch, so its own outputs are released by the walks of its
 	 * readers, not now, and only its ancestors may be released. */
 	vine_graph_executor_release_from(e, node, 0);
@@ -2696,24 +2662,6 @@ int vine_graph_executor_drop_node(struct vine_graph_executor *e, uint64_t node_i
 /* Advancing the run */
 /*************************************************************/
 
-/* Draw a progress bar over the submitted nodes, which grow as the graph grows. */
-static void vine_graph_executor_update_progress_bar(struct vine_graph_executor *e)
-{
-	if (!e->show_progress_bar) {
-		return;
-	}
-	if (!e->progress_bar) {
-		e->progress_bar = progress_bar_init("Executing Tasks");
-		progress_bar_set_update_interval(e->progress_bar, e->progress_bar_update_interval_sec);
-		e->node_part = progress_bar_create_part("User", e->submitted_nodes);
-		e->recovery_part = progress_bar_create_part("Recovery", 0);
-		progress_bar_bind_part(e->progress_bar, e->node_part);
-		progress_bar_bind_part(e->progress_bar, e->recovery_part);
-	}
-	progress_bar_set_part_total(e->progress_bar, e->node_part, e->submitted_nodes);
-	progress_bar_set_part_total(e->progress_bar, e->recovery_part, e->manager->stats->tasks_recovery);
-}
-
 /* Return non-zero when a profile fits the largest connected Worker, whose resources are each the largest of any Worker.
  * Memory and GPUs count only when the profile requests them. */
 static int vine_graph_profile_fits(const struct vine_graph_profile *profile, const struct rmsummary *largest)
@@ -2834,10 +2782,6 @@ vine_graph_status_t vine_graph_executor_wait(struct vine_graph_executor *e, int 
 		vine_graph_executor_measure(e);
 		vine_graph_executor_check_fit(e);
 		vine_graph_executor_compact_tables(e);
-		/* An idle run draws no bar, because each DONE finishes the bar it drew. */
-		if (!done) {
-			vine_graph_executor_update_progress_bar(e);
-		}
 		/* The caller learns at once that a node finished or that a fetched output became readable. Results that
 		 * arrived during the last Manager wait are settled above before any return. */
 		if (list_size(e->finished) > 0 || list_size(e->fetched) > 0 || list_size(e->fetch_failed) > 0) {
@@ -2875,7 +2819,6 @@ vine_graph_status_t vine_graph_executor_wait(struct vine_graph_executor *e, int 
 	}
 
 	vine_graph_executor_remove_dropped(e, VINE_GRAPH_REMOVALS_PER_STEP);
-	vine_graph_executor_finish_progress_bar(e);
 	return e->error ? VINE_GRAPH_FAILED : VINE_GRAPH_DONE;
 }
 

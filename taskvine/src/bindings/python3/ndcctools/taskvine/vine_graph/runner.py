@@ -75,7 +75,6 @@ EXECUTOR_TUNING = {
     "task-priority-mode": "largest-input-first",
     # Failed attempts allowed per task for infrastructure failures. A function that raises fails its task at once.
     "max-retries": 5,
-    "progress-bar": 0,
     # 1 releases a result once every task that reads it is durable, which the results that can still be asked for
     # without being computed again are pinned against (Executor._start()). 0 keeps every result.
     "release-outputs": 1,
