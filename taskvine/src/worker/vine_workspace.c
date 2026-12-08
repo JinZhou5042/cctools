@@ -131,6 +131,9 @@ int vine_workspace_cleanup(struct vine_workspace *w)
 {
 	debug(D_VINE, "cleaning workspace %s", w->workspace_dir);
 
+	/* The cleanup at startup runs before vine_workspace_prepare() has set up the trash. */
+	trash_setup(w->trash_dir);
+
 	DIR *dir = opendir(w->workspace_dir);
 	if (dir) {
 		struct dirent *d;

@@ -2388,6 +2388,12 @@ int main(int argc, char *argv[])
 	/* Move to the workspace directory. */
 	chdir(workspace->workspace_dir);
 
+	/* A worker that was killed before it disconnected leaves task sandboxes and partial transfers in a workspace
+	 * given with --workspace, and a task of a later worker with the same task id would find the earlier task's
+	 * files in its sandbox. Clean the workspace once before the first vine_workspace_prepare(), as it is cleaned
+	 * after each manager. The cache directory is kept, and vine_cache_load() checks it as before. */
+	vine_workspace_cleanup(workspace);
+
 	/* If the total number of cores was not set manually, fix it to the observed number of cores. */
 	if (options->cores_total < 1) {
 		options->cores_total = load_average_get_cpus();
