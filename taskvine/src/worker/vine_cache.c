@@ -478,15 +478,21 @@ static int do_internal_command(struct vine_cache *c, const char *command, char *
 Transfer a single input file from a url to the local transfer path via curl.
 -s Do not show progress bar.  (Also disables errors.)
 -S Show errors.
+-f Fail on an HTTP error status, whose message names the status, instead of storing the error page as the file.
 -L Follow redirects as needed.
 --stderr Send errors to /dev/stdout so that they are observed by popen.
+The path and the url are quoted for the shell, so characters such as $ and ` in them are passed to curl as they are.
 */
 
 static int do_curl_transfer(struct vine_cache *c, struct vine_cache_file *f, const char *transfer_path, const char *cache_path, char **error_message)
 {
-	char *command = string_format("curl -sSL --stderr /dev/stdout -o \"%s\" \"%s\"", transfer_path, f->source);
+	char *path = string_escape_shell(transfer_path);
+	char *source = string_escape_shell(f->source);
+	char *command = string_format("curl -sSfL --stderr /dev/stdout -o %s %s", path, source);
 	int result = do_internal_command(c, command, error_message);
 	free(command);
+	free(source);
+	free(path);
 
 	return result;
 }
