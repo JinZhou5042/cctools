@@ -75,6 +75,14 @@ struct link *link_connect(const char *addr, int port, time_t stoptime);
 */
 int link_ssl_wrap_connect(struct link *link, const char *sni_hostname);
 
+/** Wrap a connect link with an ssl context and state, giving up at a stoptime.
+@param link A link returned from @ref link_connect
+@param sni_hostname Optional domainame for tls routing.
+@param stoptime The absolute time at which to give up, or @ref LINK_FOREVER.
+@return 0 on failure, 1 on success
+*/
+int link_ssl_wrap_connect_stoptime(struct link *link, const char *sni_hostname, time_t stoptime);
+
 /** Turn a FILE* into a link.  Useful when trying to poll both remote and local connections using @ref link_poll
 @param file File to create the link from.
 @return On success, returns a pointer to a link object.  On failure, returns a null pointer with errno set appropriately.

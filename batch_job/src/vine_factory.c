@@ -349,7 +349,7 @@ struct list* do_direct_query( const char *manager_host, int manager_port )
 			sni_host = manager_host;
 		}
 
-		if(link_ssl_wrap_connect(l, sni_host) < 1) {
+		if(link_ssl_wrap_connect_stoptime(l, sni_host, stoptime) < 1) {
 			fprintf(stderr,"vine_factory: could not setup ssl connection.\n");
 			link_close(l);
 			return 0;
@@ -1150,6 +1150,14 @@ static void mainloop( struct batch_queue *queue )
 		}
 		else {
 			managers_list = do_direct_query(manager_host,manager_port);
+		}
+
+		/* A termination signal that arrived during the query ends the factory before it submits more workers. */
+		if(abort_flag) {
+			if(managers_list) {
+				delete_projects_list(managers_list);
+			}
+			break;
 		}
 
 		if(managers_list && list_size(managers_list) > 0)

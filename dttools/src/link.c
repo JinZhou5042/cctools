@@ -624,12 +624,15 @@ int link_ssl_wrap_accept(struct link *link, const char *key, const char *cert)
 
 int link_ssl_wrap_connect(struct link *link, const char *sni_hostname)
 {
+	return link_ssl_wrap_connect_stoptime(link, sni_hostname, LINK_FOREVER);
+}
+
+int link_ssl_wrap_connect_stoptime(struct link *link, const char *sni_hostname, time_t stoptime)
+{
 #ifdef HAS_OPENSSL
 
-	/* go to blocking mode during the ssl handshake */
-	if (!link_nonblocking(link, 0)) {
-		return 0;
-	}
+	/* The link stays non-blocking during the handshake, and each wait for the server ends at the stoptime, so a
+	 * server that accepts the connection and never answers fails the handshake instead of holding the caller. */
 
 	link->ctx = _create_ssl_context();
 	link->ssl = SSL_new(link->ctx);
@@ -646,23 +649,23 @@ int link_ssl_wrap_connect(struct link *link, const char *sni_hostname)
 
 	int result;
 	while ((result = SSL_connect(link->ssl)) <= 0) {
+		int ready = 0;
 		switch (SSL_get_error(link->ssl, result)) {
 		case SSL_ERROR_WANT_READ:
-			link_sleep(link, LINK_FOREVER, 1, 0);
+			ready = link_sleep(link, stoptime, 1, 0);
 			break;
 		case SSL_ERROR_WANT_WRITE:
-			link_sleep(link, LINK_FOREVER, 0, 1);
+			ready = link_sleep(link, stoptime, 0, 1);
 			break;
 		default:
 			ERR_print_errors_cb(_ssl_errors_cb, 0);
 			return result;
 			break;
 		}
-	}
-
-	if (!link_nonblocking(link, 1)) {
-		debug(D_SSL, "Could not switch link back to non-blocking after SSL handshake: %s", strerror(errno));
-		return 0;
+		if (!ready) {
+			debug(D_SSL, "ssl handshake with %s port %d did not complete in time", link->raddr, link->rport);
+			return 0;
+		}
 	}
 
 	return result;
