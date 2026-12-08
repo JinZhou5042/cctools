@@ -1117,8 +1117,8 @@ class Manager(object):
         task._manager_will_free = True
 
     ##
-    # Remove a library from all connected workers
-    #
+    # Remove a library from all connected workers. Instances that run function
+    # calls take no new calls and end after their running calls complete.
     #
     # @param self   Reference to the current manager object.
     # @param name   Name of the library to be removed.

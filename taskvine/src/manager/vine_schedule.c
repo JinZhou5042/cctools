@@ -162,7 +162,7 @@ static int check_worker_have_committable_resources(struct vine_manager *q, struc
 		struct vine_task *t;
 		ITABLE_ITERATE(w->current_libraries, task_id, t)
 		{
-			if (t->function_slots_inuse < t->function_slots_total) {
+			if (!t->library_retired && t->function_slots_inuse < t->function_slots_total) {
 				return 1;
 			}
 		}
@@ -322,7 +322,7 @@ struct vine_task *vine_schedule_find_library(struct vine_manager *q, struct vine
 	struct vine_task *library_task;
 	ITABLE_ITERATE(w->current_libraries, task_id, library_task)
 	{
-		if (!strcmp(library_task->provides_library, library_name) && (library_task->function_slots_inuse < library_task->function_slots_total)) {
+		if (!strcmp(library_task->provides_library, library_name) && !library_task->library_retired && (library_task->function_slots_inuse < library_task->function_slots_total)) {
 			return library_task;
 		}
 	}

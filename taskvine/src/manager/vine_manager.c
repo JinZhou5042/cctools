@@ -3362,8 +3362,19 @@ static void reap_task_from_worker(struct vine_manager *q, struct vine_worker_inf
 	/* if t is a function task, t->library_task should not be invalidated, and we decrement the reference count of the library task.
 	 * if t->library_task is NULL or it had been released before, then something is going wrong. */
 	if (t->needs_library && t->library_task) {
-		t->library_task->function_slots_inuse = MAX(0, t->library_task->function_slots_inuse - 1);
-		vine_task_delete(t->library_task);
+		struct vine_task *library = t->library_task;
+		library->function_slots_inuse = MAX(0, library->function_slots_inuse - 1);
+		/* The last function of a retired instance ends the instance. It is cancelled later by
+		 * end_retired_libraries(), not here, because cancelling reaps another task from this worker while a
+		 * caller of this function may be walking the worker's tasks. */
+		if (library->library_retired && library->function_slots_inuse == 0) {
+			int *task_id = malloc(sizeof(*task_id));
+			if (task_id) {
+				*task_id = library->task_id;
+				list_push_tail(q->retired_libraries, task_id);
+			}
+		}
+		vine_task_delete(library);
 		t->library_task = NULL;
 	}
 
@@ -4179,6 +4190,7 @@ struct vine_manager *vine_ssl_create(int port, const char *key, const char *cert
 
 	q->tasks = itable_create(0);
 	q->library_templates = hash_table_create(0, 0);
+	q->retired_libraries = list_create();
 
 	q->worker_table = hash_table_create(0, 0);
 	q->zombie_workers = list_create();
@@ -4584,6 +4596,8 @@ void vine_delete(struct vine_manager *q)
 
 	hash_table_clear(q->library_templates, (void *)vine_task_delete);
 	hash_table_delete(q->library_templates);
+	list_free(q->retired_libraries);
+	list_delete(q->retired_libraries);
 
 	/* delete files after deleting tasks so that rc are correctly updated. */
 	hash_table_clear(q->file_table, (void *)vine_file_delete);
@@ -5067,10 +5081,14 @@ void vine_manager_install_library(struct vine_manager *q, struct vine_task *t, c
 	t->time_when_submitted = timestamp_get();
 }
 
+/*
+End every instance of a library and delete its template. An idle instance is cancelled at once. A busy one is
+retired: it takes no new function calls and is cancelled by end_retired_libraries() after its last call ends, so the
+calls that run complete. Cancelling a task can iterate the worker table, for example to write the performance log, so
+the idle instances are collected before any is cancelled.
+*/
 void vine_manager_remove_library(struct vine_manager *q, const char *name)
 {
-	/* Cancelling a task can iterate the worker table, for example to write the performance log, so the instances
-	 * are collected before any is cancelled. */
 	struct list *instances = list_create();
 	char *worker_key;
 	struct vine_worker_info *w;
@@ -5082,7 +5100,12 @@ void vine_manager_remove_library(struct vine_manager *q, const char *name)
 		struct vine_task *library;
 		ITABLE_ITERATE(w->current_libraries, task_id, library)
 		{
-			if (!strcmp(library->provides_library, name)) {
+			if (strcmp(library->provides_library, name)) {
+				continue;
+			}
+			if (library->function_slots_inuse > 0) {
+				library->library_retired = 1;
+			} else {
 				list_push_tail(instances, library);
 			}
 		}
@@ -5102,6 +5125,18 @@ void vine_manager_remove_library(struct vine_manager *q, const char *name)
 	struct vine_task *library_template = hash_table_remove(q->library_templates, name);
 	vine_task_delete(library_template);
 	debug(D_VINE, "All instances and the template for library %s have been removed", name);
+}
+
+/* Cancel the retired library instances whose last function call ended. Returns the number cancelled. */
+static int end_retired_libraries(struct vine_manager *q)
+{
+	int ended = 0;
+	int *task_id;
+	while ((task_id = list_pop_head(q->retired_libraries))) {
+		ended += vine_cancel_by_task_id(q, *task_id);
+		free(task_id);
+	}
+	return ended;
 }
 
 struct vine_task *vine_manager_find_library_template(struct vine_manager *q, const char *library_name)
@@ -5451,6 +5486,11 @@ static struct vine_task *vine_wait_internal(struct vine_manager *q, int timeout,
 
 		// remove workers that were marked since the last cycle.
 		if (disconnect_failed_workers(q) > 0) {
+			events++;
+		}
+
+		// end library instances that were retired while busy and ran their last function.
+		if (end_retired_libraries(q) > 0) {
 			events++;
 		}
 

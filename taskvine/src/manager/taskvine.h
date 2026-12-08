@@ -1006,7 +1006,9 @@ The library is expected to run on all workers until they disconnect from the man
 */
 void vine_manager_install_library(struct vine_manager *m, struct vine_task *t, const char *name);
 
-/** Indicate the library to be removed from all connected workers
+/** Indicate the library to be removed from all connected workers.
+Idle instances end at once. An instance that runs function calls takes no new calls and ends after its running calls
+complete. Function calls that still wait for the library are returned with VINE_RESULT_MISSING_LIBRARY.
 @param m A manager object
 @param name The library to be removed
 */
