@@ -241,7 +241,7 @@ vine_result_code_t vine_manager_put_url_now(struct vine_manager *q, struct vine_
 	url_encode(source_url, source_encoded, sizeof(source_encoded));
 	url_encode(f->cached_name, cached_name_encoded, sizeof(cached_name_encoded));
 
-	char *transfer_id = vine_current_transfers_add(q, dest_worker, source_worker, source_url);
+	char *transfer_id = vine_current_transfers_add(q, dest_worker, source_worker, source_url, f->cached_name);
 
 	vine_manager_send(q, dest_worker, "puturl_now %s %s %d %lld 0%o %s\n", source_encoded, cached_name_encoded, f->cache_level, (long long)f->size, mode, transfer_id);
 
@@ -279,7 +279,7 @@ vine_result_code_t vine_manager_put_url(struct vine_manager *q, struct vine_work
 	url_encode(f->source, source_encoded, sizeof(source_encoded));
 	url_encode(f->cached_name, cached_name_encoded, sizeof(cached_name_encoded));
 
-	char *transfer_id = vine_current_transfers_add(q, dest_worker, source_worker, f->source);
+	char *transfer_id = vine_current_transfers_add(q, dest_worker, source_worker, f->source, f->cached_name);
 
 	vine_manager_send(q, dest_worker, "puturl %s %s %d %lld 0%o %s\n", source_encoded, cached_name_encoded, f->cache_level, (long long)f->size, mode, transfer_id);
 
@@ -445,7 +445,11 @@ static vine_result_code_t vine_manager_put_input_file_if_needed(struct vine_mana
 	/* If will be marked as READY when a cache-update message comes back. */
 
 	if (result == VINE_SUCCESS) {
-		vine_file_replica_table_get_or_create(q, w, f->cached_name, f->type, f->cache_level, f->size, f->mtime);
+		struct vine_file_replica *created = vine_file_replica_table_get_or_create(q, w, f->cached_name, f->type, f->cache_level, f->size, f->mtime);
+		/* A copy that the manager sends itself counts against its limit of copies at a time until it is ready. */
+		if (file_to_send == f && vine_manager_limits_sends(q, f)) {
+			vine_file_replica_set_manager_send(created, f);
+		}
 	}
 
 	return result;
