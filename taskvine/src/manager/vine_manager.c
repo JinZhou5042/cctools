@@ -452,8 +452,14 @@ static int process_replica_event(struct vine_manager *q, struct vine_worker_info
 	}
 
 	/* change the state of the replica on the event */
+	vine_file_replica_state_t old_state = replica->state;
 	if (!vine_file_replica_change_state_on_event(replica, event)) {
 		return 0;
+	}
+
+	/* A replica that became ready is a transfer source for ready tasks that wait for this file. */
+	if (old_state != VINE_FILE_REPLICA_STATE_READY && replica->state == VINE_FILE_REPLICA_STATE_READY) {
+		vine_schedule_wake_file(q, cachename);
 	}
 
 	/* remove the replica if the final state is DELETED */
@@ -649,6 +655,7 @@ static int handle_transfer_port(struct vine_manager *q, struct vine_worker_info 
 	}
 
 	w->transfer_port_active = 1;
+	vine_schedule_wake_worker(q, w);
 	link_address_remote(w->link, w->transfer_host, &dummy_port);
 
 	free(w->transfer_url);
@@ -671,6 +678,7 @@ static int handle_transfer_hostport(struct vine_manager *q, struct vine_worker_i
 	}
 
 	w->transfer_port_active = 1;
+	vine_schedule_wake_worker(q, w);
 
 	int is_ip = address_is_valid_ip(w->transfer_host);
 	free(w->transfer_url);
@@ -883,7 +891,12 @@ static vine_msg_code_t vine_manager_recv_no_retry(struct vine_manager *q, struct
 		return VINE_MSG_FAILURE;
 	}
 
+	/* Any message ends the suspicion of a source whose transfer failed, so tasks that wait for its files may run. */
+	int suspect = vine_worker_source_is_suspect(w);
 	w->last_msg_recv_time = timestamp_get();
+	if (suspect) {
+		vine_schedule_wake_worker(q, w);
+	}
 
 	debug(D_VINE, "rx from %s (%s): %s", w->hostname, w->addrport, line);
 
@@ -3619,6 +3632,8 @@ Determine whether there is transfer capacity to assign this task to this worker.
 Returns true on success, false if there are insufficient transfer sources.
 If a file can be fetched from a substitute source,
 this function modifies the file->substitute field to reflect that source.
+vine_manager_transfer_source_available() applies the same rules to one file without a destination, and the two must
+agree.
 */
 
 int vine_manager_transfer_capacity_available(struct vine_manager *q, struct vine_worker_info *w, struct vine_task *t)
@@ -3688,6 +3703,36 @@ int vine_manager_transfer_capacity_available(struct vine_manager *q, struct vine
 		} else {
 			/* keep going */
 		}
+	}
+
+	return 1;
+}
+
+/*
+Determine whether an input that the destination worker does not hold can be fetched now: from a peer with transfer
+capacity, from its URL within file-source-max-transfers, or from the manager at dispatch, which sends a local file that
+peers may share within file-source-max-transfers copies at a time (vine_manager_limits_sends()).
+It applies the rules of vine_manager_transfer_capacity_available() without choosing a source or allocating a
+substitute, and the answer does not depend on the destination. A mini task depends on the destination and counts as
+available, so the full check decides for it.
+*/
+
+int vine_manager_transfer_source_available(struct vine_manager *q, struct vine_file *f)
+{
+	if (!(f->flags & VINE_PEER_NOSHARE) && (f->cache_level > VINE_CACHE_LEVEL_TASK) && vine_file_replica_table_has_source(q, f->cached_name)) {
+		return 1;
+	}
+
+	if (f->type == VINE_URL) {
+		return vine_current_transfers_url_in_use(q, f->source) < q->file_source_max_transfers;
+	}
+
+	if (f->type == VINE_TEMP) {
+		return 0;
+	}
+
+	if (vine_manager_limits_sends(q, f)) {
+		return f->manager_sends < q->file_source_max_transfers;
 	}
 
 	return 1;
@@ -3840,7 +3885,23 @@ static int vine_manager_check_library_for_function_call(struct vine_manager *q, 
 }
 
 /*
-Consider if a task is eligible to run.
+Return true if an input that kept the task from every worker at its last scheduling attempt exists nowhere, such as a
+lost temporary file, so the inputs of the task must be checked, which starts their recovery.
+*/
+
+static int vine_manager_blocking_input_lost(struct vine_manager *q, struct vine_task *t)
+{
+	for (int i = 0; i < 2; i++) {
+		struct vine_file *f = t->blocking_inputs[i];
+		if (f && f->type == VINE_TEMP && !vine_temp_exists_somewhere(q, f)) {
+			return 1;
+		}
+	}
+	return 0;
+}
+
+/*
+Consider if a task is eligible to run, apart from its inputs, which are checked once a worker is found.
 */
 int consider_task(struct vine_manager *q, struct vine_task *t)
 {
@@ -3860,11 +3921,6 @@ int consider_task(struct vine_manager *q, struct vine_task *t)
 	// Skip if category already running maximum allowed tasks
 	struct category *c = vine_category_lookup_or_create(q, t->category);
 	if (c->max_concurrent > -1 && c->max_concurrent <= c->vine_stats->tasks_running) {
-		return 0;
-	}
-
-	// Skip task if temp input files have not been materialized.
-	if (!vine_manager_check_inputs_available(q, t)) {
 		return 0;
 	}
 
@@ -3896,7 +3952,15 @@ static int send_one_task_with_cr(struct vine_manager *q, struct skip_list_cursor
 		if (iter_count >= iter_depth) {
 			break;
 		}
+
+		int waits = vine_schedule_task_waits(q, t);
 		iter_count++;
+
+		if (waits) {
+			q->schedule_waiting_run++;
+			continue;
+		}
+		q->schedule_waiting_run = 0;
 
 		if (retrieve_ready_task(q, t, now_secs)) {
 			skip_list_remove_here(cur);
@@ -3908,6 +3972,14 @@ static int send_one_task_with_cr(struct vine_manager *q, struct skip_list_cursor
 			continue;
 		}
 
+		/* A task whose recorded inputs without a transfer source still keep it from every worker is skipped, in O(1)
+		 * while it waits for an event that can unblock it (see vine_schedule.h), instead of a pass over all its inputs
+		 * and the workers. Its other inputs are checked again, and recovery of a lost one started, once the recorded
+		 * inputs no longer block it. */
+		if (vine_schedule_task_is_blocked(q, t)) {
+			continue;
+		}
+
 		if (!consider_task(q, t)) {
 			continue;
 		}
@@ -3916,6 +3988,20 @@ static int send_one_task_with_cr(struct vine_manager *q, struct skip_list_cursor
 		q->stats_measure->time_scheduling = timestamp_get();
 		struct vine_worker_info *w = vine_schedule_task_to_worker(q, t);
 		q->stats->time_scheduling += timestamp_get() - q->stats_measure->time_scheduling;
+
+		/* Inputs are checked once the task has a worker, and when scheduling stopped at an input that exists nowhere.
+		 * With peer transfers, the scheduler stops at the first inputs without a transfer source, and an input that
+		 * exists nowhere is one of them. The check starts the recovery of lost temporary files. Checking every input of
+		 * every waiting task first cost a pass over all its inputs in each dispatch pass. */
+		if (!w) {
+			if (!q->peer_transfers_enabled || vine_manager_blocking_input_lost(q, t)) {
+				vine_manager_check_inputs_available(q, t);
+			}
+			continue;
+		}
+		if (!vine_manager_check_inputs_available(q, t)) {
+			continue;
+		}
 
 		if (w) {
 			task_unready = 1;
@@ -3981,6 +4067,7 @@ static int retrieve_ready_tasks(struct vine_manager *q, double now_secs)
 	{
 		if (retrieve_ready_task(q, t, now_secs)) {
 			skip_list_remove_here(cur);
+			q->schedule_wakes++;
 			retrieved = 1;
 		}
 	}
@@ -3991,7 +4078,8 @@ static int retrieve_ready_tasks(struct vine_manager *q, double now_secs)
 
 static int send_one_task(struct vine_manager *q)
 {
-	double now_secs = ((double)timestamp_get()) / ONE_SECOND;
+	timestamp_t now_usecs = timestamp_get();
+	double now_secs = ((double)now_usecs) / ONE_SECOND;
 
 	/* Without a worker that has room, a pass would only try each ready task against each worker. The manager waits
 	 * instead, until a worker sends a message or for a second. */
@@ -3999,6 +4087,27 @@ static int send_one_task(struct vine_manager *q)
 	if (q->dispatch_blocked) {
 		return retrieve_ready_tasks(q, now_secs);
 	}
+
+	/* Blocked ready tasks wait for events that can unblock them, and are checked again once a second for the
+	 * conditions that change with time alone, such as the end of a holder's transient error interval. */
+	if (now_usecs - q->time_last_blocked_wake >= ONE_SECOND) {
+		q->time_last_blocked_wake = now_usecs;
+		vine_schedule_wake_all(q);
+	}
+
+	/* Once passes have found every ready task waiting, in a row and with no event since that may end a wait or change
+	 * the ready tasks, another pass would only find them waiting again, so it is skipped. A step then costs O(1)
+	 * instead of a visit to each waiting task. Like a pass without a worker with room, it lets the next poll wait:
+	 * the events that end a wait come with a worker message, a finished transfer, a submission, or the wake above once
+	 * a second. */
+	if (q->schedule_waiting_wakes != q->schedule_wakes) {
+		q->schedule_waiting_wakes = q->schedule_wakes;
+		q->schedule_waiting_run = 0;
+	} else if (q->schedule_waiting_run >= (uint64_t)skip_list_size(q->ready_tasks)) {
+		q->dispatch_blocked = 1;
+		return 0;
+	}
+	q->blocked_pass++;
 
 	int iter_depth = MIN(skip_list_size(q->ready_tasks), q->attempt_schedule_depth);
 
@@ -4457,6 +4566,8 @@ struct vine_manager *vine_ssl_create(int port, const char *key, const char *cert
 	q->ready_tasks = skip_list_create(3, 0.5);
 	/* priority has 2 components: the free capacity priority of a worker and -serial */
 	q->workers_by_capacity = skip_list_create(2, 0.5);
+	q->blocked_sources = hash_table_create(0, 0);
+	q->blocked_epoch = 1;
 	q->running_table = itable_create(0);
 	q->waiting_retrieval_list = list_create();
 	q->retrieved_list = list_create();
@@ -4653,6 +4764,7 @@ int vine_enable_peer_transfers(struct vine_manager *q)
 {
 	debug(D_VINE, "Peer Transfers enabled");
 	q->peer_transfers_enabled = 1;
+	vine_schedule_wake_all(q);
 	return 1;
 }
 
@@ -4661,6 +4773,7 @@ int vine_disable_peer_transfers(struct vine_manager *q)
 	debug(D_VINE, "Peer Transfers disabled");
 	fprintf(stderr, "warning: Peer Transfers disabled. Temporary files will be returned to the manager upon creation.");
 	q->peer_transfers_enabled = 0;
+	vine_schedule_wake_all(q);
 	return 1;
 }
 
@@ -4848,6 +4961,7 @@ void vine_delete(struct vine_manager *q)
 
 	skip_list_clear(q->workers_by_capacity, NULL);
 	skip_list_delete(q->workers_by_capacity);
+	vine_schedule_delete_blocked_sources(q);
 	hash_table_clear(q->worker_table, (void *)vine_worker_delete);
 	hash_table_delete(q->worker_table);
 	list_delete(q->zombie_workers);
@@ -5050,6 +5164,7 @@ static void ready_tasks_remove(struct vine_manager *q, struct vine_task *t)
 	if (!skip_list_remove_by_priority_arr(q->ready_tasks, priority)) {
 		skip_list_remove(q->ready_tasks, t);
 	}
+	q->schedule_wakes++;
 }
 
 static void push_task_to_ready_tasks(struct vine_manager *q, struct vine_task *t)
@@ -5067,6 +5182,7 @@ static void push_task_to_ready_tasks(struct vine_manager *q, struct vine_task *t
 	}
 
 	skip_list_insert(q->ready_tasks, t, t->manager_priority, t->user_priority, -t->task_id);
+	q->schedule_wakes++;
 
 	/* If the task has been used before, clear out accumulated state. */
 	vine_task_clean(t);
@@ -6545,6 +6661,9 @@ int vine_tune(struct vine_manager *q, const char *name, double value)
 		debug(D_NOTICE | D_VINE, "Warning: tuning parameter \"%s\" not recognized\n", name);
 		return -1;
 	}
+
+	/* A setting may change the limits that keep ready tasks blocked, so each is checked again. */
+	vine_schedule_wake_all(q);
 
 	return 0;
 }
