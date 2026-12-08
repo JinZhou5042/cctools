@@ -1559,6 +1559,49 @@ void send_stdout(struct link *l, int64_t task_id)
 	return;
 }
 
+/* The number of the loss of the session's state in progress, which "lost" answers once its files are removed, or zero
+ * when no loss is in progress. */
+static int64_t lose_sequence = 0;
+
+/*
+Lose the state of the manager's session on its request, as a worker that loses its manager does, while it stays
+connected: kill the tasks and libraries, end the transfers that the transfer server serves, kill the transfers in
+progress, and remove the cached files of workflow level or less and every file not yet ready. The kills never wait,
+and the files are removed in budgeted pieces (continue_lose()). A loss that comes while another is in progress
+replaces it. See vine_lose_worker().
+*/
+
+static int do_lose(struct link *manager, int64_t sequence)
+{
+	debug(D_VINE, "losing the state of this session (%" PRId64 ")", sequence);
+
+	kill_all_tasks();
+
+	if (!vine_transfer_server_restart(cache_manager, manager)) {
+		debug(D_VINE, "could not restart the transfer server");
+		return 0;
+	}
+
+	vine_cache_lose_start(cache_manager, manager);
+	hash_table_clear(current_transfers, free);
+	lose_sequence = sequence;
+
+	return 1;
+}
+
+/* Remove more files of the loss in progress. Once all are removed, the answer "lost <sequence>" tells the manager that
+ * whatever follows describes only the empty worker, and the files kept are reported again. */
+
+static void continue_lose(struct link *manager, const struct budget *b)
+{
+	if (!lose_sequence || !vine_cache_lose_continue(cache_manager, b)) {
+		return;
+	}
+	send_async_message(manager, "lost %" PRId64 "\n", lose_sequence);
+	vine_cache_scan(cache_manager, manager);
+	lose_sequence = 0;
+}
+
 /* Handle the next incoming message from the currently connected manager. */
 
 static int handle_manager(struct link *manager)
@@ -1615,6 +1658,8 @@ static int handle_manager(struct link *manager)
 				kill_all_tasks();
 				r = 1;
 			}
+		} else if (sscanf(line, "lose %" SCNd64, &length) == 1) {
+			r = do_lose(manager, length);
 		} else if (!strncmp(line, "release", 8)) {
 			r = do_release();
 		} else if (!strncmp(line, "exit", 5)) {
@@ -2075,6 +2120,8 @@ static void vine_worker_serve_manager(struct link *manager)
 
 		continue_stageout(manager, &round);
 
+		continue_lose(manager, &round);
+
 		ok &= vine_cache_check_xfer_files(cache_manager, manager);
 
 		measure_worker_resources();
@@ -2149,7 +2196,7 @@ static void vine_worker_serve_manager(struct link *manager)
 			break;
 		}
 
-		work_remains = !link_buffer_empty(manager) || list_size(procs_stageout) > 0 || disk_measurement_active || !trash_done;
+		work_remains = !link_buffer_empty(manager) || list_size(procs_stageout) > 0 || lose_sequence || disk_measurement_active || !trash_done;
 
 		// Reset options->idle_stoptime if something interesting is happening at this worker.
 		if (list_size(procs_waiting) > 0 || itable_size(procs_table) > 0 || itable_size(procs_complete) > 0) {
@@ -2246,7 +2293,7 @@ static int vine_worker_serve_manager_by_hostport(const char *host, int port, con
 	vine_cache_load(cache_manager);
 
 	/* Start the transfer server, which serves up the cache directory. */
-	if (!vine_transfer_server_start(cache_manager, options->transfer_port_min, options->transfer_port_max)) {
+	if (!vine_transfer_server_start(cache_manager, manager, options->transfer_port_min, options->transfer_port_max)) {
 		fprintf(stderr, "vine_worker: unable to bind transfer port (check --transfer-port or cluster permissions)\n");
 	}
 
@@ -2262,6 +2309,7 @@ static int vine_worker_serve_manager_by_hostport(const char *host, int port, con
 
 	last_task_received = 0;
 	results_to_be_sent_msg = 0;
+	lose_sequence = 0;
 
 	disconnect_manager(manager);
 	printf("disconnected from manager %s:%d\n", host, port);

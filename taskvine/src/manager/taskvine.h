@@ -1031,6 +1031,18 @@ This is a testing support hook, not a normal manager control operation.
 */
 int vine_manager_release_random_worker(struct vine_manager *m);
 
+/** Lose the state of a worker as its loss would, while it stays connected, for failure-injection experiments.
+The manager returns the worker's running tasks to the ready queue, forgets its file replicas, and fails the transfers
+to or from it, as when a worker is lost. The worker kills its tasks and libraries, ends the transfers that it serves,
+and removes its cached files of workflow level or less. It keeps its connection and identity, and takes new tasks
+once it has answered. Call it from the thread that calls @ref vine_wait.
+@param m A manager object.
+@param worker_id The id of a connected worker, as reported in the "workerid" field of @ref vine_get_status with
+"workers".
+@return 0 if the worker's state was lost, -1 if no connected worker has that id.
+*/
+int vine_lose_worker(struct vine_manager *m, const char *worker_id);
+
 /** Wait for a task to complete.
 This call will block until either a task has completed, the timeout has expired, or the manager is empty.
 If a task has completed, the corresponding task object will be returned by this function.

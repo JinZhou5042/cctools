@@ -921,6 +921,20 @@ class Manager(object):
         return cvine.vine_workers_shutdown(self._taskvine, n)
 
     ##
+    # Lose the state of a worker as its loss would, while it stays connected, for failure-injection experiments.
+    #
+    # Its running tasks return to the ready queue, its file replicas are forgotten, and transfers to or from it fail,
+    # as when a worker is lost. The worker kills its tasks and libraries, ends the transfers that it serves, and
+    # removes its cached files of workflow level or less. It keeps its connection and takes new tasks once it has
+    # answered.
+    #
+    # @param self       Reference to the current manager object.
+    # @param worker_id  The id of a connected worker, the "workerid" field of its entry in status("workers").
+    # @return True if the worker was lost, False if no connected worker has that id.
+    def lose_worker(self, worker_id):
+        return cvine.vine_lose_worker(self._taskvine, worker_id) == 0
+
+    ##
     # Block workers running on host from working for the manager.
     #
     # @param self   Reference to the current manager object.
