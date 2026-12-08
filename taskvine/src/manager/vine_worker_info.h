@@ -166,6 +166,12 @@ struct vine_worker_info {
 	 * until it runs nothing, or zero. */
 	int quarantine_task_id;
 	int quarantine_reserved_id;
+
+	int outgoing_checkpoints; /* Checkpoints that the worker sends to the manager's data service, counted apart. */
+
+	/* The host whose network link the worker shares with the other workers of its hostname, from the time it reported
+	 * one (vine_current_transfers_attach_host()), else NULL. */
+	struct vine_transfer_host *transfer_host_load;
 };
 
 struct vine_worker_info * vine_worker_create( struct link * lnk );

@@ -13,8 +13,6 @@ See the file COPYING for details.
 #include "vine_resources.h"
 #include "vine_task.h"
 
-#include "link_writer.h"
-
 struct vine_worker_info *vine_worker_create(struct link *lnk)
 {
 	struct vine_worker_info *w = malloc(sizeof(*w));
@@ -59,16 +57,18 @@ struct vine_worker_info *vine_worker_create(struct link *lnk)
 
 	w->incoming_xfer_counter = 0;
 	w->outgoing_xfer_counter = 0;
+	w->outgoing_xfer_bytes = 0;
 	w->outgoing_refused_bytes = -1;
+	w->outgoing_checkpoints = 0;
 
 	return w;
 }
 
 void vine_worker_delete(struct vine_worker_info *w)
 {
+	link_writer_delete(w->lw);
 	if (w->link)
 		link_close(w->link);
-	link_writer_delete(w->lw);
 	link_writer_delete(w->probe_lw);
 	if (w->probe_link) {
 		link_close(w->probe_link);
