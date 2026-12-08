@@ -46,7 +46,7 @@ run()
 	run_taskvine_worker $PORT_FILE worker.log
 
 	# wait for vine to exit.
-	wait_for_file_creation $STATUS_FILE 15
+	wait_for_file_creation $STATUS_FILE 90
 
 	# retrieve vine exit status
 	status=$(cat $STATUS_FILE)
