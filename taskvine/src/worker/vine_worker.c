@@ -304,14 +304,26 @@ void send_complete_tasks(struct link *l)
 	struct vine_process *p;
 	for (visited = 0; visited < size; visited++) {
 		p = itable_remove_any(procs_complete);
-		if (p->output_length <= 1024 && p->output_length > 0) {
 
-			char *output;
-			int output_file = open(p->output_file_name, O_RDONLY);
+		/* A short output goes inline only when it is read whole and has no NUL byte, where %s would stop. */
+		char *output = 0;
+		if (p->output_length <= 1024 && p->output_length > 0) {
+			ssize_t length = -1;
 			output = malloc(p->output_length + 1);
-			full_read(output_file, output, p->output_length);
-			output[p->output_length] = '\0';
-			close(output_file);
+			int output_file = open(p->output_file_name, O_RDONLY);
+			if (output_file >= 0) {
+				length = full_read(output_file, output, p->output_length);
+				close(output_file);
+			}
+			if (length == p->output_length && !memchr(output, 0, length)) {
+				output[length] = '\0';
+			} else {
+				free(output);
+				output = 0;
+			}
+		}
+
+		if (output) {
 			send_async_message(l,
 					"complete %d %d %lld %lld %llu %llu %d %d\n%s",
 					p->result,
