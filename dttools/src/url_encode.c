@@ -13,9 +13,10 @@ void url_encode(const char *s, char *t, int length)
 {
 	if (s) {
 		while (*s && length > 1) {
-			if (*s <= 32 || *s == '%' || *s == '\\' || *s == '<' || *s == '>' || *s == '\'' || *s == '\"' || *s > 122) {
+			unsigned char c = *s;
+			if (c <= 32 || c == '%' || c == '\\' || c == '<' || c == '>' || c == '\'' || c == '\"' || c > 122) {
 				if (length > 3) {
-					snprintf(t, length, "%%%2X", *s);
+					snprintf(t, length, "%%%02X", c);
 					t += 3;
 					length -= 3;
 					s++;
