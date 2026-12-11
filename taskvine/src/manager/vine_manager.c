@@ -4094,6 +4094,23 @@ struct vine_manager *vine_create(int port)
 
 struct vine_manager *vine_ssl_create(int port, const char *key, const char *cert)
 {
+	if (port == 0) {
+		const char *envstring = getenv("VINE_PORT");
+		if (envstring) {
+			port = atoi(envstring);
+		}
+	}
+
+	/* A port that is still not positive means the first free port of the range in the environment. */
+	if (port < 1) {
+		port = -1;
+	}
+
+	return vine_ssl_create_range(port, port, key, cert);
+}
+
+struct vine_manager *vine_ssl_create_range(int low, int high, const char *key, const char *cert)
+{
 	struct vine_manager *q = malloc(sizeof(*q));
 	if (!q) {
 		fprintf(stderr, "Error: failed to allocate memory for manager.\n");
@@ -4105,16 +4122,17 @@ struct vine_manager *vine_ssl_create(int port, const char *key, const char *cert
 
 	memset(q, 0, sizeof(*q));
 
-	if (port == 0) {
-		envstring = getenv("VINE_PORT");
-		if (envstring) {
-			port = atoi(envstring);
+	/* A bound below one comes from TCP_LOW_PORT or TCP_HIGH_PORT, read by link_serve_range(), or else from the older
+	 * VINE_LOW_PORT or VINE_HIGH_PORT, read here without changing the environment. Both bounds zero mean any port. */
+	if (low != 0 || high != 0) {
+		const char *compat_port;
+		if (low < 1 && !getenv("TCP_LOW_PORT") && (compat_port = getenv("VINE_LOW_PORT"))) {
+			low = atoi(compat_port);
+		}
+		if (high < 1 && !getenv("TCP_HIGH_PORT") && (compat_port = getenv("VINE_HIGH_PORT"))) {
+			high = atoi(compat_port);
 		}
 	}
-
-	/* compatibility code */
-	setenv_compat("TCP_LOW_PORT", "VINE_LOW_PORT", 0);
-	setenv_compat("TCP_HIGH_PORT", "VINE_HIGH_PORT", 0);
 
 	char *runtime_dir = vine_runtime_directory_create();
 	if (!runtime_dir) {
@@ -4132,9 +4150,14 @@ struct vine_manager *vine_ssl_create(int port, const char *key, const char *cert
 	log_manager_start_timezone();
 	free(debug_tmp);
 
-	q->manager_link = link_serve(port);
+	if (low == 0 && high == 0) {
+		/* Both bounds zero means any free port that the operating system chooses. */
+		q->manager_link = link_serve_address(0, 0);
+	} else {
+		q->manager_link = link_serve_range(low, high);
+	}
 	if (!q->manager_link) {
-		debug(D_NOTICE, "Could not create manager on port %i.", port);
+		debug(D_NOTICE, "Could not create manager on ports %i to %i.", low, high);
 		free(runtime_dir);
 		free(q);
 		return 0;

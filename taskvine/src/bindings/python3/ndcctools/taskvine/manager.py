@@ -28,7 +28,6 @@ from .task import (
     Task,
 )
 from .utils import (
-    set_port_range,
     get_c_constant,
 )
 from . import vine_cache as vc
@@ -74,7 +73,7 @@ class Manager(object):
     # Create a new manager.
     #
     # @param self       Reference to the current manager object.
-    # @param port       The port number to listen on. If zero, then a random port is chosen. A range of possible ports (low, hight) can be also specified instead of a single integer. Default is 9123
+    # @param port       The port number to listen on. If zero, any free port is chosen. A pair (low, high) chooses the first free port in that range. If not given, the port in the VINE_PORT environment variable is used, else 9123.
     # @param name       A complete project name to use without modification.
     # @param shutdown   Automatically shutdown workers when manager is finished. Disabled by default.
     # @param run_info_path      Directory to archive workflow log directories, it is the upper level directory to run_info_template. If None, defaults to "vine-run-info"
@@ -89,7 +88,7 @@ class Manager(object):
     #
     # @see vine_create    - For more information about environmental variables that affect the behavior this method.
     def __init__(self,
-                 port=cvine.VINE_DEFAULT_PORT,
+                 port=None,
                  name=None,
                  shutdown=False,
                  run_info_path="vine-run-info",
@@ -132,7 +131,9 @@ class Manager(object):
         else:
             self._staging_explicit = None
 
-        set_port_range(port)
+        if port is None:
+            port = int(os.environ.get("VINE_PORT", cvine.VINE_DEFAULT_PORT))
+        low_port, high_port = self._port_range(port)
 
         if status_display_interval and status_display_interval >= 1:
             self._info_widget = JupyterDisplay(interval=status_display_interval)
@@ -151,8 +152,7 @@ class Manager(object):
 
             ssl_key, ssl_cert = self._setup_ssl(ssl, run_info_path)
 
-            # use port = 0, as a port range has been set with set_port_range
-            self._taskvine = cvine.vine_ssl_create(0, ssl_key, ssl_cert)
+            self._taskvine = cvine.vine_ssl_create_range(low_port, high_port, ssl_key, ssl_cert)
 
             if ssl_key:
                 self._using_ssl = True
@@ -213,6 +213,18 @@ class Manager(object):
                 self._taskvine = None
         except TypeError:
             pass
+
+    @staticmethod
+    def _port_range(port):
+        if isinstance(port, int):
+            return port, port
+        try:
+            low_port, high_port = port
+        except Exception:
+            raise ValueError("port should be a single integer, or a sequence of two integers")
+        if low_port > high_port:
+            raise TypeError("high_port {} cannot be smaller than low_port {}".format(high_port, low_port))
+        return low_port, high_port
 
     @property
     def prometheus_port(self):

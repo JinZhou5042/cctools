@@ -981,6 +981,18 @@ environment variable is used if available. If it isn't, or if -1 is specified, t
 */
 struct vine_manager *vine_ssl_create(int port, const char *key, const char *cert);
 
+/** Create a new manager listening on the first free port of a range.
+ Like @ref vine_ssl_create, but the port is chosen from the range given, and the
+ <b>VINE_PORT</b> environment variable is not read.
+@param low The lowest port to try. If less than one, <b>TCP_LOW_PORT</b> from the environment is used, or 1024.
+@param high The highest port to try. If less than one, <b>TCP_HIGH_PORT</b> from the environment is used, or 32767.
+If both low and high are zero, any free port chosen by the operating system is used.
+@param key A key in pem format.
+@param cert A certificate in pem format.
+@return A new manager, or null if it could not be created.
+*/
+struct vine_manager *vine_ssl_create_range(int low, int high, const char *key, const char *cert);
+
 /** Delete a manager.
 This function should only be called after @ref vine_empty returns true.
 @param m A manager to delete.
