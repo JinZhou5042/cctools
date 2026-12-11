@@ -95,8 +95,20 @@ static struct itable *procs_running = NULL;
 /* These are additional pointers into procs_table and should not be deleted */
 static struct list *procs_waiting = NULL;
 
+/* An asynchronous message waiting to be sent, and the link it was queued for. */
+struct async_message {
+	char *text;	   /* The complete message, ending in a newline. */
+	struct link *link; /* The link given to send_async_message(). */
+};
+
 /* List of asynchronous messages pending to be sent to the manager */
 static struct list *pending_async_messages = NULL;
+
+/*
+Bytes of the head message already written. A partly written message must be finished before anything else
+goes to its link, or the manager would read another message in the middle of it.
+*/
+static size_t async_message_sent = 0;
 
 /* Table of all processes with results to be sent back, indexed by task_id. */
 /* These are additional pointers into procs_table and should not be deleted */
@@ -197,6 +209,8 @@ struct vine_worker_options *options = 0;
 
 extern int vine_hack_do_not_compute_cached_name;
 
+static int finish_async_message(struct link *l, time_t stoptime);
+
 /* Send a printf-formatted message to the current manager. */
 
 __attribute__((format(printf, 2, 3))) void send_message(struct link *l, const char *fmt, ...)
@@ -204,6 +218,16 @@ __attribute__((format(printf, 2, 3))) void send_message(struct link *l, const ch
 	char debug_msg[2 * VINE_LINE_MAX];
 	va_list va;
 	va_list debug_va;
+
+	/*
+	If a queued message was partly written to this link, write the rest of it first,
+	so this message does not land in the middle of it. The rest of the queue waits for the main loop,
+	so this reply is not delayed behind it.
+	*/
+	if (!finish_async_message(l, time(0) + options->active_timeout)) {
+		debug(D_VINE, "could not finish a queued message to the manager, reply not sent");
+		return;
+	}
 
 	va_start(va, fmt);
 
@@ -218,56 +242,81 @@ __attribute__((format(printf, 2, 3))) void send_message(struct link *l, const ch
 }
 
 /*
-Send messages from list of asychronous messages available.
-Asynchronus messages are measured and sent as to not overflow the
-TCP window (typically 64KB). This is done to avoid deadlock. Should
-the worker overflow the window, deadlock may occur in the scenario in
-which the manager requests data from the worker (files, etc.) during the
-the time in which the worker is sending data, causing the worker to block.
-This function attempts to deliver messages that have been buffered via
-the function send_async_message. We measure the size of the window and
-bytes present within the window. As we iterate though buffered messages,
-should a buffered message not overflow the the window, it is sent. Otherwise,
-we break once a message would overflow the window.
+Write the head of the queue to l until stoptime, starting where an earlier write stopped.
+Returns true if the head message is now completely written and removed from the queue.
 */
 
-void deliver_async_messages(struct link *l)
+static int write_async_message(struct link *l, time_t stoptime)
 {
-	/* If no pending messages, return right away. */
-	int messages = list_size(pending_async_messages);
-	if (messages < 1)
-		return;
+	struct async_message *message = list_peek_head(pending_async_messages);
+	if (!message) {
+		return 1;
+	}
 
-	/* Determine how much space is available for sending */
-	int recv_window;
-	int send_window;
-	link_window_get(l, &send_window, &recv_window);
+	size_t length = strlen(message->text);
+	if (async_message_sent == 0) {
+		debug(D_VINE, "tx: %s", message->text);
+	}
 
-	int bytes_in_buffer = link_get_buffer_bytes(l);
-	int bytes_available = send_window - bytes_in_buffer;
+	ssize_t result = link_write(l, message->text + async_message_sent, length - async_message_sent, stoptime);
+	if (result > 0) {
+		async_message_sent += result;
+	}
 
-	int visited;
+	if (async_message_sent < length) {
+		return 0;
+	}
 
-	/* Consider each message in the pending queue: */
-	for (visited = 0; visited < messages; visited++) {
-		char *message = list_peek_head(pending_async_messages);
-		int message_size = strlen(message);
-		/*
-		If the message fits in the available space, send it.
-		OR: If it is larger than the whole window, send it anyway
-		because we will have to block one way or the other.
-		Otherwise, stop here and return later.
-		*/
-		if (message_size < bytes_available || message_size > send_window) {
-			message = list_pop_head(pending_async_messages);
-			bytes_available -= message_size;
-			debug(D_VINE, "tx: %s", message);
-			link_printf(l, time(0) + options->active_timeout, "%s", message);
-			free(message);
-		} else {
+	list_pop_head(pending_async_messages);
+	free(message->text);
+	free(message);
+	async_message_sent = 0;
+	return 1;
+}
+
+/* Finish the head message if part of it was already written to this link. */
+
+static int finish_async_message(struct link *l, time_t stoptime)
+{
+	struct async_message *message = list_peek_head(pending_async_messages);
+	if (async_message_sent == 0 || !message || message->link != l) {
+		return 1;
+	}
+	return write_async_message(l, stoptime);
+}
+
+/*
+Deliver queued asynchronous messages to the manager, keeping what the link does not take.
+This is called only from the main loop when the manager link is writable, and it never blocks.
+
+We are avoiding deadlock here. The manager may be writing a long run of messages to the worker,
+such as one puturl per input of a task, while the worker writes messages to the manager.
+If both send buffers fill up and both sides block in a write, neither reads, and they wait on each other
+until a timeout removes the worker. A blocking write would also delay the worker's reads and replies.
+So the worker writes with LINK_NOWAIT, keeps the unwritten rest at the head of the queue,
+and goes back to reading from the manager. Free space in the send buffer cannot be estimated
+in advance, because the kernel also counts packet overhead against it.
+*/
+
+static void deliver_async_messages(struct link *l)
+{
+	while (list_size(pending_async_messages) > 0) {
+		if (!write_async_message(l, LINK_NOWAIT)) {
 			break;
 		}
 	}
+}
+
+/* Drop the messages queued for a manager that is gone. */
+
+static void discard_async_messages(void)
+{
+	struct async_message *message;
+	while ((message = list_pop_head(pending_async_messages))) {
+		free(message->text);
+		free(message);
+	}
+	async_message_sent = 0;
 }
 
 /* Buffer an asynchronous message to be sent to the manager */
@@ -286,13 +335,14 @@ void send_async_message(struct link *l, const char *fmt, ...)
 		fatal("message to the manager is %d bytes, more than VINE_LINE_MAX", length);
 	}
 
-	char *message = xxmalloc(length + 1);
+	struct async_message *message = xxmalloc(sizeof(*message));
+	message->text = xxmalloc(length + 1);
+	message->link = l;
 	va_start(va, fmt);
-	vsnprintf(message, length + 1, fmt, va);
+	vsnprintf(message->text, length + 1, fmt, va);
 	va_end(va);
 
 	list_push_tail(pending_async_messages, message);
-	deliver_async_messages(l); // attempt to deliver message, will be delivered later if buffer is full.
 }
 
 /* Send asynchronous task completion messages for current complete processes */
@@ -1287,6 +1337,7 @@ static void disconnect_manager(struct link *manager)
 {
 	debug(D_VINE, "disconnecting from manager %s:%d", current_manager_address->addr, current_manager_address->port);
 	link_close(manager);
+	discard_async_messages();
 
 	debug(D_VINE, "killing all outstanding tasks");
 	kill_all_tasks();
@@ -1779,13 +1830,19 @@ static void vine_worker_serve_manager(struct link *manager)
 			sigchld_received_flag = 0;
 		}
 
-		int manager_activity = link_usleep_mask(manager, wait_msec * 1000, &mask, 1, 0);
+		/* While messages are queued, also wake when the manager link can take more of them. */
+		int sending = list_size(pending_async_messages) > 0;
+		int manager_activity = link_usleep_mask(manager, wait_msec * 1000, &mask, 1, sending);
 		if (manager_activity < 0)
 			break;
 
 		int ok = 1;
-		if (manager_activity) {
+		if (manager_activity & LINK_READ) {
 			ok &= handle_manager(manager);
+		}
+
+		if (manager_activity & LINK_WRITE) {
+			deliver_async_messages(manager);
 		}
 
 		expire_procs_running();
@@ -1820,9 +1877,6 @@ static void vine_worker_serve_manager(struct link *manager)
 
 		/* Check all known libraries if they are ready to execute functions. */
 		check_libraries_ready(manager);
-
-		/* deliver queued asynchronous messages if available */
-		deliver_async_messages(manager);
 
 		int task_event = 0;
 		if (ok) {
@@ -1969,6 +2023,7 @@ static int vine_worker_serve_manager_by_hostport(const char *host, int port, con
 
 	if (abort_signal_received) {
 		send_async_message(manager, "info vacating %d\n", abort_signal_received);
+		deliver_async_messages(manager);
 	}
 
 	last_task_received = 0;

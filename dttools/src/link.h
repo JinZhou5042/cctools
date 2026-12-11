@@ -234,10 +234,18 @@ ssize_t link_vprintf(struct link *link, time_t stoptime, const char *fmt, va_lis
 @param usec The maximum number of microseconds to wait.
 @param reading Wait for the link to become readable.
 @param writing Wait for the link to become writable.
-@return One if the link becomes readable or writable before the timeout expires, zero otherwise.
+@return The logical OR of @ref LINK_READ and @ref LINK_WRITE for the conditions satisfied before the timeout expires, zero otherwise.
 */
 int link_usleep(struct link *link, int usec, int reading, int writing);
 
+/** Block until a link is readable or writable, with the signals in mask unblocked while waiting.
+@param link The link to wait on.
+@param usec The maximum number of microseconds to wait.
+@param mask The signals to unblock while waiting, or NULL for none.
+@param reading Wait for the link to become readable.
+@param writing Wait for the link to become writable.
+@return The logical OR of @ref LINK_READ and @ref LINK_WRITE for the conditions satisfied before the timeout expires, zero otherwise.
+*/
 int link_usleep_mask(struct link *link, int usec, sigset_t *mask, int reading, int writing);
 
 /** Block until a link is readable or writable.
@@ -245,7 +253,7 @@ int link_usleep_mask(struct link *link, int usec, sigset_t *mask, int reading, i
 @param stoptime The time at which to abort.
 @param reading Wait for the link to become readable.
 @param writing Wait for the link to become writable.
-@return One if the link becomes readable or writable before the timeout expires, zero otherwise.
+@return The logical OR of @ref LINK_READ and @ref LINK_WRITE for the conditions satisfied before the timeout expires, zero otherwise.
 */
 int link_sleep(struct link *link, time_t stoptime, int reading, int writing);
 
