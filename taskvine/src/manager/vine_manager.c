@@ -655,8 +655,11 @@ static vine_result_code_t get_completion_result(struct vine_manager *q, struct v
 	}
 
 	if (task_status != VINE_RESULT_SUCCESS) {
-		w->last_failure_time = timestamp_get();
-		t->time_when_last_failure = w->last_failure_time;
+		t->time_when_last_failure = timestamp_get();
+		/* A task that went over its own limits says nothing about the worker. */
+		if (task_status != VINE_RESULT_MAX_WALL_TIME && task_status != VINE_RESULT_MAX_END_TIME && task_status != VINE_RESULT_RESOURCE_EXHAUSTION && task_status != VINE_RESULT_SANDBOX_EXHAUSTION) {
+			w->last_failure_time = t->time_when_last_failure;
+		}
 	}
 
 	/* If output is less than 1KB stdout is sent along with completion msg. retrieve it from the link. */
