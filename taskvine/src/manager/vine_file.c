@@ -332,7 +332,7 @@ struct vine_file *vine_file_xrootd(const char *source, struct vine_file *proxy, 
 	struct vine_task *t = vine_task_create(command);
 
 	if (proxy) {
-		vine_task_set_env_var(t, "X509_USER_PROXY", "proxy509");
+		vine_task_set_env_var(t, "X509_USER_PROXY", "proxy509.pem");
 		vine_task_add_input(t, proxy, "proxy509.pem", 0);
 	}
 
