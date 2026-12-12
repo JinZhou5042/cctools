@@ -198,6 +198,9 @@ void vine_manager_factory_update_all(struct vine_manager *q, time_t stoptime)
 			list_push_tail(outdated_factories, f);
 		}
 	}
-	list_clear(outdated_factories, (void *)vine_factory_info_delete);
+	while ((f = list_pop_head(outdated_factories))) {
+		hash_table_remove(q->factory_table, f->name);
+		vine_factory_info_delete(f);
+	}
 	list_delete(outdated_factories);
 }
