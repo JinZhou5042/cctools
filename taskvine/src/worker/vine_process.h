@@ -79,6 +79,7 @@ struct vine_process {
 
 struct vine_process * vine_process_create( struct vine_task *task, vine_process_type_t type );
 int   vine_process_execute( struct vine_process *p );
+int   vine_process_cancel_function( struct vine_process *p );
 int   vine_process_is_complete( struct vine_process *p );
 int   vine_process_wait( struct vine_process *p );
 void  vine_process_kill( struct vine_process *p, vine_result_t result );
