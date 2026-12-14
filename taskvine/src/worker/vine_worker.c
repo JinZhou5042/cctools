@@ -1174,13 +1174,9 @@ static void kill_all_tasks()
 
 /* Check whether a given process is still within the various limits imposed on it. */
 
-static int enforce_process_sanbox_limits(struct vine_process *p)
+static int enforce_process_sanbox_limits(struct vine_process *p, int max_time_on_measurement)
 {
-	/* If the task did not set disk usage, return right away. */
-	if (p->task->resources_requested->disk < 1)
-		return 1;
-
-	vine_process_measure_disk(p, options->max_time_on_measurement);
+	vine_process_measure_disk(p, max_time_on_measurement);
 	if (p->sandbox_size > p->task->resources_requested->disk) {
 		debug(D_VINE,
 				"Task %d went over its disk size limit: %s > %s\n",
@@ -1208,11 +1204,27 @@ static int enforce_processes_sandbox_limits()
 	if ((time(0) - last_check_time) < options->check_resources_interval)
 		return 1;
 
-	ITABLE_ITERATE(procs_running, task_id, p)
-	{
-		if (!enforce_process_sanbox_limits(p)) {
-			vine_process_kill(p, VINE_RESULT_SANDBOX_EXHAUSTION);
-			trash_file(p->sandbox);
+	/* Share one measurement budget among sandboxes, least recently measured first. */
+	time_t start = time(0);
+	time_t stoptime = start + options->max_time_on_measurement;
+
+	while (time(0) < stoptime) {
+		struct vine_process *next = NULL;
+		ITABLE_ITERATE(procs_running, task_id, p)
+		{
+			if (p->task->resources_requested->disk >= 1 && p->last_disk_check < start && (!next || p->last_disk_check < next->last_disk_check)) {
+				next = p;
+			}
+		}
+
+		if (!next) {
+			break;
+		}
+
+		next->last_disk_check = time(0);
+		if (!enforce_process_sanbox_limits(next, stoptime - time(0))) {
+			vine_process_kill(next, VINE_RESULT_SANDBOX_EXHAUSTION);
+			trash_file(next->sandbox);
 
 			ok = 0;
 		}

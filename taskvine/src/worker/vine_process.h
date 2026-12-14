@@ -75,6 +75,7 @@ struct vine_process {
 
 	/* state between complete disk measurements. */
 	struct path_disk_size_info *disk_measurement_state;
+	time_t last_disk_check;
 };
 
 struct vine_process * vine_process_create( struct vine_task *task, vine_process_type_t type );
