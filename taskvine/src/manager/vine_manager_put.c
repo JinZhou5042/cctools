@@ -6,6 +6,7 @@ See the file COPYING for details.
 
 #include "vine_manager_put.h"
 #include "vine_current_transfers.h"
+#include "vine_manager_data_service.h"
 #include "vine_file.h"
 #include "vine_file_replica.h"
 #include "vine_file_replica_table.h"
@@ -30,6 +31,7 @@ See the file COPYING for details.
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 char *vine_monitor_wrap(struct vine_manager *q, struct vine_worker_info *w, struct vine_task *t, struct rmsummary *limits);
@@ -314,6 +316,48 @@ vine_result_code_t vine_manager_put_buffer(struct vine_manager *q, struct vine_w
 }
 
 /*
+Send a small checkpoint of a temporary file from the vault, as vine_manager_put_buffer() sends literal data. The vault
+holds it in memory, or in a file once it was written to disk.
+*/
+
+static vine_result_code_t vine_manager_put_vault_file(struct vine_manager *q, struct vine_worker_info *w, struct vine_file *f, int64_t *total_bytes)
+{
+	int64_t length = 0;
+	int mode = 0;
+	int fd = -1;
+	const char *data = vine_manager_data_service_vault_data(q, f, &length, &mode);
+	if (!data) {
+		struct stat info;
+		char *path = vine_manager_data_service_vault_path(q, f);
+		fd = path ? open(path, O_RDONLY, 0) : -1;
+		free(path);
+		if (fd < 0 || fstat(fd, &info) < 0) {
+			debug(D_NOTICE, "Cannot open vault entry %s: %s", f->cached_name, strerror(errno));
+			if (fd >= 0) {
+				close(fd);
+			}
+			return VINE_APP_FAILURE;
+		}
+		length = info.st_size;
+		mode = info.st_mode & 0777;
+	}
+
+	vine_manager_send(q, w, "put %s %d %lld\n", f->cached_name, f->cache_level, (long long)length);
+	vine_manager_send(q, w, "file %s %lld 0%o 0\n", f->cached_name, (long long)length, mode);
+	time_t stoptime = time(0) + vine_manager_transfer_time(q, w, length);
+	int64_t actual = data ? link_putlstring(w->link, data, length, stoptime) : link_stream_from_fd(w->link, fd, length, stoptime);
+	if (fd >= 0) {
+		close(fd);
+	}
+	if (actual != length) {
+		*total_bytes = 0;
+		return VINE_WORKER_FAILURE;
+	}
+	*total_bytes = length;
+	return VINE_SUCCESS;
+}
+
+/*
 Send a single input file of any type to the given worker, and record the performance.
 If the file has a chained dependency, send that first.
 */
@@ -349,8 +393,14 @@ static vine_result_code_t vine_manager_put_input_file(struct vine_manager *q, st
 		break;
 
 	case VINE_TEMP:
-		debug(D_VINE, "%s (%s) will use temp file %s", w->hostname, w->addrport, f->source);
-		// Do nothing.  Temporary files are created and used in place.
+		/* A temporary file is created and used in place, or comes from a peer as a URL substitute, except for a
+		 * small checkpoint in the vault, which goes with the task. */
+		if (vine_manager_data_service_vault_small_file(q, f)) {
+			debug(D_VINE, "%s (%s) needs vault file %s as %s", w->hostname, w->addrport, f->cached_name, m->remote_name);
+			result = vine_manager_put_vault_file(q, w, f, &total_bytes);
+		} else {
+			debug(D_VINE, "%s (%s) will use temp file %s", w->hostname, w->addrport, f->source);
+		}
 		break;
 	}
 
@@ -367,7 +417,7 @@ static vine_result_code_t vine_manager_put_input_file(struct vine_manager *q, st
 		q->stats->bytes_sent += total_bytes;
 
 		// Write to the transaction log.
-		if (f->type == VINE_FILE || f->type == VINE_BUFFER) {
+		if (f->type == VINE_FILE || f->type == VINE_BUFFER || (f->type == VINE_TEMP && total_bytes > 0)) {
 			vine_txn_log_write_transfer(q, w, t, m, f, total_bytes, elapsed_time, open_time, 1);
 		}
 

@@ -56,7 +56,7 @@ static void vine_transfer_handler(struct link *lnk, struct vine_cache *cache)
 	if (link_readline(lnk, line, sizeof(line), time(0) + command_timeout)) {
 		if (sscanf(line, "get %s", filename_encoded) == 1) {
 			url_decode(filename_encoded, filename, sizeof(filename));
-			vine_transfer_put_any(lnk, cache, filename, VINE_TRANSFER_MODE_ANY, time(0) + transfer_timeout);
+			vine_transfer_put_any(lnk, cache, filename, VINE_TRANSFER_MODE_ANY, transfer_timeout);
 		} else {
 			debug(D_VINE, "invalid peer transfer message: %s\n", line);
 		}
@@ -120,7 +120,7 @@ static void vine_transfer_process(struct vine_cache *cache, pid_t worker_pid)
 	}
 }
 
-int vine_transfer_server_start(struct vine_cache *cache, int port_min, int port_max)
+int vine_transfer_server_start(struct vine_cache *cache, struct link *manager, int port_min, int port_max)
 {
 	transfer_link = link_serve_range(port_min, port_max);
 
@@ -131,7 +131,8 @@ int vine_transfer_server_start(struct vine_cache *cache, int port_min, int port_
 	pid_t worker_pid = getpid();
 	transfer_server_pid = fork();
 	if (transfer_server_pid == 0) {
-		// consider closing additional resources here?
+		/* Close only the inherited descriptor without flushing or shutting down the Worker TLS session. */
+		close(link_fd(manager));
 		change_process_title("vine_worker [transfer server]");
 		vine_transfer_process(cache, worker_pid);
 		_exit(0);

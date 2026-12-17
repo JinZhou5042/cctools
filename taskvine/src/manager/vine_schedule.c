@@ -10,6 +10,7 @@ See the file COPYING for details.
 #include "vine_file.h"
 #include "vine_file_replica.h"
 #include "vine_file_replica_table.h"
+#include "vine_manager_data_service.h"
 #include "vine_mount.h"
 
 #include "debug.h"
@@ -21,7 +22,7 @@ See the file COPYING for details.
 #include "random.h"
 #include "rmonitor_types.h"
 #include "rmsummary.h"
-#include "hash_table.h"
+#include "set.h"
 
 #include <limits.h>
 #include <math.h>
@@ -379,12 +380,55 @@ static int count_worker_free_cores(struct vine_manager *q, struct vine_worker_in
 	return free_cores;
 }
 
+/* Return true if a holder of @receiving, an input of @t that comes inline into the vault and has no transfer source
+ * until it is published, lacks a large temporary input of @t. Running @t on that holder now would fetch the large
+ * input over the network, while the receive takes milliseconds. The cost is one lookup per large input and holder of
+ * @receiving, usually its producer alone. */
+static int receiving_input_draws_task_away(struct vine_manager *q, struct vine_task *t, struct vine_file *receiving)
+{
+	struct set *producers = hash_table_lookup(q->file_worker_table, receiving->cached_name);
+	struct vine_mount *m;
+	LIST_ITERATE(t->input_mounts, m)
+	{
+		if (!m || !m->file || m->file->type != VINE_TEMP || m->file->size <= VINE_DATA_INLINE_BYTES) {
+			continue;
+		}
+		if (!producers) {
+			return 1;
+		}
+		struct vine_worker_info *w;
+		int iteration;
+		SET_ITERATE(producers, iteration, w)
+		{
+			if (!vine_file_replica_table_lookup(w, m->file->cached_name)) {
+				return 1;
+			}
+		}
+	}
+	return 0;
+}
+
 /* Select the best worker for this task, based on the current scheduling mode. */
 
 struct vine_worker_info *vine_schedule_task_to_worker(struct vine_manager *q, struct vine_task *t)
 {
 	if (!q || !t) {
 		return NULL;
+	}
+
+	/* A task that reads a large temporary input and an input still coming inline into the vault waits for that
+	 * receive, unless the holders of the inline input hold the large inputs too. Otherwise only those holders could
+	 * take it now, usually the small input's producer, which then fetches the large inputs over the network. Only a
+	 * worker that holds every such input can take the task, so the holders of the first one decide. */
+	struct vine_mount *input;
+	LIST_ITERATE(t->input_mounts, input)
+	{
+		if (vine_manager_data_service_receiving_inline(q, input->file)) {
+			if (receiving_input_draws_task_away(q, t, input->file)) {
+				return NULL;
+			}
+			break;
+		}
 	}
 
 	/* first sort by the strategy-specific criterion, then run @check_worker_against_task on the sorted list */

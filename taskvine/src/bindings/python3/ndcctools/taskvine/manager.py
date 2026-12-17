@@ -150,10 +150,14 @@ class Manager(object):
 
             ssl_key, ssl_cert = self._setup_ssl(ssl, run_info_path)
 
-            # use port = 0, as a port range has been set with set_port_range
-            set_port_range(port)
-            self._taskvine = cvine.vine_ssl_create(0, ssl_key, ssl_cert)
-            unset_port_range()
+            if isinstance(port, int) and port > 0 and "VINE_PORT" not in os.environ:
+                # a range of this one port would leave none for the data port of the manager
+                self._taskvine = cvine.vine_ssl_create(port, ssl_key, ssl_cert)
+            else:
+                # use port = 0, as a port range has been set with set_port_range
+                set_port_range(port)
+                self._taskvine = cvine.vine_ssl_create(0, ssl_key, ssl_cert)
+                unset_port_range()
 
             if ssl_key:
                 self._using_ssl = True
@@ -347,6 +351,16 @@ class Manager(object):
     @property
     def port(self):
         return cvine.vine_port(self._taskvine)
+
+    ##
+    # Get the port on which the manager serves checkpoints to workers.
+    # It is a free port of the same range as @ref port.
+    # @code
+    # >>> print(q.data_port)
+    # @endcode
+    @property
+    def data_port(self):
+        return cvine.vine_data_port(self._taskvine)
 
     ##
     # Whether the manager is using ssl to talk to workers
@@ -1917,6 +1931,30 @@ class Manager(object):
     # @return 1 if the file was reset, 0 otherwise.
     def reset_temp(self, file):
         return cvine.vine_temp_reset(self._taskvine, file._file)
+
+    ##
+    # Keep a copy of a temporary file in the manager's vault, so it outlives
+    # the workers that hold it. The copy is made in the background. Tasks that
+    # read the file get it from the vault when no worker holds it, and
+    # @ref fetch_file reads it. The copy is removed when the file is pruned or
+    # undeclared. The vault is bounded by the tuning parameters
+    # vault-disk-limit and vault-memory-limit.
+    #
+    # @param self    The manager.
+    # @param file    A temporary file, created by a task that completed.
+    # @return 1 if the copy is in the vault or being made, 0 if the manager
+    # receives as many copies as it can at once (try again later), -1 if no
+    # connected worker holds the file, and -2 if the vault is full.
+    def checkpoint_file(self, file):
+        return cvine.vine_checkpoint_file(self._taskvine, file._file)
+
+    ##
+    # Whether the manager's vault holds a complete copy of a file.
+    #
+    # @param self    The manager.
+    # @param file    A file object.
+    def file_has_checkpoint(self, file):
+        return bool(cvine.vine_file_has_checkpoint(self._taskvine, file._file))
 
     # Deprecated, for backwards compatibility.
     def remove_file(self, file):

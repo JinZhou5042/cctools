@@ -45,6 +45,8 @@ typedef enum {
 } vine_cache_status_t;
 
 struct vine_cache * vine_cache_create( const char *cachedir, int max_procs );
+/* Save the control connection peer address and the Manager data port. */
+int vine_cache_set_manager_transfer(struct vine_cache *c, const char *ip, int port);
 void vine_cache_delete( struct vine_cache *c );
 void vine_cache_load( struct vine_cache *c );
 void vine_cache_scan( struct vine_cache *c, struct link *manager );

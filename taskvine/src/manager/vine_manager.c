@@ -5,6 +5,7 @@ See the file COPYING for details.
 */
 
 #include "vine_manager.h"
+#include "vine_manager_data_service.h"
 #include "vine_blocklist.h"
 #include "vine_counters.h"
 #include "vine_current_transfers.h"
@@ -272,6 +273,13 @@ static int workers_with_tasks(struct vine_manager *q)
 static char *link_to_hash_key(struct link *link)
 {
 	return string_format("0x%p", link);
+}
+
+/* Tell a worker the manager's data port. */
+
+static int send_manager_transfer_port(struct vine_manager *q, struct vine_worker_info *w)
+{
+	return vine_manager_send(q, w, "manager_transfer_port %d\n", vine_manager_data_service_port(q->ds));
 }
 
 /*
@@ -833,6 +841,11 @@ static vine_msg_code_t vine_manager_recv_no_retry(struct vine_manager *q, struct
 
 	debug(D_VINE, "rx from %s (%s): %s", w->hostname, w->addrport, line);
 
+	/* The data of an inline reply follows its header, also from a worker that is being removed. */
+	if (string_prefix_is(line, "inline-")) {
+		return vine_manager_data_service_inline_reply(q, w, line) ? VINE_MSG_PROCESSED : VINE_MSG_FAILURE;
+	}
+
 	if (!w || w->pending_removal) {
 		// message from zombie beyond the grave muahaha, marked it as processed and do nothing else.
 		// effectively we are soaking the link for the already in-flight messages.
@@ -895,6 +908,10 @@ vine_msg_code_t vine_manager_recv(struct vine_manager *q, struct vine_worker_inf
 	vine_msg_code_t result = VINE_MSG_PROCESSED;
 
 	do {
+		/* The reply follows the data of an inline reply that is still arriving. */
+		if (vine_manager_data_service_inline_read(q, w, time(0) + q->long_timeout) < 0) {
+			return VINE_MSG_FAILURE;
+		}
 		result = vine_manager_recv_no_retry(q, w, line, length);
 	} while (result == VINE_MSG_PROCESSED);
 
@@ -1206,6 +1223,8 @@ void vine_manager_remove_worker(struct vine_manager *q, struct vine_worker_info 
 	}
 
 	vine_txn_log_write_worker(q, w, 1, reason);
+
+	vine_manager_data_service_remove_worker(q->ds, w);
 
 	hash_table_remove(q->worker_table, w->hashkey);
 	hash_table_remove(q->workers_with_watched_file_updates, w->hashkey);
@@ -1803,6 +1822,9 @@ static vine_msg_code_t handle_taskvine(struct vine_manager *q, struct vine_worke
 		 * also, don't return VINE_MSG_PROCESSED, as it would trigger do-while loop in vine_manager_recv().
 		 * Must keep w pointer valid until message processing completes, then cleanup safely. */
 		w->draining = 1;
+		return VINE_MSG_FAILURE;
+	}
+	if (!send_manager_transfer_port(q, w)) {
 		return VINE_MSG_FAILURE;
 	}
 
@@ -2769,6 +2791,17 @@ static vine_result_code_t handle_worker(struct vine_manager *q, struct link *l)
 	if (!w)
 		return VINE_WORKER_FAILURE;
 
+	/* Read what arrived of an inline reply's data without waiting for the rest, so a partial reply never stalls the
+	 * manager. The next message is read only after the data. */
+	if (vine_manager_data_service_inline_pending(q, w)) {
+		if (vine_manager_data_service_inline_read(q, w, LINK_NOWAIT) < 0) {
+			q->stats->workers_lost++;
+			handle_worker_failure(q, w);
+			return VINE_WORKER_FAILURE;
+		}
+		return VINE_SUCCESS;
+	}
+
 	vine_msg_code_t mcode;
 	mcode = vine_manager_recv_no_retry(q, w, line, sizeof(line));
 
@@ -2832,6 +2865,10 @@ static int build_poll_table(struct vine_manager *q)
 	q->poll_table[0].events = LINK_READ;
 	q->poll_table[0].revents = 0;
 	n = 1;
+
+	// Next are the links of the data service.
+	vine_manager_data_service_poll(q->ds, &q->poll_table[n]);
+	n += VINE_DATA_POLL_LINKS;
 
 	// For every worker in the hash table, add an item to the poll table
 	HASH_TABLE_ITERATE(q->worker_table, key, w)
@@ -3592,6 +3629,18 @@ int vine_manager_transfer_capacity_available(struct vine_manager *q, struct vine
 			m->substitute = NULL;
 		}
 
+		/* A small checkpoint in the vault goes with the task over the control connection, which costs less than a
+		 * transfer of its own from a peer or the data port and needs no transfer capacity. */
+		if (vine_manager_data_service_vault_small_file(q, m->file)) {
+			continue;
+		}
+
+		/* A small file that comes inline into the vault goes with the task once it is published, which costs less
+		 * than a transfer from a peer. */
+		if (vine_manager_data_service_receiving_inline(q, m->file)) {
+			return 0;
+		}
+
 		/* Provide a substitute file object to describe the peer. */
 		if (!(m->file->flags & VINE_PEER_NOSHARE) && (m->file->cache_level > VINE_CACHE_LEVEL_TASK)) {
 			if ((peer = vine_file_replica_table_find_worker(q, m->file->cached_name))) {
@@ -3604,6 +3653,26 @@ int vine_manager_transfer_capacity_available(struct vine_manager *q, struct vine
 
 		/* If that resulted in a match, move on to the next file. */
 		if (found_match) {
+			continue;
+		}
+
+		/*
+		Files in the data service vault are delivered through the data port, whatever their type.
+		A VINE_FILE in the vault is Manager-local data, such as application inputs. A VINE_TEMP in the vault is
+		a task output with a checkpoint copy, so it stays recoverable after the copy is removed. Like any URL
+		source, the vault entry is limited by file-source-max-transfers.
+		A small VINE_FILE is the exception: the manager sends it at dispatch like any other local file.
+		*/
+		int small_local_file = m->file->type == VINE_FILE && m->file->size <= VINE_DATA_INLINE_BYTES;
+		if (!small_local_file && vine_manager_data_service_vault_contains(q, m->file)) {
+			char *source = string_format("manager://%s", m->file->cached_name);
+			if (vine_current_transfers_url_in_use(q, source) >= q->file_source_max_transfers) {
+				free(source);
+				return 0;
+			}
+			m->substitute = vine_file_substitute_url(m->file, source, NULL);
+			free(source);
+			debug(D_VINE, "vault hit: task %d file %s", t->task_id, m->file->cached_name);
 			continue;
 		}
 
@@ -4306,7 +4375,16 @@ struct vine_manager *vine_ssl_create(int port, const char *key, const char *cert
 		link_address_local(q->manager_link, address, &q->port);
 	}
 
-	debug(D_VINE, "manager start");
+	q->ds = vine_manager_data_service_create(runtime_dir);
+	if (!q->ds) {
+		debug(D_NOTICE, "Could not create the data service of the manager.");
+		link_close(q->manager_link);
+		free(runtime_dir);
+		free(q);
+		return NULL;
+	}
+
+	debug(D_VINE, "manager start on port %d with data port %d", q->port, vine_manager_data_service_port(q->ds));
 
 	q->runtime_directory = runtime_dir;
 
@@ -4591,6 +4669,11 @@ int vine_port(struct vine_manager *q)
 	}
 }
 
+int vine_data_port(struct vine_manager *q)
+{
+	return q ? vine_manager_data_service_port(q->ds) : 0;
+}
+
 void vine_set_scheduler(struct vine_manager *q, vine_schedule_t algorithm)
 {
 	q->worker_selection_algorithm = algorithm;
@@ -4693,6 +4776,8 @@ void vine_delete(struct vine_manager *q)
 	/* now that the manager is shutting down, worker removals are not an invalid event, so we
 	 * disable the immediate recovery to avoid submitting recovery tasks for lost files */
 	q->immediate_recovery = 0;
+	vine_manager_data_service_delete(q->ds);
+	q->ds = NULL;
 
 	vine_fair_write_workflow_info(q);
 
@@ -5422,8 +5507,10 @@ static int poll_active_workers(struct vine_manager *q, int stoptime)
 	int i;
 	int workers_failed = 0;
 
-	/* Consider all active connections of any kind. */
-	for (i = 1; i < n; i++) {
+	vine_manager_data_service_handle(q, &q->poll_table[1]);
+
+	/* Consider all active connections of workers, which follow the other links. */
+	for (i = 1 + VINE_DATA_POLL_LINKS; i < n; i++) {
 
 		/* If there is pending input data on that connection. */
 		if (q->poll_table[i].revents) {
@@ -6296,6 +6383,14 @@ int vine_tune(struct vine_manager *q, const char *name, double value)
 	} else if (!strcmp(name, "worker-source-max-transfers")) {
 		q->worker_source_max_transfers = MAX(1, (int)value);
 
+	} else if (!strcmp(name, "vault-disk-limit")) {
+		/* Gigabytes of checkpoint data the data service vault may hold. Zero means unlimited. */
+		vine_manager_data_service_vault_set_limit(q->ds, (int64_t)(MAX(0, value) * 1e9));
+
+	} else if (!strcmp(name, "vault-memory-limit")) {
+		/* Gigabytes of small checkpoints the vault holds in memory before it writes them to disk. Zero writes all. */
+		vine_manager_data_service_vault_set_memory_limit(q->ds, (int64_t)(MAX(0, value) * 1e9));
+
 	} else if (!strcmp(name, "load-from-shared-filesystem")) {
 		q->load_from_shared_fs_enabled = !!((int)value);
 
@@ -6404,6 +6499,7 @@ void vine_get_stats(struct vine_manager *q, struct vine_stats *s)
 
 	// info about resources
 	s->bandwidth = vine_get_effective_bandwidth(q);
+	s->vault_bytes = vine_manager_data_service_vault_get_usage(q->ds);
 	struct vine_resources rtotal, rmin, rmax;
 	int64_t inuse_cache = 0;
 	aggregate_workers_resources(q, &rtotal, &rmin, &rmax, &inuse_cache, NULL);
@@ -6827,6 +6923,11 @@ int vine_prune_file(struct vine_manager *m, struct vine_file *f)
 
 	int pruned_replica_count = 0;
 
+	/* A vault entry of a temporary file is one of its replicas. A VINE_FILE vault entry is Manager-local data. */
+	if (f->type == VINE_TEMP) {
+		vine_manager_data_service_vault_remove(m->ds, f);
+	}
+
 	/* delete all of the replicas present at remote workers. */
 	struct set *source_workers = hash_table_lookup(m->file_worker_table, f->cached_name);
 	if (source_workers && set_size(source_workers) > 0) {
@@ -6842,6 +6943,19 @@ int vine_prune_file(struct vine_manager *m, struct vine_file *f)
 	}
 
 	return pruned_replica_count;
+}
+
+int vine_checkpoint_file(struct vine_manager *m, struct vine_file *f)
+{
+	if (!m || !f) {
+		return VINE_CHECKPOINT_NO_SOURCE;
+	}
+	return vine_manager_data_service_checkpoint(m, f, NULL, NULL);
+}
+
+int vine_file_has_checkpoint(struct vine_manager *m, struct vine_file *f)
+{
+	return vine_manager_data_service_vault_contains(m, f);
 }
 
 /*
@@ -6873,6 +6987,11 @@ void vine_undeclare_file(struct vine_manager *m, struct vine_file *f)
 	*/
 	if (!m) {
 		return;
+	}
+
+	/* vine_prune_file() removes the vault entry of a temporary file itself. */
+	if (f->type != VINE_TEMP) {
+		vine_manager_data_service_vault_remove(m->ds, f);
 	}
 
 	/* First prune the file on all workers */
@@ -7056,6 +7175,17 @@ const char *vine_fetch_file(struct vine_manager *m, struct vine_file *f)
 					errno = EIO;
 					return 0;
 				}
+			} else if (vine_manager_data_service_vault_contains(m, f)) {
+				/* No worker holds the file, but its checkpoint in the vault does. */
+				char *path = vine_manager_data_service_vault_path(m, f);
+				size_t length;
+				int loaded = path && copy_file_to_buffer(path, &f->data, &length);
+				free(path);
+				if (!loaded) {
+					errno = EIO;
+					return 0;
+				}
+				return f->data;
 			} else {
 				/* No replicas were currently available, but you can try again later. */
 				errno = EAGAIN;

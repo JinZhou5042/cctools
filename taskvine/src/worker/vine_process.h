@@ -11,6 +11,7 @@ See the file COPYING for details.
 #include "vine_task.h"
 
 #include "timestamp.h"
+#include "link.h"
 #include "path_disk_size_info.h"
 
 #include <unistd.h>

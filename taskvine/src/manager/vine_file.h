@@ -59,6 +59,17 @@ struct vine_file {
 	int origin_failures; // Failures to fetch this url or mini task from its origin since a worker last had it.
 	timestamp_t time_of_origin_failure; // When the last counted origin failure happened.
 	int refcount;       // Number of references from a task object, delete when zero.
+
+	/* The data service's index entry of this file's copy in the vault, or NULL when the vault holds none. The data
+	 * service sets and clears it with the entry, so the scheduler and dispatch learn whether a declared file is in the
+	 * vault without a lookup by cache name, which they otherwise make for every input of every task they consider. */
+	void *vault_entry;
+
+	/* The number of data service jobs of this file: checkpoint receives, including cancelled ones whose executors have
+	 * not returned, and writes of its vault entry to disk. The data service counts them as it indexes them by cache
+	 * name, so a vault removal of a file with no entry and no job, such as the second pruning of an output when it is
+	 * undeclared, costs no lookup by name. */
+	int vault_jobs;
 };
 
 struct vine_file * vine_file_create( const char *source, const char *cached_name, const char *data, size_t size, vine_file_type_t type, struct vine_task *mini_task, vine_cache_level_t cache_level, vine_file_flags_t flags);

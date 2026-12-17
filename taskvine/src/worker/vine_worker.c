@@ -15,6 +15,7 @@ See the file COPYING for details.
 #include "vine_resources.h"
 #include "vine_sandbox.h"
 #include "vine_transfer.h"
+#include "vine_transfer_receive.h"
 #include "vine_transfer_server.h"
 #include "vine_watcher.h"
 #include "vine_worker_options.h"
@@ -76,6 +77,7 @@ See the file COPYING for details.
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/types.h>
+#include <sys/wait.h>
 
 /***************************************************************/
 /* Primary Worker Data Structures for Tracking Tasks and Files */
@@ -98,9 +100,11 @@ static struct list *procs_waiting = NULL;
 
 /* An asynchronous message pending to be sent. */
 struct async_message {
-	struct link *link; // The link to the manager that the message is for.
-	char *text;	   // The whole message.
-	size_t sent;	   // Number of bytes already written to the link.
+	struct link *link;  // The link to the manager that the message is for.
+	char *text;	    // The whole message, a line that the bytes of a file may follow.
+	size_t length;	    // Number of bytes of the message.
+	size_t line_length; // Number of bytes before those of a file, which the debug log shows.
+	size_t sent;	    // Number of bytes already written to the link.
 };
 
 /* List of asynchronous messages (struct async_message) pending to be sent to the manager */
@@ -209,17 +213,15 @@ extern int vine_hack_do_not_compute_cached_name;
 
 static int write_async_message(struct link *l, struct async_message *async_message, time_t stoptime)
 {
-	size_t length = strlen(async_message->text);
-
-	ssize_t result = link_write(l, async_message->text + async_message->sent, length - async_message->sent, stoptime);
+	ssize_t result = link_write(l, async_message->text + async_message->sent, async_message->length - async_message->sent, stoptime);
 	if (result > 0) {
 		if (async_message->sent == 0) {
-			debug(D_VINE, "tx: %s", async_message->text);
+			debug(D_VINE, "tx: %.*s", (int)async_message->line_length, async_message->text);
 		}
 		async_message->sent += result;
 	}
 
-	return async_message->sent == length;
+	return async_message->sent == async_message->length;
 }
 
 /*
@@ -300,6 +302,21 @@ void deliver_async_messages(struct link *l)
 	}
 }
 
+/* Add a message to those pending for the manager, and take over its text. */
+
+static void queue_async_message(struct link *l, char *text, size_t length, size_t line_length)
+{
+	struct async_message *async_message = xxmalloc(sizeof(*async_message));
+	async_message->link = l;
+	async_message->text = text;
+	async_message->length = length;
+	async_message->line_length = line_length;
+	async_message->sent = 0;
+
+	list_push_tail(pending_async_messages, async_message);
+	deliver_async_messages(l); // attempt to deliver message, will be delivered later if buffer is full.
+}
+
 /* Buffer an asynchronous message to be sent to the manager */
 
 void send_async_message(struct link *l, const char *fmt, ...)
@@ -316,17 +333,69 @@ void send_async_message(struct link *l, const char *fmt, ...)
 		fatal("message to the manager is %d bytes, more than VINE_LINE_MAX", length);
 	}
 
-	struct async_message *async_message = xxmalloc(sizeof(*async_message));
-	async_message->link = l;
-	async_message->text = xxmalloc(length + 1);
-	async_message->sent = 0;
-
+	char *text = xxmalloc(length + 1);
 	va_start(va, fmt);
-	vsnprintf(async_message->text, length + 1, fmt, va);
+	vsnprintf(text, length + 1, fmt, va);
 	va_end(va);
 
-	list_push_tail(pending_async_messages, async_message);
-	deliver_async_messages(l); // attempt to deliver message, will be delivered later if buffer is full.
+	queue_async_message(l, text, length, length);
+}
+
+/*
+Answer a manager request for the data of a cached file over the control link: "inline-data <name> <length> <mode>"
+followed by the bytes, or "inline-error <name> <errno>". The manager asks only for small files, so a connection of
+their own, which costs more than the file and occupies an entry of the host's connection tracking table for minutes,
+is not needed. A file larger than limit or not a regular file, such as a directory, is refused with EFBIG or EISDIR,
+and the manager then fetches it over a connection, as it does larger files. The reply is an
+asynchronous message: the manager may be writing a large put to this worker, so neither side may wait for the other.
+*/
+
+static int do_inline_get(struct link *manager, const char *cachename, int64_t limit)
+{
+	char cachename_encoded[VINE_LINE_MAX];
+	url_encode(cachename, cachename_encoded, sizeof(cachename_encoded));
+
+	int error = 0;
+	int fd = -1;
+	struct stat info;
+	char *text = NULL;
+	size_t line_length = 0;
+
+	if (!cachename[0] || strchr(cachename, '/') || !strcmp(cachename, ".") || !strcmp(cachename, "..")) {
+		error = EACCES;
+	} else {
+		char *path = vine_cache_data_path(cache_manager, cachename);
+		/* A FIFO would block the open until a writer comes, which never does. */
+		fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+		free(path);
+		if (fd < 0 || fstat(fd, &info) < 0) {
+			error = errno;
+		} else if (!S_ISREG(info.st_mode)) {
+			error = EISDIR;
+		} else if (info.st_size > limit) {
+			error = EFBIG;
+		} else {
+			/* The reply is one message, the line and then the bytes of the file. */
+			line_length = strlen(cachename_encoded) + 64;
+			text = xxmalloc(line_length + info.st_size + 1);
+			line_length = snprintf(text, line_length, "inline-data %s %lld %o\n", cachename_encoded, (long long)info.st_size, (unsigned)(info.st_mode & 0777));
+			if (full_read(fd, text + line_length, info.st_size) != info.st_size) {
+				error = EIO;
+			}
+		}
+	}
+	if (fd >= 0) {
+		close(fd);
+	}
+
+	if (error) {
+		debug(D_VINE, "cannot send %s inline: %s", cachename, strerror(error));
+		send_async_message(manager, "inline-error %s %d\n", cachename_encoded, error);
+		free(text);
+	} else {
+		queue_async_message(manager, text, line_length + info.st_size, line_length);
+	}
+	return 1;
 }
 
 /* Send asynchronous task completion messages for current complete processes */
@@ -1078,12 +1147,12 @@ static int do_put(struct link *manager, const char *cachename, vine_cache_level_
 
 	timestamp_t start = timestamp_get();
 	char *error_message = NULL;
-	int r = vine_transfer_get_any(manager, transfer_dir, &actual_size, &mode, &mtime, time(0) + options->active_timeout, &error_message);
+	int r = vine_transfer_get_any(manager, transfer_dir, &actual_size, &mode, &mtime, options->active_timeout, &error_message);
 	timestamp_t stop = timestamp_get();
 
 	/* XXX actual_size should equal expected size, but only for a simple file, not a dir. */
 
-	if (r) {
+	if (r == 1) {
 		vine_cache_add_file(cache_manager, cachename, transfer_path, cache_level, mode, actual_size, mtime, start, stop - start, manager);
 	} else {
 		trash_file(transfer_path);
@@ -1092,7 +1161,7 @@ static int do_put(struct link *manager, const char *cachename, vine_cache_level_
 	free(transfer_path);
 	free(transfer_dir);
 
-	return r;
+	return r == 1;
 }
 
 /*
@@ -1380,6 +1449,11 @@ static int handle_manager(struct link *manager)
 	if (recv_message(manager, line, sizeof(line), options->idle_stoptime)) {
 		if (sscanf(line, "task %" SCNd64, &task_id) == 1) {
 			r = do_task(manager, task_id, time(0) + options->active_timeout);
+		} else if (sscanf(line, "manager_transfer_port %" SCNd64, &length) == 1) {
+			char manager_ip[LINK_ADDRESS_MAX];
+			int manager_port;
+			r = length > 0 && length <= 65535 && link_address_remote(manager, manager_ip, &manager_port) &&
+			    vine_cache_set_manager_transfer(cache_manager, manager_ip, (int)length);
 		} else if (sscanf(line, "put %s %d %" SCNd64, filename_encoded, &cache_level, &length) == 3) {
 			url_decode(filename_encoded, filename, sizeof(filename));
 			r = do_put(manager, filename, cache_level, length);
@@ -1404,12 +1478,15 @@ static int handle_manager(struct link *manager)
 		} else if (sscanf(line, "unlink %s", filename_encoded) == 1) {
 			url_decode(filename_encoded, filename, sizeof(filename));
 			r = do_unlink(manager, filename);
+		} else if (sscanf(line, "inline-get %s %" SCNd64, filename_encoded, &length) == 2) {
+			url_decode(filename_encoded, filename, sizeof(filename));
+			r = do_inline_get(manager, filename, length);
 		} else if (sscanf(line, "getfile %s", filename_encoded) == 1) {
 			url_decode(filename_encoded, filename, sizeof(filename));
-			r = vine_transfer_put_any(manager, cache_manager, filename, VINE_TRANSFER_MODE_FILE_ONLY, time(0) + options->active_timeout);
+			r = finish_async_message(manager) && vine_transfer_put_any(manager, cache_manager, filename, VINE_TRANSFER_MODE_FILE_ONLY, options->active_timeout);
 		} else if (sscanf(line, "get %s", filename_encoded) == 1) {
 			url_decode(filename_encoded, filename, sizeof(filename));
-			r = vine_transfer_put_any(manager, cache_manager, filename, VINE_TRANSFER_MODE_ANY, time(0) + options->active_timeout);
+			r = finish_async_message(manager) && vine_transfer_put_any(manager, cache_manager, filename, VINE_TRANSFER_MODE_ANY, options->active_timeout);
 		} else if (sscanf(line, "kill %" SCNd64, &task_id) == 1) {
 			if (task_id >= 0) {
 				r = do_kill(task_id);
@@ -2037,7 +2114,7 @@ static int vine_worker_serve_manager_by_hostport(const char *host, int port, con
 	vine_cache_load(cache_manager);
 
 	/* Start the transfer server, which serves up the cache directory. */
-	if (!vine_transfer_server_start(cache_manager, options->transfer_port_min, options->transfer_port_max)) {
+	if (!vine_transfer_server_start(cache_manager, manager, options->transfer_port_min, options->transfer_port_max)) {
 		fprintf(stderr, "vine_worker: unable to bind transfer port (check --transfer-port or cluster permissions)\n");
 	}
 
