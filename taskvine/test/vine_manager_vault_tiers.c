@@ -355,7 +355,7 @@ static void check_one_tier(const char *scratch, const char *lower)
 	if (!create_manager()) {
 		return;
 	}
-	CHECK(vine_add_vault_tier(m, lower, 0), "an unlimited tier is added below an 8 MB vault");
+	CHECK(vine_add_vault_tier(m, lower, 0, 0), "an unlimited tier is added below an 8 MB vault");
 	char *run = find_run_directory(lower);
 
 	pid_t worker = start_worker(scratch, "worker-1");
@@ -485,9 +485,9 @@ static void check_chain(const char *scratch, const char *middle, const char *low
 	if (!create_manager()) {
 		return;
 	}
-	CHECK(vine_add_vault_tier(m, middle, 40 * MB) && vine_add_vault_tier(m, lower, 0), "chain: a 40 MB tier and an unlimited one are added below an 8 MB vault");
+	CHECK(vine_add_vault_tier(m, middle, 40 * MB, 0) && vine_add_vault_tier(m, lower, 0, 0), "chain: a 40 MB tier and an unlimited one are added below an 8 MB vault");
 	errno = 0;
-	CHECK(!vine_add_vault_tier(m, middle, 0) && errno == EINVAL, "chain: no tier is added below an unlimited one");
+	CHECK(!vine_add_vault_tier(m, middle, 0, 0) && errno == EINVAL, "chain: no tier is added below an unlimited one");
 	char *run1 = find_run_directory(middle);
 	char *run2 = find_run_directory(lower);
 

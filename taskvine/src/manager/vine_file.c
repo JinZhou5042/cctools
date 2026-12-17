@@ -150,6 +150,7 @@ void vine_file_reset(struct vine_file *f)
 	f->size = 0;
 	f->mtime = 0;
 	f->checkpoint_deferred = 0;
+	f->vault_store_refused = 0;
 
 	free(f->data);
 	f->data = 0;
