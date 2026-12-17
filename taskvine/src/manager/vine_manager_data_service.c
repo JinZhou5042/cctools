@@ -13,6 +13,7 @@
 #include "list.h"
 #include "set.h"
 #include "macros.h"
+#include "random.h"
 #include "stringtools.h"
 #include "thread_pool.h"
 #include "url_encode.h"
@@ -87,6 +88,9 @@ struct vine_manager_data_service {
 	struct list *ready;		   /* Queue jobs returned by executors. */
 	pthread_mutex_t lock;		   /* Protect the ready queue, cancellation, completion, active links, and removals. */
 	int stopping;			   /* Prevent new connections while executors are being stopped. */
+	struct itable *waiting;		   /* Maps token -> receive waiting for its Worker to connect back. */
+	uint64_t next_token;		   /* Token of the next receive from a Worker that connects back. Never zero. */
+	time_t next_expiry;		   /* Earliest time to look for receives whose Worker did not connect back. */
 	struct itable *inline_requests;	   /* Maps source Worker -> list of inline_request, in the order they were sent. */
 	struct list *removals;		   /* Paths to delete: removed entries, renamed out of the vault's names. */
 	int removing;			   /* Set while an executor deletes the paths in removals. */
@@ -134,6 +138,8 @@ struct transfer_job {
 	int64_t received;				   /* Record the bytes published by a successful receive. */
 	void (*complete)(void *, struct vine_file *, int); /* Report a checkpoint result on the Manager thread. */
 	void *argument;					   /* Borrow the caller's completion context. */
+	uint64_t token;					   /* Nonzero while the receive waits for its Worker to connect back. */
+	time_t deadline;				   /* Fail a waiting receive after this time. */
 	int timeout;					   /* Seconds the transfer may go without progress, from the Manager at admission. */
 	struct inline_request *request;			   /* The request whose reply this receive waits for, while it waits. */
 	char *data;					   /* Own the data of an inline reply to write, or borrow those of spilled. */
@@ -449,13 +455,59 @@ static void job_finish_locked(struct vine_manager_data_service *ds, struct trans
 	} while (result < 0 && errno == EINTR);
 }
 
-/* Serve one Worker request from the vault without any Manager table lookup. */
+/* Fail a receive that still waits for its Worker to connect back. Called with the lock held. */
+static void stop_waiting_locked(struct vine_manager_data_service *ds, struct transfer_job *job)
+{
+	itable_remove(ds->waiting, job->token);
+	job->token = 0;
+	job->success = 0;
+	job_finish_locked(ds, job);
+}
+
+static void transfer_run(void *argument);
+
+/* Hand the connection of a Worker that connected back to the receive waiting for it. The receive then runs on an
+ * executor of its own, so the connection holds a request slot only until it is identified. */
+static int attach_connect_back(struct transfer_job *job, uint64_t token)
+{
+	struct vine_manager_data_service *ds = job->owner;
+	pthread_mutex_lock(&ds->lock);
+	struct transfer_job *receive = token ? itable_lookup(ds->waiting, token) : NULL;
+	if (receive && !ds->stopping) {
+		itable_remove(ds->waiting, token);
+		receive->token = 0;
+		receive->link = job->link;
+		job->link = NULL;
+	} else {
+		receive = NULL;
+	}
+	pthread_mutex_unlock(&ds->lock);
+	if (!receive) {
+		debug(D_VINE, "data service: no receive waits for connect-back token %" PRIu64, token);
+		return 0;
+	}
+	debug(D_VINE, "checkpoint connected back: %s", receive->name);
+	if (!thread_pool_submit(ds->threads, transfer_run, receive)) {
+		pthread_mutex_lock(&ds->lock);
+		receive->success = 0;
+		job_finish_locked(ds, receive);
+		pthread_mutex_unlock(&ds->lock);
+	}
+	return 1;
+}
+
+/* Serve one Worker request from the vault without any Manager table lookup, or pass a connection that a Worker opened
+ * to send a file to the receive waiting for it. */
 static int serve_request(struct transfer_job *job)
 {
 	struct vine_manager_data_service *ds = job->owner;
 	char line[VINE_DATA_LINE_MAX], encoded[VINE_DATA_LINE_MAX];
 	int used = 0;
+	uint64_t token = 0;
 	int valid = (!job->password || link_auth_password(job->link, job->password, time(NULL) + job->timeout)) && link_readline(job->link, line, sizeof(line), time(NULL) + job->timeout);
+	if (valid && sscanf(line, "connect-back %" SCNu64 "%n", &token, &used) == 1 && !line[used]) {
+		return attach_connect_back(job, token);
+	}
 	valid = valid && sscanf(line, "get %4095s%n", encoded, &used) == 1 && !line[used];
 	if (!valid) {
 		return 0;
@@ -479,13 +531,17 @@ static void transfer_run(void *argument)
 	struct vine_manager_data_service *ds = job->owner;
 	pthread_mutex_lock(&ds->lock);
 	int stopping = ds->stopping || job->cancelled;
+	/* A Worker that connected back has already opened and authenticated the connection. */
+	struct link *link = job->link;
 	pthread_mutex_unlock(&ds->lock);
 	if (stopping) {
 		job->success = 0;
 	} else if (job->data) {
 		job->success = write_data(job);
+	} else if (job->file && link) {
+		job->success = receive_file(job);
 	} else if (job->file) {
-		struct link *link = link_connect(job->ip, job->port, time(NULL) + job->timeout);
+		link = link_connect(job->ip, job->port, time(NULL) + job->timeout);
 		pthread_mutex_lock(&ds->lock);
 		job->link = link;
 		stopping = ds->stopping || job->cancelled;
@@ -499,9 +555,16 @@ static void transfer_run(void *argument)
 	pthread_mutex_unlock(&ds->lock);
 }
 
-/* Hand an admitted job to an executor. Return zero if no executor took the job. */
+/* Hand an admitted job to an executor. A receive from a Worker that connects back waits without an executor until its
+ * connection arrives. Return zero if no executor took the job. */
 static int job_start(struct vine_manager_data_service *ds, struct transfer_job *job)
 {
+	if (job->token) {
+		pthread_mutex_lock(&ds->lock);
+		itable_insert(ds->waiting, job->token, job);
+		pthread_mutex_unlock(&ds->lock);
+		return 1;
+	}
 	return thread_pool_submit(ds->threads, transfer_run, job);
 }
 
@@ -533,8 +596,8 @@ static void fail_receive(struct vine_manager_data_service *ds, struct transfer_j
 }
 
 /* Cancel a receive without waiting for it. Its socket is shut down so a connected executor returns promptly, and a
- * receive that waits for an inline reply finishes at once. The reply of an inline request is then read and
- * discarded. */
+ * receive that waits for its Worker to connect back or for an inline reply finishes at once. The reply of an inline
+ * request is then read and discarded. */
 static void cancel_receive(struct vine_manager_data_service *ds, struct transfer_job *job)
 {
 	pthread_mutex_lock(&ds->lock);
@@ -542,7 +605,9 @@ static void cancel_receive(struct vine_manager_data_service *ds, struct transfer
 		receive_hold(ds, job, -1);
 	}
 	job->cancelled = 1;
-	if (job->request) {
+	if (job->token) {
+		stop_waiting_locked(ds, job);
+	} else if (job->request) {
 		job->request->job = NULL;
 		job->request = NULL;
 		job->success = 0;
@@ -551,6 +616,33 @@ static void cancel_receive(struct vine_manager_data_service *ds, struct transfer
 		shutdown(link_fd(job->link), SHUT_RDWR);
 	}
 	pthread_mutex_unlock(&ds->lock);
+}
+
+/* Fail receives whose Worker did not connect back in time. They are few, at most one per receive slot, and they are
+ * checked at most once a second. */
+static void expire_connect_backs(struct vine_manager_data_service *ds)
+{
+	time_t now = time(NULL);
+	if (now < ds->next_expiry) {
+		return;
+	}
+	ds->next_expiry = now + 1;
+	struct list *expired = list_create();
+	pthread_mutex_lock(&ds->lock);
+	uint64_t token;
+	struct transfer_job *job;
+	ITABLE_ITERATE(ds->waiting, token, job)
+	{
+		if (job->deadline <= now) {
+			list_push_tail(expired, job);
+		}
+	}
+	while ((job = list_pop_head(expired))) {
+		debug(D_VINE, "checkpoint %s: its Worker did not connect back", job->name);
+		stop_waiting_locked(ds, job);
+	}
+	pthread_mutex_unlock(&ds->lock);
+	list_delete(expired);
 }
 
 struct vine_manager_data_service *vine_manager_data_service_create(const char *runtime_directory)
@@ -567,7 +659,9 @@ struct vine_manager_data_service *vine_manager_data_service_create(const char *r
 	ds->removals = list_create();
 	ds->ready = list_create();
 	ds->vault_table = hash_table_create(0, 0);
+	ds->waiting = itable_create(0);
 	ds->inline_requests = itable_create(0);
+	ds->next_token = (uint64_t)random_int64() | 1;
 	ds->memory_limit = VINE_DATA_MEMORY_LIMIT;
 	ds->vault_directory = string_format("%s/staging/vault-XXXXXX", runtime_directory);
 	if (!mkdtemp(ds->vault_directory)) {
@@ -599,7 +693,7 @@ struct vine_manager_data_service *vine_manager_data_service_create(const char *r
 	}
 	/* Cancelled receives release their slots before their executors return, so allow one spare executor per slot. */
 	ds->threads = thread_pool_create(VINE_DATA_THREADS);
-	if (!ds->listener || !ds->notification || !ds->threads || !ds->vault_table || !ds->inline_requests || !ds->source_jobs) {
+	if (!ds->listener || !ds->notification || !ds->threads || !ds->vault_table || !ds->waiting || !ds->inline_requests || !ds->source_jobs) {
 		vine_manager_data_service_delete(ds);
 		return NULL;
 	}
@@ -626,7 +720,7 @@ void vine_manager_data_service_delete(struct vine_manager_data_service *ds)
 		thread_pool_delete(ds->threads);
 	}
 	/* Every executor has returned. A receive that the Manager has not released, because it was still running, waiting
-	 * for an inline reply, or ready but not yet taken by a Manager step, ends here as
+	 * for its Worker to connect back or for an inline reply, or ready but not yet taken by a Manager step, ends here as
 	 * cancelled. Nothing is published or reported, because the Manager and the callers' contexts are going away. */
 	while ((job = set_pop(ds->jobs))) {
 		if (job->file && !job->spill) {
@@ -645,6 +739,9 @@ void vine_manager_data_service_delete(struct vine_manager_data_service *ds)
 	list_clear(ds->removals, free);
 	list_delete(ds->removals);
 	list_delete(ds->ready);
+	if (ds->waiting) {
+		itable_delete(ds->waiting);
+	}
 	if (ds->inline_requests) {
 		uint64_t worker;
 		struct list *requests;
@@ -879,6 +976,7 @@ static void finish_receive(struct vine_manager *manager, struct transfer_job *jo
 void vine_manager_data_service_handle(struct vine_manager *manager, struct link_info *links)
 {
 	struct vine_manager_data_service *ds = manager->ds;
+	expire_connect_backs(ds);
 	for (unsigned i = 0; i < VINE_DATA_THREADS; i++) {
 		pthread_mutex_lock(&ds->lock);
 		struct transfer_job *job = list_pop_head(ds->ready);
@@ -914,6 +1012,37 @@ void vine_manager_data_service_handle(struct vine_manager *manager, struct link_
 	}
 }
 
+/* Prepare a receive over a connection of its own: a Worker that connects back gets a token to present. */
+static void prepare_connection(struct vine_manager *manager, struct transfer_job *job, struct vine_worker_info *worker)
+{
+	struct vine_manager_data_service *ds = manager->ds;
+	if (!worker->transfer_connect_back) {
+		return;
+	}
+	job->token = ds->next_token++;
+	if (!ds->next_token) {
+		ds->next_token = 1;
+	}
+	/* The Worker answers the request and connects within the minimum transfer timeout. Its connection may then
+	 * wait in the listener backlog while every request slot is busy, so it is allowed another one. */
+	job->deadline = time(NULL) + 2 * manager->minimum_transfer_timeout;
+}
+
+/* Ask a Worker that connects back to connect, for a started receive over a connection. */
+static void start_connection(struct vine_manager *manager, struct transfer_job *job, struct vine_worker_info *worker)
+{
+	struct vine_manager_data_service *ds = manager->ds;
+	/* The Worker connects to the data port and sends the token before it answers the native get. */
+	if (job->token && vine_manager_send(manager, worker, "connect-back %" PRIu64 "\n", job->token) < 0) {
+		pthread_mutex_lock(&ds->lock);
+		if (job->token) {
+			stop_waiting_locked(ds, job);
+		}
+		pthread_mutex_unlock(&ds->lock);
+		vine_manager_mark_worker_for_removal(manager, worker, VINE_WORKER_DISCONNECT_FAILURE);
+	}
+}
+
 /* Ask the source Worker for the data of a small file over its control connection. The request joins the Worker's list
  * of requests, whose replies arrive in order. A request that cannot be sent fails its receive at once, and its Worker is
  * removed, because part of the line may have left. */
@@ -946,9 +1075,15 @@ static void fall_back_to_connection(struct vine_manager *manager, struct transfe
 	receive_hold(manager->ds, job, -1);
 	job->inline_counted = 0;
 	receive_hold(manager->ds, job, 1);
-	if (!job_set_connection(manager->ds, job, worker) || !job_start(manager->ds, job)) {
+	if (!job_set_connection(manager->ds, job, worker)) {
 		fail_receive(manager->ds, job);
 	}
+	prepare_connection(manager, job, worker);
+	if (!job_start(manager->ds, job)) {
+		fail_receive(manager->ds, job);
+		return;
+	}
+	start_connection(manager, job, worker);
 }
 
 /* Parse "inline-data <name> <length> <mode>" with the name of fewer than size bytes, the length in decimal, the mode in
@@ -1192,14 +1327,18 @@ vine_manager_checkpoint_result_t vine_manager_data_service_checkpoint(struct vin
 		request->job = job;
 		job->request = request;
 		job->inline_counted = counted;
+	} else {
+		prepare_connection(manager, job, worker);
 	}
 	if (!job_submit(manager, job)) {
 		return VINE_CHECKPOINT_BUSY;
 	}
 	ds->vault_reserved += size;
-	debug(D_VINE, "checkpoint started: %s from %s:%d size=%" PRId64 " inline=%d vault_used=%" PRId64 " vault_reserved=%" PRId64 " vault_limit=%" PRId64, file->cached_name, worker->transfer_host, worker->transfer_port, size, inline_receive, ds->vault_used, ds->vault_reserved, ds->vault_limit);
+	debug(D_VINE, "checkpoint started: %s from %s:%d size=%" PRId64 " connect_back=%d inline=%d vault_used=%" PRId64 " vault_reserved=%" PRId64 " vault_limit=%" PRId64, file->cached_name, worker->transfer_host, worker->transfer_port, size, worker->transfer_connect_back, inline_receive, ds->vault_used, ds->vault_reserved, ds->vault_limit);
 	if (inline_receive) {
 		send_inline_request(manager, job, worker);
+	} else {
+		start_connection(manager, job, worker);
 	}
 	return VINE_CHECKPOINT_ADMITTED;
 }
