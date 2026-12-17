@@ -18,6 +18,7 @@
 #include "thread_pool.h"
 #include "url_encode.h"
 #include "vine_cached_name.h"
+#include "vine_current_transfers.h"
 #include "vine_schedule.h"
 #include "vine_transfer_receive.h"
 #include "vine_transfer_send.h"
@@ -61,6 +62,10 @@
 
 /* Bytes of checkpoints that the vault holds in memory by default. */
 #define VINE_DATA_MEMORY_LIMIT ((int64_t)1000000000)
+
+/* How long a large checkpoint whose holders are all on slow hosts waits for a moment in which one of them sends nothing
+ * to other Workers (see find_checkpoint_source()). */
+#define VINE_DATA_SLOW_HOST_WAIT ((timestamp_t)10000000)
 
 /* Own the data listener, bounded jobs, the index of vault entries, and the vault disk budget. */
 struct vine_manager_data_service {
@@ -138,6 +143,7 @@ struct transfer_job {
 	int64_t received;				   /* Record the bytes published by a successful receive. */
 	void (*complete)(void *, struct vine_file *, int); /* Report a checkpoint result on the Manager thread. */
 	void *argument;					   /* Borrow the caller's completion context. */
+	char *transfer_id;				   /* Own the record that counts a receive against its source. */
 	uint64_t token;					   /* Nonzero while the receive waits for its Worker to connect back. */
 	time_t deadline;				   /* Fail a waiting receive after this time. */
 	int timeout;					   /* Seconds the transfer may go without progress, from the Manager at admission. */
@@ -210,6 +216,7 @@ static void job_delete(struct transfer_job *job)
 	free(job->name);
 	free(job->ip);
 	free(job->path);
+	free(job->transfer_id);
 	if (job->spilled) {
 		vault_bytes_release(job->spilled);
 	} else {
@@ -965,6 +972,10 @@ static void finish_receive(struct vine_manager *manager, struct transfer_job *jo
 	vault_bytes_release(held);
 	/* A receive withdrawn by vault removal, such as the pruning of its file, is cancelled, not failed. */
 	log_receive_end(ds, job, published ? "complete" : (job->removed ? "cancelled" : "failed"), in_memory);
+	if (job->transfer_id) {
+		/* A record already removed because its source Worker disconnected is ignored. */
+		vine_current_transfers_remove(manager, job->transfer_id);
+	}
 	if (job->complete) {
 		job->complete(job->argument, job->file, published ? 1 : (job->source_error && !job->removed ? -1 : 0));
 	}
@@ -1028,10 +1039,15 @@ static void prepare_connection(struct vine_manager *manager, struct transfer_job
 	job->deadline = time(NULL) + 2 * manager->minimum_transfer_timeout;
 }
 
-/* Ask a Worker that connects back to connect, for a started receive over a connection. */
+/* Count a started receive over a connection among the checkpoints its Worker sends, and ask a Worker that connects back
+ * to connect. */
 static void start_connection(struct vine_manager *manager, struct transfer_job *job, struct vine_worker_info *worker)
 {
 	struct vine_manager_data_service *ds = manager->ds;
+	/* The record has no destination Worker and never penalizes the source on failure. */
+	char *source = string_format("%s/%s", worker->transfer_url, job->name);
+	job->transfer_id = vine_current_transfers_add_checkpoint(manager, worker, source, job->name);
+	free(source);
 	/* The Worker connects to the data port and sends the token before it answers the native get. */
 	if (job->token && vine_manager_send(manager, worker, "connect-back %" PRIu64 "\n", job->token) < 0) {
 		pthread_mutex_lock(&ds->lock);
@@ -1077,6 +1093,7 @@ static void fall_back_to_connection(struct vine_manager *manager, struct transfe
 	receive_hold(manager->ds, job, 1);
 	if (!job_set_connection(manager->ds, job, worker)) {
 		fail_receive(manager->ds, job);
+		return;
 	}
 	prepare_connection(manager, job, worker);
 	if (!job_start(manager->ds, job)) {
@@ -1228,19 +1245,47 @@ int vine_manager_data_service_inline_read(struct vine_manager *manager, struct v
 	return 1;
 }
 
-/* Return a Worker that holds a READY replica of the file and can send it to the vault, or NULL. A small file comes over
- * the control connection, which every connected Worker answers in its main loop, so the first holder from a random start
- * sends it. A large file comes over a connection to the Worker's transfer port, so it needs a holder whose port is
- * active and that had no transfer failure within the transient error interval. A checkpoint does not count against the
- * transfers that its source serves to other Workers, so a Worker whose outputs are checkpointed still serves the tasks
- * that read them. Costs O(holders). */
-static struct vine_worker_info *find_checkpoint_source(struct vine_manager *manager, struct vine_file *file, int inline_receive)
+/* Return a Worker that holds a READY replica of the file and can send it to the vault, or NULL. Neither kind of
+ * checkpoint counts against the limits on the transfers that a source serves to other Workers, so a Worker that anchors
+ * its outputs still serves the tasks that read them, and the reverse. A Worker answers an inline request in its main
+ * loop over its control connection, without limit, and the first eligible holder from a random start sends it: under
+ * the transfer limits, a small result whose Worker was sending a 64 MB checkpoint waited for that checkpoint, up to a
+ * minute into a busy vault disk. A large file, received over a connection, needs a Worker that sends fewer than worker-source-max-checkpoints checkpoints and had no transfer failure within the
+ * transient error interval. While checkpoints counted among a source's transfers, one 128 MiB checkpoint held every reader of
+ * the source back for its 16 s, and readers held back anchoring.
+ *
+ * A large file also leaves through its source's network link, which the Workers of one host share with the readers they
+ * serve, so it is sent from a holder whose host sends nothing to other Workers, the fewest bytes, files, and then
+ * checkpoints first. Checkpoints of a host only rank it, because they slow each other but no reader. When the host of
+ * every holder sends files to other Workers, a checkpoint waits (busy is set and NULL returned) for the transfers in
+ * progress at its first such refusal (file->checkpoint_deferred), not for ones that start later, so it waits at most
+ * for those transfers to end, which they do within the peer transfer timeout or with their Worker's removal.
+ * Decided on 2026-10-23: on the cluster, hosts
+ * with 1 Gb/s links ran up to 5 Workers, and readers of a file whose host was sending a checkpoint moved 24 MB/s
+ * instead of 78.
+ *
+ * A host whose link is far slower than the others' (vine_current_transfers_host_is_slow()) takes several times as long for
+ * a checkpoint, during which the sends to the readers of its other files share its link, so a holder on such a host comes
+ * after every holder on another host, it sends one checkpoint at a time, and it sends only while its host sends
+ * nothing to other Workers, for up to VINE_DATA_SLOW_HOST_WAIT after the first refusal, and then as any host. Decided
+ * on 2026-10-24: on the cluster, two hosts with 1 Gb/s links sent 32 MB checkpoints in 0.65 s (0.16 s elsewhere),
+ * 40% of them begun while their hosts sent files to readers, and a send that overlapped a checkpoint took 0.96 s instead of
+ * 0.45 s. Without the limit of one, the checkpoints that waited the full time left together, up to 10 at once, and
+ * each took 1.7 s. Costs O(holders). */
+static struct vine_worker_info *find_checkpoint_source(struct vine_manager *manager, struct vine_file *file, int inline_receive, int *busy)
 {
+	*busy = 0;
 	struct set *workers = hash_table_lookup(manager->file_worker_table, file->cached_name);
 	if (!workers || set_size(workers) < 1) {
 		return NULL;
 	}
 	timestamp_t now = timestamp_get();
+	struct vine_worker_info *best = NULL;
+	int best_idle = 0;
+	int best_slow = 0;
+	int best_sends = 0;
+	int64_t best_bytes = 0;
+	int best_checkpoints = 0;
 	struct vine_worker_info *worker;
 	int offset_bookkeep;
 	int iteration;
@@ -1249,15 +1294,48 @@ static struct vine_worker_info *find_checkpoint_source(struct vine_manager *mana
 		if (worker->pending_removal) {
 			continue;
 		}
-		if (!inline_receive && (!worker->transfer_port_active || now - worker->last_transfer_failure < manager->transient_error_interval)) {
+		if (!inline_receive && (!worker->transfer_port_active || worker->outgoing_checkpoints >= manager->worker_source_max_checkpoints || now - worker->last_transfer_failure < manager->transient_error_interval)) {
 			continue;
 		}
 		struct vine_file_replica *replica = vine_file_replica_table_lookup(worker, file->cached_name);
-		if (replica && replica->state == VINE_FILE_REPLICA_STATE_READY) {
+		if (!replica || replica->state != VINE_FILE_REPLICA_STATE_READY) {
+			continue;
+		}
+		if (inline_receive) {
 			return worker;
 		}
+		int sends;
+		int64_t bytes;
+		int checkpoints;
+		timestamp_t oldest = vine_current_transfers_host_load(worker, &sends, &bytes, &checkpoints);
+		int slow = vine_current_transfers_host_is_slow(manager, worker);
+		if (!oldest && !checkpoints && !slow) {
+			/* Its host sends nothing. */
+			return worker;
+		}
+		/* A host idle for this file serves no reader, or only readers that came after the file's first refusal. A slow
+		 * host is idle only when it sends no checkpoint, and serves no reader until the file waited
+		 * VINE_DATA_SLOW_HOST_WAIT. */
+		int patient = slow && (!file->checkpoint_deferred || now - file->checkpoint_deferred < VINE_DATA_SLOW_HOST_WAIT);
+		int idle = (!oldest || (!patient && file->checkpoint_deferred && oldest >= file->checkpoint_deferred)) && !(slow && checkpoints);
+		if (!best || slow < best_slow || (slow == best_slow && (idle > best_idle || (idle == best_idle && (bytes < best_bytes || (bytes == best_bytes && (sends < best_sends || (sends == best_sends && checkpoints < best_checkpoints)))))))) {
+			best = worker;
+			best_idle = idle;
+			best_slow = slow;
+			best_sends = sends;
+			best_bytes = bytes;
+			best_checkpoints = checkpoints;
+		}
 	}
-	return NULL;
+	if (best && !best_idle) {
+		if (!file->checkpoint_deferred) {
+			file->checkpoint_deferred = now;
+			debug(D_VINE, "checkpoint of %s waits for the transfers to workers of the hosts that hold it%s", file->cached_name, best_slow ? ", whose links are slow" : "");
+		}
+		*busy = 1;
+		return NULL;
+	}
+	return best;
 }
 
 vine_manager_checkpoint_result_t vine_manager_data_service_checkpoint(struct vine_manager *manager, struct vine_file *file, void (*complete)(void *, struct vine_file *, int), void *argument)
@@ -1294,7 +1372,11 @@ vine_manager_checkpoint_result_t vine_manager_data_service_checkpoint(struct vin
 	if (ds->vault_limit > 0 && ds->vault_used + ds->vault_reserved + size > ds->vault_limit) {
 		return VINE_CHECKPOINT_FULL;
 	}
-	struct vine_worker_info *worker = find_checkpoint_source(manager, file, inline_receive);
+	int busy;
+	struct vine_worker_info *worker = find_checkpoint_source(manager, file, inline_receive, &busy);
+	if (busy) {
+		return VINE_CHECKPOINT_BUSY;
+	}
 	if (!worker || strlen(file->cached_name) >= VINE_DATA_LINE_MAX / 3) {
 		return VINE_CHECKPOINT_NO_SOURCE;
 	}
@@ -1334,6 +1416,10 @@ vine_manager_checkpoint_result_t vine_manager_data_service_checkpoint(struct vin
 		return VINE_CHECKPOINT_BUSY;
 	}
 	ds->vault_reserved += size;
+	if (file->checkpoint_deferred) {
+		debug(D_VINE, "checkpoint of %s waited %.3f s for the transfers to workers of the hosts that hold it", file->cached_name, (timestamp_get() - file->checkpoint_deferred) / 1000000.0);
+		file->checkpoint_deferred = 0;
+	}
 	debug(D_VINE, "checkpoint started: %s from %s:%d size=%" PRId64 " connect_back=%d inline=%d vault_used=%" PRId64 " vault_reserved=%" PRId64 " vault_limit=%" PRId64, file->cached_name, worker->transfer_host, worker->transfer_port, size, worker->transfer_connect_back, inline_receive, ds->vault_used, ds->vault_reserved, ds->vault_limit);
 	if (inline_receive) {
 		send_inline_request(manager, job, worker);

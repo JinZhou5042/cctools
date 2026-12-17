@@ -1239,6 +1239,7 @@ void vine_manager_remove_worker(struct vine_manager *q, struct vine_worker_info 
 	}
 
 	cleanup_worker(q, w);
+	vine_current_transfers_detach_host(q, w);
 
 	vine_manager_factory_worker_leave(q, w);
 
@@ -1798,6 +1799,7 @@ static vine_msg_code_t handle_taskvine(struct vine_manager *q, struct vine_worke
 		free(w->version);
 
 	w->hostname = strdup(items[0]);
+	vine_current_transfers_attach_host(q, w);
 	w->os = strdup(items[1]);
 	w->arch = strdup(items[2]);
 	w->version = strdup(items[3]);
@@ -3601,6 +3603,18 @@ static void reap_task_from_worker(struct vine_manager *q, struct vine_worker_inf
 	count_worker_resources(q, w);
 }
 
+/* Return non-zero when a large temporary file that the vault holds should still come from a peer: a worker holds a READY
+ * copy that it may send, and only its transfers in flight keep it from sending now.
+ * The task is considered again in the next pass, and a holder that is removed or fails a transfer leaves the vault to
+ * serve it. Decided on 2026-10-23: two readers of a large output were dispatched about 20 ms apart, the first took
+ * the producer as its source and put it at its byte budget, and the second read the vault's copy through manager://
+ * at 22-55 MB/s, 6-7 s for 136-243 MB, where the peer would have sent it in 0.15-0.25 s once the first ended. On the
+ * cluster, 20 of 21 vault reads above 8 MB in a logged run happened while a connected worker held a READY copy. */
+static int vault_read_waits_for_peer(struct vine_manager *q, struct vine_file *f)
+{
+	return f->type == VINE_TEMP && f->size > VINE_DATA_INLINE_BYTES && !(f->flags & VINE_PEER_NOSHARE) && f->cache_level > VINE_CACHE_LEVEL_TASK && vine_file_replica_table_has_holder(q, f->cached_name);
+}
+
 /*
 Determine whether there is transfer capacity to assign this task to this worker.
 Returns true on success, false if there are insufficient transfer sources.
@@ -3669,6 +3683,9 @@ int vine_manager_transfer_capacity_available(struct vine_manager *q, struct vine
 		*/
 		int small_local_file = m->file->type == VINE_FILE && m->file->size <= VINE_DATA_INLINE_BYTES;
 		if (!small_local_file && vine_manager_data_service_vault_contains(q, m->file)) {
+			if (vault_read_waits_for_peer(q, m->file)) {
+				return 0;
+			}
 			char *source = string_format("manager://%s", m->file->cached_name);
 			if (vine_current_transfers_url_in_use(q, source) >= q->file_source_max_transfers) {
 				free(source);
@@ -4436,6 +4453,7 @@ struct vine_manager *vine_ssl_create(int port, const char *key, const char *cert
 
 	q->factory_table = hash_table_create(0, 0);
 	q->current_transfer_table = hash_table_create(0, 0);
+	q->transfer_hosts = hash_table_create(0, 0);
 	q->task_group_table = itable_create(0);
 	q->group_id_counter = 1;
 	q->fetch_factory = 0;
@@ -4510,6 +4528,7 @@ struct vine_manager *vine_ssl_create(int port, const char *key, const char *cert
 
 	q->file_source_max_transfers = VINE_FILE_SOURCE_MAX_TRANSFERS;
 	q->worker_source_max_transfers = VINE_WORKER_SOURCE_MAX_TRANSFERS;
+	q->worker_source_max_checkpoints = VINE_WORKER_SOURCE_MAX_CHECKPOINTS;
 	q->perf_log_interval = VINE_PERF_LOG_INTERVAL;
 
 	q->temp_replica_count = 1;
@@ -4821,6 +4840,7 @@ void vine_delete(struct vine_manager *q)
 
 	vine_current_transfers_clear(q);
 	hash_table_delete(q->current_transfer_table);
+	hash_table_delete(q->transfer_hosts);
 
 	vine_task_groups_clear(q);
 	itable_delete(q->task_group_table);
@@ -6386,6 +6406,9 @@ int vine_tune(struct vine_manager *q, const char *name, double value)
 
 	} else if (!strcmp(name, "worker-source-max-transfers")) {
 		q->worker_source_max_transfers = MAX(1, (int)value);
+
+	} else if (!strcmp(name, "worker-source-max-checkpoints")) {
+		q->worker_source_max_checkpoints = MAX(1, (int)value);
 
 	} else if (!strcmp(name, "vault-disk-limit")) {
 		/* Gigabytes of checkpoint data the data service vault may hold. Zero means unlimited. */

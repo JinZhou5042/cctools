@@ -70,6 +70,11 @@ struct vine_file {
 	 * name, so a vault removal of a file with no entry and no job, such as the second pruning of an output when it is
 	 * undeclared, costs no lookup by name. */
 	int vault_jobs;
+
+	/* When a checkpoint of this file over a connection first found the host of every Worker
+	 * that holds it sending files, or zero. The checkpoint then waits for those transfers only, not for ones that start
+	 * later, so readers of other files never hold it back for good (see find_checkpoint_source()). */
+	timestamp_t checkpoint_deferred;
 };
 
 struct vine_file * vine_file_create( const char *source, const char *cached_name, const char *data, size_t size, vine_file_type_t type, struct vine_task *mini_task, vine_cache_level_t cache_level, vine_file_flags_t flags);

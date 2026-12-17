@@ -149,6 +149,7 @@ void vine_file_reset(struct vine_file *f)
 	f->state = VINE_FILE_STATE_PENDING;
 	f->size = 0;
 	f->mtime = 0;
+	f->checkpoint_deferred = 0;
 
 	free(f->data);
 	f->data = 0;
