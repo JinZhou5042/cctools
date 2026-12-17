@@ -518,12 +518,21 @@ vine_result_code_t vine_manager_put_task(
 
 	if (t->needs_library) {
 		buffer_putfstring(&msg, "needs_library %s\n", t->needs_library);
+		/* A call that occupies more than one slot of its library says so. Its cores line stays zero, since the library
+		 * already holds the cores, except for a library in pool mode, whose calls hold their own cores and memory.
+		 * Without the line the worker assumes one slot. */
+		if (t->function_slots_total > 1) {
+			buffer_putfstring(&msg, "function_slots %d\n", t->function_slots_total);
+		}
 	}
 
 	if (t->provides_library) {
 		buffer_putfstring(&msg, "provides_library %s\n", t->provides_library);
 		buffer_putfstring(&msg, "function_slots %d\n", t->function_slots_total);
 		buffer_putfstring(&msg, "func_exec_mode %d\n", t->func_exec_mode);
+		if (t->library_pool) {
+			buffer_putfstring(&msg, "library_pool 1\n");
+		}
 	}
 
 	buffer_putfstring(&msg, "category %s\n", t->category);
@@ -535,8 +544,8 @@ vine_result_code_t vine_manager_put_task(
 		buffer_putfstring(&msg, "disk %s\n", rmsummary_resource_to_str("disk", limits->disk, 0));
 
 		/* Do not set end, wall_time if running the resource monitor. We let the monitor police these resources.
-		 */
-		if (q->monitor_mode != VINE_MON_WATCHDOG) {
+		 * A function call runs without the monitor, so the worker polices its wall time either way. */
+		if (q->monitor_mode != VINE_MON_WATCHDOG || t->needs_library) {
 			if (limits->end > 0) {
 				buffer_putfstring(&msg, "end_time %s\n", rmsummary_resource_to_str("end", limits->end, 0));
 			}
