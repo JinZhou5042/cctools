@@ -95,10 +95,8 @@ struct vine_graph_node {
 	char queued;			    // in the queue of steps for the frontend
 	char told;			    // the frontend heard that its client node ended
 	char seen;			    // the frontend asked how the node ended, or was told
-	char hidden;			    // not one of the tasks of the program, so progress does not count it
 	char shown;			    // what the frontend sees, a vine_graph_state_t, which never changes again once the node ended
 	int output_count;		    // outputs that the submission named
-	int parts;			    // how many of them after the first one are only parts of it
 	char *name;			    // owned name for messages, or NULL
 	uint64_t failure_source_id;	    // the node whose own failure made this one fail, or 0
 	struct vine_graph_own_failure *own; // why the node failed or cannot send an output, set only on a failure source
@@ -118,7 +116,7 @@ struct vine_graph_node {
 	unsigned asked : 1;	 // runs again because the frontend asked for it after its release
 	unsigned let_go : 1;	 // the frontend no longer needs the node, which is removed once every child was removed
 	unsigned wanted : 1;	 // the frontend asked for its outputs and may ask again, so they are kept until it lets go
-	unsigned has_reader : 1; // a node that reads it and is not hidden was submitted at some time
+	unsigned has_reader : 1; // a node that reads it was submitted at some time
 	unsigned reading : 1;	 // submitted and not finished, so counted in each parent's readers
 	unsigned unfit : 1;	 // waited for more than the largest Worker had at the last check
 	unsigned runner : 1;	 // its command runs a function of the frontend and reports as a call of the library does
@@ -126,6 +124,7 @@ struct vine_graph_node {
 	unsigned stepped : 1;	 // its step was handed to the frontend, or queued for it
 	unsigned keyed : 1;	 // a later run knows it by a key, which only a run with a journal gives
 	unsigned read_again : 1; // it has a key, and something that a later run does again read it
+	unsigned storing : 1;	 // the store gets its outputs once the vault has all of them
 	unsigned sync_wait : 1;	 // completed under checkpoint-sync and not anchored yet, so its children still count it as a
 				 // parent that has not completed (remaining_parents) and none of them starts
 	unsigned listed : 1;	 // on the list of nodes that the release rule judges next

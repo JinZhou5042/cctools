@@ -26,7 +26,7 @@ This is what happens to a node whose task succeeded.
  who needs it | all STORED | some pending | some neither STORED nor pending
  -------------+------------+--------------+--------------------------------
  nobody       | RELEASE    | RELEASE      | RELEASE
- a later run  | LEAVE      | KEEP         | PASS
+ later        | LEAVE      | KEEP         | PASS
  this run     | KEEP       | KEEP         | KEEP
 
 This run needs a node while the program may ask for it, or while a reader is not settled. A reader is settled when it
@@ -38,7 +38,8 @@ so their parents stay on Workers.
 
 The executor keeps an order on disk. The files of a node come first, then its key in the journal, and only then are files
 deleted that it was made from. So whenever the Manager dies, the journal names no node whose files are missing while a
-later run needs them.
+later run needs them. The store gets its entry of a node in the same order, once all outputs are STORED. Until then the
+node is needed LATER, like one that a later run reads, and the executor clears storing when it passed the entry on.
 
 A policy that weighs storage against recomputing has two places to change. vine_graph_output_gets_copy() chooses the
 outputs that get a copy, and vine_graph_output_judge() judges a release.
@@ -72,7 +73,7 @@ typedef enum {
 /* Who needs a node whose task succeeded. It is computed when the node is judged and never stored. */
 typedef enum {
 	VINE_GRAPH_NEED_NONE = 0, // nobody could ask for it, whatever is lost
-	VINE_GRAPH_NEED_LATER,	  // only a run after this one, if the Manager is lost now
+	VINE_GRAPH_NEED_LATER,	  // only a run after this one, if the Manager is lost now or through the store
 	VINE_GRAPH_NEED_NOW,	  // this run, for the program, a reader, or a recovery
 } vine_graph_need_t;
 

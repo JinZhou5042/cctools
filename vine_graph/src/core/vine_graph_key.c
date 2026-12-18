@@ -4,12 +4,19 @@ This software is distributed under the GNU General Public License.
 See the file COPYING for details.
 */
 
-/* By what others know a node. The frontend says what the node itself runs, with a digest, and this file adds what the
- * node reads. The thread that submits a node makes its keys, so the run thread touches no file for them. */
+/* By what others know a node, and its entry in the store. The frontend says what the node itself runs, with a digest, and
+ * this file adds what the node reads. The thread that submits a node makes its keys and looks into the store, so the run
+ * thread touches no file for that. The run thread looks again only before it would run a completed node again.
+ *
+ * There are two keys. Every program that runs the same knows the shared key, so it follows only from what the node and
+ * its ancestors are. The key of the run also tells equal nodes apart, such as ten simulations without a seed, since a
+ * later run gives each of them its own result back. Both are made by one function, from the same kind of key of each
+ * parent. */
 
 #include "vine_graph_internal.h"
 
 #include <dirent.h>
+#include <errno.h>
 #include <inttypes.h>
 #include <limits.h>
 #include <stdio.h>
@@ -18,9 +25,14 @@ See the file COPYING for details.
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include "debug.h"
 #include "itable.h"
+#include "macros.h"
 #include "md5.h"
+#include "set.h"
 #include "stringtools.h"
+#include "vine_file.h"
+#include "vine_temp.h"
 #include "xxmalloc.h"
 
 /*************************************************************/
@@ -147,53 +159,91 @@ static void vine_graph_end_hash(md5_context_t *context, char key[VINE_GRAPH_KEY_
 	memcpy(key, md5_to_string(digest), VINE_GRAPH_KEY_LENGTH + 1);
 }
 
-/* Add to a digest what a submission says and what its inputs are. Return zero when it has no digest or reads a node
- * without a key. Called with the lock held. */
-static int vine_graph_executor_hash_task(struct vine_graph_executor *e, md5_context_t *context, const struct vine_graph_task *t, char **stamps)
+/* Add to a digest what a submission says and what its inputs are. Return zero when it has no digest, reads a node without
+ * a key, or, for a shared key, reads a URL, whose content may change, or is not meant for the store. Called with the lock
+ * held. */
+static int vine_graph_executor_hash_task(struct vine_graph_executor *e, md5_context_t *context, const struct vine_graph_task *t, char **stamps, int shared)
 {
-	int known = t->digest != NULL;
+	int known = t->digest && (!shared || (t->flags & VINE_GRAPH_TASK_CACHE));
 	vine_graph_hash_string(context, known ? t->digest : "");
-	vine_graph_hash_number(context, t->output_count);
+	/* Which parts a node writes depends on what else the program submits, so other programs leave them out. */
+	int left_out = shared ? t->parts : 0;
+	vine_graph_hash_number(context, t->output_count - left_out);
 	for (int i = 0; i < t->output_count; i++) {
-		vine_graph_hash_string(context, t->outputs[i] ? t->outputs[i] : "");
+		if (i == 0 || i > left_out) {
+			vine_graph_hash_string(context, t->outputs[i] ? t->outputs[i] : "");
+		}
 	}
+	uint64_t last = 0;
+	int last_output = 0;
 	for (int i = 0; known && i < t->input_count; i++) {
 		const struct vine_graph_input *input = &t->inputs[i];
 		if (input->node) {
-			/* A part is not told apart from the whole, since the digest says what is read of it. */
+			/* A part is not told apart from the whole, since the digest says what is read of it, and a node that
+			 * mounts both counts once. */
 			const struct vine_graph_node *parent = vine_graph_get_node(e->graph, input->node);
-			const char *key = parent && parent->keys ? parent->keys->run : "";
+			const char *key = "";
+			int output = 0;
+			if (parent && parent->keys) {
+				key = shared ? parent->keys->shared : parent->keys->run;
+				output = MAX(input->output - parent->keys->parts, 0);
+			}
 			known = *key != 0;
-			vine_graph_hash_string(context, key);
-			vine_graph_hash_number(context, parent && input->output > parent->parts ? input->output - parent->parts : 0);
+			if (input->node != last || output != last_output) {
+				vine_graph_hash_string(context, key);
+				vine_graph_hash_number(context, output);
+			}
+			last = input->node;
+			last_output = output;
 		} else if (stamps[i]) {
+			known = !shared || !vine_graph_path_is_url(t->inputs[i].path);
 			vine_graph_hash_string(context, stamps[i]);
 		}
 	}
 	return known;
 }
 
+static struct vine_graph_keys *vine_graph_get_keys(struct vine_graph_node *node, const struct vine_graph_task *t)
+{
+	if (!node->keys) {
+		node->keys = xxcalloc(1, sizeof(*node->keys));
+		node->keys->parts = t->parts;
+	}
+	return node->keys;
+}
+
+/* Take in the shared key of a node of the store, or an empty one when it can have none, and whether the store has its entry.
+ * Called with the lock held. */
+void vine_graph_executor_set_shared_key(struct vine_graph_executor *e, struct vine_graph_node *node, const struct vine_graph_task *t, const char *key, int found)
+{
+	if (*key) {
+		struct vine_graph_keys *keys = vine_graph_get_keys(node, t);
+		memcpy(keys->shared, key, sizeof(keys->shared));
+		keys->found = found;
+		e->store_stats.hits += found;
+	} else {
+		e->store_stats.uncached++;
+	}
+}
+
 /* Give a node the key by which a later run knows it. A node of a step counts with the key of the client node, and equal
  * nodes are told apart by a number, in the order they were submitted. A second submission makes a new key from the one
  * that the node had. Called with the lock held. */
-void vine_graph_executor_make_keys(struct vine_graph_executor *e, struct vine_graph_node *node, const struct vine_graph_task *t, char **stamps, int again)
+void vine_graph_executor_make_run_key(struct vine_graph_executor *e, struct vine_graph_node *node, const struct vine_graph_task *t, char **stamps, int again)
 {
-	const struct vine_graph_node *step = again ? node : t->step ? vine_graph_get_node(e->graph, t->step) : NULL;
+	const struct vine_graph_node *step = again ? node : vine_graph_get_node(e->graph, t->step);
 	const char *before = step && step->keys ? step->keys->run : "";
 	md5_context_t context;
 	md5_init(&context);
 	vine_graph_hash_string(&context, before);
-	int known = vine_graph_executor_hash_task(e, &context, t, stamps) && (*before || !again);
+	int known = vine_graph_executor_hash_task(e, &context, t, stamps, 0) && (*before || !again);
 	if (!known) {
 		if (node->keys) {
 			node->keys->run[0] = 0;
 		}
 		return;
 	}
-	if (!node->keys) {
-		node->keys = xxcalloc(1, sizeof(*node->keys));
-	}
-	char *key = node->keys->run;
+	char *key = vine_graph_get_keys(node, t)->run;
 	vine_graph_end_hash(&context, key);
 	if (!again) {
 		char start[17];
@@ -208,4 +258,262 @@ void vine_graph_executor_make_keys(struct vine_graph_executor *e, struct vine_gr
 			vine_graph_end_hash(&context, key);
 		}
 	}
+}
+
+/*************************************************************/
+/* The store */
+/*************************************************************/
+
+/* Make the shared key of a submission, which is empty when it can have none, and return non-zero when the store has its
+ * entry. With parts set, the entry has to hold the parts of the first output too. */
+int vine_graph_executor_look_up_task(struct vine_graph_executor *e, const struct vine_graph_task *t, char **stamps, int parts, char key[VINE_GRAPH_KEY_LENGTH + 1])
+{
+	*key = 0;
+	if (!vine_graph_executor_lock(e)) {
+		return 0;
+	}
+	md5_context_t context;
+	md5_init(&context);
+	int known = vine_graph_executor_hash_task(e, &context, t, stamps, 1);
+	int regular = e->manager != NULL;
+	vine_graph_executor_unlock(e);
+	if (!known) {
+		return 0;
+	}
+	vine_graph_end_hash(&context, key);
+	char *entry = vine_graph_store_entry(e->store, key);
+	int found = t->output_count > 0;
+	for (int i = 0; found && i < t->output_count; i++) {
+		if (i > 0 && i <= t->parts && !parts) {
+			continue;
+		}
+		char *name = vine_graph_store_name(i, t->parts, t->outputs[i]);
+		char *path = string_format("%s/%s", entry, name);
+		struct stat info;
+		/* Workers get their files from the vault, which takes no directory. */
+		found = stat(path, &info) == 0 && (!regular || S_ISREG(info.st_mode));
+		free(path);
+		free(name);
+	}
+	free(entry);
+	return found;
+}
+
+int vine_graph_executor_set_store(struct vine_graph_executor *e, const char *path)
+{
+	int error = EINVAL;
+	struct vine_graph_store *store = vine_graph_given(path) ? vine_graph_store_open(path, &error) : NULL;
+	if (!store) {
+		return error;
+	}
+	error = EBUSY;
+	if (vine_graph_executor_enter(e)) {
+		if (!e->store) {
+			e->store = store;
+			store = NULL;
+			error = 0;
+		}
+		vine_graph_executor_unlock(e);
+	}
+	vine_graph_store_close(store);
+	return error;
+}
+
+char *vine_graph_executor_get_entry(struct vine_graph_executor *e, uint64_t node_id)
+{
+	char *entry = NULL;
+	if (vine_graph_executor_enter(e)) {
+		const struct vine_graph_node *node = vine_graph_get_node(e->graph, node_id);
+		if (node && node->keys && node->keys->found) {
+			entry = vine_graph_store_entry(e->store, node->keys->shared);
+		}
+		vine_graph_executor_unlock(e);
+	}
+	return entry;
+}
+
+struct vine_graph_store_stats vine_graph_executor_get_store_stats(struct vine_graph_executor *e)
+{
+	struct vine_graph_store_stats stats = {0};
+	if (vine_graph_executor_lock(e)) {
+		stats = e->store_stats;
+		vine_graph_executor_unlock(e);
+	}
+	return stats;
+}
+
+/* Write an entry, and free what it was made from. Return zero, EEXIST, or another errno. */
+static int vine_graph_executor_write_entry(struct vine_graph_executor *e, const char *key, struct vine_graph_entry_file *files, int count)
+{
+	int error = vine_graph_store_write(e->store, key, files, count);
+	for (int i = 0; i < count; i++) {
+		free(files[i].name);
+		vine_graph_data_free(&files[i].data);
+	}
+	free(files);
+	if (vine_graph_executor_lock(e)) {
+		e->store_stats.stored += !error;
+		vine_graph_executor_unlock(e);
+	}
+	return error;
+}
+
+int vine_graph_executor_store(struct vine_graph_executor *e, uint64_t node_id, const char *const *outputs, int output_count)
+{
+	char key[VINE_GRAPH_KEY_LENGTH + 1] = "";
+	if (vine_graph_executor_enter(e)) {
+		const struct vine_graph_node *node = vine_graph_get_node(e->graph, node_id);
+		if (node && node->keys && output_count == node->output_count && node->keys->parts == 0) {
+			memcpy(key, node->keys->shared, sizeof(key));
+		}
+		vine_graph_executor_unlock(e);
+	}
+	if (!*key) {
+		return EINVAL;
+	}
+	struct vine_graph_entry_file *files = xxcalloc(output_count + 1, sizeof(*files));
+	for (int i = 0; i < output_count; i++) {
+		files[i].name = vine_graph_store_name(i, 0, NULL);
+		files[i].data.path = xxstrdup(outputs[i]);
+	}
+	int error = vine_graph_executor_write_entry(e, key, files, output_count);
+	return error == EEXIST ? 0 : error;
+}
+
+/* An entry on its way to the store. */
+struct vine_graph_entry {
+	char key[VINE_GRAPH_KEY_LENGTH + 1];
+	int count;
+	struct vine_graph_entry_file *files;
+};
+
+/* Write an entry in the thread of the vault that deletes files. */
+static void vine_graph_executor_run_write(void *executor, void *written)
+{
+	struct vine_graph_executor *e = executor;
+	struct vine_graph_entry *entry = written;
+	int error = vine_graph_executor_write_entry(e, entry->key, entry->files, entry->count);
+	free(entry);
+	if (vine_graph_executor_lock(e)) {
+		if (error && error != EEXIST && !e->store_error) {
+			e->store_error = error;
+		}
+		vine_graph_executor_end_entry(e);
+		vine_graph_executor_unlock(e);
+	}
+}
+
+/* Tell the user once that an entry could not be written. */
+void vine_graph_executor_note_store_error(struct vine_graph_executor *e)
+{
+	int error = 0;
+	if (vine_graph_executor_lock(e)) {
+		error = e->store_error;
+		vine_graph_executor_unlock(e);
+	}
+	if (error && !e->store_noticed) {
+		e->store_noticed = 1;
+		debug(D_NOTICE | D_VINE, "could not keep a result in the store %s: %s", vine_graph_store_path(e->store), strerror(error));
+	}
+}
+
+/* Write the outputs of a node to the store, all of which the vault has. The thread that deletes files of the vault does it,
+ * so a file that is deleted after this call is still there when it is copied, and the node may be released at once. */
+void vine_graph_executor_store_outputs(struct vine_graph_executor *e, struct vine_graph_node *node)
+{
+	struct vine_graph_entry *entry = xxcalloc(1, sizeof(*entry));
+	node->storing = 0;
+	memcpy(entry->key, node->keys->shared, sizeof(entry->key));
+	entry->count = node->outputs.count;
+	entry->files = xxcalloc(entry->count, sizeof(*entry->files));
+	for (int i = 0; i < entry->count; i++) {
+		const struct vine_graph_mount *output = node->outputs.items[i];
+		struct vine_graph_entry_file *f = &entry->files[i];
+		f->name = vine_graph_store_name(i, node->keys->parts, output->task_path);
+		vine_graph_executor_copy_output(e, output->file, &f->data);
+	}
+	vine_graph_executor_note_store_error(e);
+	vine_graph_vault_run(e->vault, vine_graph_executor_run_write, e, entry);
+}
+
+/* Give up the entry of a node, whose outputs the vault cannot get. */
+void vine_graph_executor_give_up_entry(struct vine_graph_executor *e, struct vine_graph_node *node)
+{
+	if (!node->storing) {
+		return;
+	}
+	node->storing = 0;
+	for (int i = 0; i < node->outputs.count; i++) {
+		const struct vine_graph_mount *output = node->outputs.items[i];
+		const struct vine_graph_request *request = node->requests;
+		while (request && request->output != i) {
+			request = request->next;
+		}
+		if (!request) {
+			set_remove(e->fetch_pending, output->file);
+		}
+	}
+	if (vine_graph_node_completed(node) && vine_graph_executor_lock(e)) {
+		vine_graph_executor_end_entry(e);
+		vine_graph_executor_unlock(e);
+	}
+}
+
+/* Return the owned path of the copy that the store has of an output, or NULL. */
+static char *vine_graph_executor_stored_path(struct vine_graph_executor *e, const struct vine_graph_node *node, const struct vine_graph_mount *output, struct stat *info)
+{
+	char *entry = vine_graph_store_entry(e->store, node->keys->shared);
+	char *name = vine_graph_store_name(output->index, node->keys->parts, output->task_path);
+	char *path = string_format("%s/%s", entry, name);
+	free(entry);
+	free(name);
+	if (stat(path, info) != 0 || !S_ISREG(info->st_mode)) {
+		free(path);
+		return NULL;
+	}
+	return path;
+}
+
+/* Take the outputs of a node that exist nowhere from the store. Return non-zero when all outputs exist then, and change
+ * nothing otherwise. The vault has those that it took, and the caller says so with vine_graph_executor_count_stored(). */
+int vine_graph_executor_take_entry(struct vine_graph_executor *e, struct vine_graph_node *node)
+{
+	struct stat info;
+	if (!e->manager || !node->keys || !*node->keys->shared) {
+		return 0;
+	}
+	int taken = 0;
+	int count = node->outputs.count;
+	char **paths = xxcalloc(count + 1, sizeof(*paths));
+	int all = count > 0;
+	for (int i = 0; all && i < count; i++) {
+		const struct vine_graph_mount *output = node->outputs.items[i];
+		if (!vine_temp_exists_somewhere(e->manager, output->file)) {
+			paths[i] = vine_graph_executor_stored_path(e, node, output, &info);
+			all = paths[i] != NULL;
+		}
+	}
+	for (; all && taken < count; taken++) {
+		struct vine_graph_mount *output = node->outputs.items[taken];
+		if (!paths[taken]) {
+			continue;
+		}
+		vine_graph_vault_remove(e->vault, output->file);
+		vine_graph_output_withdraw(&e->outputs, output);
+		if (stat(paths[taken], &info) != 0 || !vine_graph_vault_adopt(e->vault, output->file, paths[taken])) {
+			all = 0;
+			break;
+		}
+		output->file->size = info.st_size;
+		vine_file_set_mode(output->file, info.st_mode & 0777);
+	}
+	for (int i = 0; i < count; i++) {
+		const struct vine_graph_mount *output = node->outputs.items[i];
+		if (!all && i < taken && paths[i]) {
+			vine_graph_vault_remove(e->vault, output->file);
+		}
+		free(paths[i]);
+	}
+	free(paths);
+	return all;
 }

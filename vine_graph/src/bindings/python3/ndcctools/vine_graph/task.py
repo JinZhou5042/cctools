@@ -640,6 +640,7 @@ _plain = {}
 _READ = 1  # never warn that the task was not submitted: a task reads it, or it was made where no caller submits it
 _PLAIN = 2  # the task registered arguments in _plain
 _LIVE = 4  # the task was submitted
+_CACHED = 8  # the store takes the task, so it takes tasks of cache=True that read it
 
 # on is True in a thread while it runs the builder of an Expand. A task made there never warns that it was not
 # submitted, since the Expand submits the tasks that its builder returns.
@@ -668,7 +669,7 @@ class Task(_Selectable):
 
     __slots__ = ("key", "_func", "_args", "_kwargs", "_parents", "_results", "_reads", "_shared", "_selections",
                  "_outputs", "_settings", "_given", "_flags", "_executor", "_node", "_held", "_chains", "_children",
-                 "_store", "_value", "__weakref__")
+                 "_value", "__weakref__")
 
     def __init__(self, *args, **kwargs):
         raise TypeError("a task is made with vg.Function(func, *args, **kwargs), vg.Command(template, **fields), or "
@@ -875,7 +876,6 @@ def _make(task, func, args, kwargs):
     # of their own for the tasks submitted with it, or None
     task._chains = None
     task._children = None  # the Tasks that an Expand expanded into
-    task._store = None  # (key, directory of its entry or None) of a task of cache=True that has a key in the store
     task._value = _UNREAD  # the result, once the Executor returned it
     task._args = args  # arguments, those that hold symbols inside as _Packed
     task._kwargs = kwargs or _EMPTY

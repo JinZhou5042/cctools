@@ -82,10 +82,13 @@ static void vine_graph_output_set_state(struct vine_graph_outputs *o, struct vin
  * of cut generations (depth / cut), because a submitted node that reads it lies in a later band, or because nothing
  * reads it yet. Every path in the graph then crosses a copied node within cut generations, and a lost output recomputes
  * at most its band. The program and a later run read a node from outside the graph, so a node that either reads is on
- * the boundary like a node without readers. */
+ * the boundary like a node without readers, and an entry of the store needs every output. */
 static int vine_graph_output_gets_copy(const struct vine_graph_outputs *o, const struct vine_graph_mount *output)
 {
 	const struct vine_graph_node *node = output->node;
+	if (node->storing) {
+		return 1;
+	}
 	if (!o->checkpoint) {
 		return 0;
 	}
@@ -357,7 +360,7 @@ vine_graph_need_t vine_graph_output_need(const struct vine_graph_outputs *o, str
 	if (!vine_graph_output_readers_settled(o, node)) {
 		return VINE_GRAPH_NEED_NOW;
 	}
-	return node->read_again ? VINE_GRAPH_NEED_LATER : VINE_GRAPH_NEED_NONE;
+	return node->read_again || node->storing ? VINE_GRAPH_NEED_LATER : VINE_GRAPH_NEED_NONE;
 }
 
 /* Judge a node by the table in the header. */

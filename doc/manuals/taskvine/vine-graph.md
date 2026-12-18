@@ -329,7 +329,15 @@ The function counts with everything it can reach, which is the code of the main
 program that it uses and the files of your own modules that it imports, directly
 or through others. A module that changed while the Executor was open is not
 trusted, so its tasks run. Tasks whose code imports modules by a computed name
-are never cached.
+are never cached. An input file counts as unchanged while its path, size, and
+modification time are.
+
+A task can be cached only if every task that it reads is cached too, and if it
+reads no URL and no `vg.Shared` object. A message says why a task is not. A task
+that writes a directory is cached with `local=True` only.
+
+Several programs may use one directory at once. The Executor waits at its end
+until all results are stored.
 
 ### Going on after a crash
 
@@ -363,7 +371,8 @@ with vg.Executor(port=9123, resume="/scratch/my-run") as ex:
   result is needed, and so does the builder of a `vg.Expand`, but not the tasks
   it returned.
 - The directory must be empty or come from an earlier run, and one Executor can
-  use it at a time. `resume` cannot be combined with `store` or `local=True`.
+  use it at a time. `resume` cannot be combined with `local=True`. With `store`
+  too, cached results come from either directory.
 - If the host itself crashes, the last seconds may be lost, and those tasks run
   again.
 

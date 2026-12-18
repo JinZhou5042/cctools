@@ -39,10 +39,10 @@ _taskvine = next(os.path.join(directory, "taskvine", "_cvine.so")
 ctypes.CDLL(_taskvine, mode=os.RTLD_NOW | os.RTLD_GLOBAL)
 
 from . import vine_graph_capi as capi  # noqa: E402
-from . import digest as _digest_module, library, task as _task_module  # noqa: E402
+from . import library, task as _task_module  # noqa: E402
 from .task import (  # noqa: E402
-    COMMAND_RESULT_LIMIT, Command, Task, TaskError, _DEFAULT_SETTINGS, _Executable, _Lasting, _LIVE, _NEW, _RUNNING, _Selection,
-    _Symbol, _building, _inherit, _label, _references, _resolve, selection_key,
+    COMMAND_RESULT_LIMIT, Command, Expand, Task, TaskError, _DEFAULT_SETTINGS, _Executable, _Lasting, _LIVE, _NEW,
+    _RUNNING, _Selection, _Symbol, _building, _inherit, _label, _references, _resolve, selection_key,
 )
 
 # The C functions themselves, without the generated Python wrappers, for the calls of every task.
@@ -221,10 +221,10 @@ class _Runner:
         self._process = os.getpid()
         self._driver = None  # _Driver, the job of the thread that runs the C executor
         self._stepper = None  # job of the thread that does the steps, started for the first
-        # C node id -> what its step works for: the Task whose node it is or whose results it stores, or, for the second
+        # C node id -> what its step works for: the Task whose node it is, or, for the second
         # step of a local Expand, the list of the tasks whose results it gathers
         self._steps = {}
-        self._store = store
+        self._store = None if store is None else os.path.abspath(os.path.expanduser(os.fspath(store)))
         self._shared = _serialize_shared(shared)  # name -> serialized shared object
         # what tasks request, the settings but for cache and name -> its vine_graph_profile, one per distinct value
         self._profiles = {_DEFAULT_SETTINGS[:-2]: None}
@@ -256,6 +256,12 @@ class _Runner:
         self._executor = self._driver.opened()
         if self._executor is None:
             raise RuntimeError("the graph executor did not start" if options is None else options.error)
+        if self._store is not None:
+            error = _capi.vine_graph_executor_set_store(self._executor, self._store)
+            if error:
+                path, self._store = self._store, None
+                self.close(True)
+                raise OSError(error, os.strerror(error), path)
 
     def finish(self):
         """The program ended as it should, so no later run goes on from this one. Called before close()."""
@@ -307,8 +313,10 @@ class _Runner:
         self._released = True
         with _open_lock:
             _open_runners.discard(self)
-        if self._store is not None:
-            print(self._store.summary(), file=sys.stderr, flush=True)
+        if self._store is not None and self._executor is not None:
+            stats = capi.vine_graph_executor_get_store_stats(self._executor)
+            print(f"vine_graph: store {self._store}: {stats.hits} hits, {stats.stored} stored, {stats.uncached} not "
+                  "cacheable", file=sys.stderr, flush=True)
 
     def _release(self):
         """Release what a subclass holds, after its threads ended. An interrupt may stop it, and it is then called again."""
@@ -434,28 +442,33 @@ class _Runner:
             raise
         except Exception as error:
             message = "".join(traceback.format_exception_only(error)).strip()
-            return None, 0, [], None, f"it could not be submitted: {message}"
+            return None, 0, [], f"it could not be submitted: {message}"
 
     def _plan(self, task, readers):
         """Check and stage a task that has its node, and return what its node runs: its command line or None, its flags,
-        its inputs, the local files that are its outputs already or None, and None for no error."""
+        its inputs, and None for no error."""
         raise NotImplementedError
 
     def _digest(self, task):
-        return None if self._digests is None else self._digests.of(task)
+        return self._digests.of(task) if self._digests is not None and self._digests.needed(task) else None
 
     def _send(self, task, plan, step=0):
         """Submit the node of a task, which makes the task live. step is the node of the Expand that returned it."""
-        command, flags, inputs, adopt, error = plan
+        command, flags, inputs, error = plan
         if flags & capi.VINE_GRAPH_TASK_CLIENT:
             self._expect(task._node, task)
-        self._submit_node(task._node, (_label(task), command, self._profile(task._settings), flags,
-                                       self._outputs(task), inputs, adopt, error,
-                                       self._digest(task) if error is None else None, step, COMMAND_RESULT_LIMIT,
-                                       len(task._chains or ())))
+        cached = error is None and task._settings.cache and not isinstance(task, Expand)
+        if cached:
+            flags |= capi.VINE_GRAPH_TASK_CACHE
+        specification = (_label(task), command, self._profile(task._settings), flags, self._outputs(task), inputs, error,
+                         self._digest(task) if error is None else None, step, COMMAND_RESULT_LIMIT, len(task._chains or ()))
+        if cached and task._chains:
+            self._add_parts(task, specification)
+        self._submit_node(task._node, specification)
         task._flags |= _LIVE
 
     def _submit_node(self, node, specification):
+        # A submission with a digest looks at files.
         submit = _capi.vine_graph_executor_submit_files if self._digests else _capi.vine_graph_executor_submit
         if submit(self._executor, node, specification) != 0:
             self.check_open()
@@ -602,7 +615,7 @@ class _Runner:
             for child, plan in plans:
                 self._send(child, plan, task._node)
             task._children = order
-            self._submit_node(task._node, (None, None, None, flags, (), inputs, None, None, digest))
+            self._submit_node(task._node, (None, None, None, flags, (), inputs, None, digest))
         finally:
             _capi.vine_graph_executor_resume_releases(self._executor)
         return None
@@ -630,32 +643,6 @@ class _Runner:
                     self._created_output_root = True
                 self._run_dir = tempfile.mkdtemp(prefix="vine-graph-run-", dir=self._output_root)
             return self._run_dir
-
-    def _look_up(self, task):
-        """Give a task of cache=True its key in the store and its entry there, if any (Task._store). A task without a key
-        runs as usual, and the store says why once per function."""
-        task._store = None
-        store = self._store
-        if not task._settings.cache:
-            return
-        try:
-            key = store.key(task)
-        except _digest_module.NotCacheable as error:
-            store.notice(task, str(error))
-            return
-        entry = store.lookup(key, task.outputs)
-        if entry is not None and task._chains:
-            store.add_selections(entry, task._chains)
-        task._store = (key, entry)
-
-    def _store_outputs(self, task, outputs):
-        """Write the outputs of a task, given as bytes or local paths in their order, as its entry in the store."""
-        try:
-            self._store.write(task._store[0], zip(_store_names(task), outputs))
-        except Exception as error:
-            if not self.closed:
-                print(f"vine_graph: the store could not keep the result of {_label(task)}: {error}", file=sys.stderr,
-                      flush=True)
 
     def save(self, fetched, path):
         """Put an output that fetch() returned at a local path, replacing a file there."""
@@ -746,13 +733,6 @@ class _Runner:
             name: " ".join(map(render, value)) if type(value) in (list, tuple) else render(value)
             for name, value in task.kwargs.items()})
         return "\n".join([*prelude, command]), results
-
-
-def _store_names(task):
-    """Return the names in a store entry of the outputs of a task of cache=True, in their order: its result, the
-    selections that its readers mount, and its declared files."""
-    return (_digest_module.RESULT, *map(_digest_module.Store.selection_name, task._chains or ()),
-            *(os.path.join(_digest_module.FILES, path) for path in task._outputs or ()))
 
 
 def _load_result(task, fetched):

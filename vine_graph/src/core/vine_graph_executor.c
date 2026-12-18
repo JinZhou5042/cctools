@@ -476,6 +476,7 @@ static void vine_graph_executor_clear(struct vine_graph_executor *e)
 	if (e->vault) {
 		vine_graph_vault_delete(e->vault);
 	}
+	vine_graph_executor_note_store_error(e);
 	if (e->journal) {
 		vine_graph_journal_close(e->journal);
 		e->journal = NULL;
@@ -572,6 +573,7 @@ void vine_graph_executor_delete(struct vine_graph_executor *e)
 		vine_graph_executor_clear(e);
 		vine_graph_delete(e->graph);
 		vine_graph_pipes_delete(e->unused);
+		vine_graph_store_close(e->store);
 		priority_queue_delete(e->steps);
 		free(e->error);
 		free(e->work_directory);
@@ -884,7 +886,7 @@ static const unsigned vine_graph_next_states[VINE_GRAPH_NODE_STATES] = {
 		[VINE_GRAPH_NODE_WAITING] = 1 << VINE_GRAPH_NODE_RUNNING | 1 << VINE_GRAPH_NODE_DONE | 1 << VINE_GRAPH_NODE_FAILED,
 		[VINE_GRAPH_NODE_RUNNING] = 1 << VINE_GRAPH_NODE_DONE | 1 << VINE_GRAPH_NODE_FAILED,
 		[VINE_GRAPH_NODE_DONE] = 1 << VINE_GRAPH_NODE_RELEASED | 1 << VINE_GRAPH_NODE_RERUNNING,
-		[VINE_GRAPH_NODE_RELEASED] = 1 << VINE_GRAPH_NODE_RERUNNING | 1 << VINE_GRAPH_NODE_REMOVED,
+		[VINE_GRAPH_NODE_RELEASED] = 1 << VINE_GRAPH_NODE_DONE | 1 << VINE_GRAPH_NODE_RERUNNING | 1 << VINE_GRAPH_NODE_REMOVED,
 		[VINE_GRAPH_NODE_RERUNNING] = 1 << VINE_GRAPH_NODE_DONE | 1 << VINE_GRAPH_NODE_LOST,
 		[VINE_GRAPH_NODE_LOST] = 1 << VINE_GRAPH_NODE_REMOVED,
 		[VINE_GRAPH_NODE_FAILED] = 1 << VINE_GRAPH_NODE_REMOVED,
@@ -1064,7 +1066,7 @@ static int vine_graph_executor_submit_attempt(struct vine_graph_executor *e, str
 			continue;
 		}
 		/* A file has one writer, so a new task can write an output only after a reset. An output may have a copy
-		 * before its first task if only some outputs of the node could be adopted. */
+		 * before its first task if an earlier run left only some outputs of the node. */
 		if (node->task_id || vine_graph_vault_contains(e->vault, mount->file)) {
 			vine_graph_executor_reset_output(e, mount->file);
 		}
@@ -1149,9 +1151,10 @@ void vine_graph_executor_submit_task(struct vine_graph_executor *e, struct vine_
 			}
 			if (producer->state != VINE_GRAPH_NODE_RERUNNING) {
 				/* An unfinished node reads a released output only if it was submitted after the release. */
-				vine_graph_executor_start_restore(e, producer, mount->file, vine_graph_node_completed(node) ? node->asked : 1);
-				restores = restores ? restores : list_create();
-				list_push_tail(restores, producer);
+				if (vine_graph_executor_start_restore(e, producer, mount->file, vine_graph_node_completed(node) ? node->asked : 1)) {
+					restores = restores ? restores : list_create();
+					list_push_tail(restores, producer);
+				}
 			} else if (mount->file->state == VINE_FILE_STATE_AVAILABLE) {
 				/* The running restore does not write this output, so the producer runs once more after it. The reset
 				 * makes the readers wait meanwhile. */
@@ -1259,30 +1262,15 @@ static void vine_graph_executor_start_node(struct vine_graph_executor *e, struct
 	}
 }
 
-/* Let the vault adopt files of the frontend as the copies of every output of a node. Return non-zero when it took
- * all. */
-static int vine_graph_executor_adopt_outputs(struct vine_graph_executor *e, struct vine_graph_node *node, const struct vine_graph_task *t)
-{
-	for (int i = 0; i < node->outputs.count; i++) {
-		struct vine_graph_mount *mount = node->outputs.items[i];
-		if (!t->adopt[i] || !vine_graph_vault_adopt(e->vault, mount->file, t->adopt[i])) {
-			return 0;
-		}
-	}
-	return 1;
-}
-
-/* Complete a node that an earlier run completed, and return zero if none did. The vault takes the outputs that the run
- * left, which are kept until the program lets go of the node, since their readers may still be submitted. A node that
- * lacks one counts as released, so it runs again only if something reads it. */
+/* Complete a node that an earlier run completed or whose outputs the store has, and return zero otherwise. The vault takes
+ * the outputs that the run left, which are kept until the program lets go of the node, since their readers may still be
+ * submitted. What comes from the store needs no such care, as it can be taken again. A node that lacks an output counts as
+ * released, so it runs again only if something reads it. */
 static int vine_graph_executor_inherit(struct vine_graph_executor *e, struct vine_graph_node *node)
 {
-	if (!node->keyed || !vine_graph_journal_contains(e->journal, node->keys->run)) {
-		return 0;
-	}
-	node->keys->logged = 1;
-	int found = 1;
-	for (int i = 0; i < node->outputs.count; i++) {
+	int logged = node->keyed && vine_graph_journal_contains(e->journal, node->keys->run);
+	int found = logged;
+	for (int i = 0; logged && i < node->outputs.count; i++) {
 		struct vine_graph_mount *mount = node->outputs.items[i];
 		char *name = vine_graph_executor_saved_name(e, mount->file);
 		int64_t size;
@@ -1299,12 +1287,22 @@ static int vine_graph_executor_inherit(struct vine_graph_executor *e, struct vin
 		free(path);
 		free(name);
 	}
-	for (int i = 0; !found && i < node->outputs.count; i++) {
+	for (int i = 0; logged && !found && i < node->outputs.count; i++) {
 		struct vine_graph_mount *mount = node->outputs.items[i];
 		vine_graph_vault_remove(e->vault, mount->file);
 	}
-	debug(D_VINE, "node %" PRIu64 " was completed by an earlier run%s", node->node_id, found ? "" : " and released");
 	node->wanted |= found;
+	if (!found && node->keys && node->keys->found) {
+		found = vine_graph_executor_take_entry(e, node);
+	}
+	if (!found && !logged) {
+		return 0;
+	}
+	if (logged) {
+		node->keys->logged = 1;
+	}
+	node->storing = node->storing && found;
+	debug(D_VINE, "node %" PRIu64 " was completed before%s", node->node_id, found ? "" : " and released");
 	vine_graph_executor_complete_node(e, node, !found);
 	return 1;
 }
@@ -1340,7 +1338,6 @@ static void vine_graph_executor_link_submission(struct vine_graph_executor *e, s
 	const struct vine_graph_task *t = &call->task;
 	int again = node->state != VINE_GRAPH_NODE_NEW;
 	char *error = NULL;
-	int adopted = 0;
 	if (!again) {
 		int profile = vine_graph_executor_intern_profile(e, &t->profile);
 		if (profile < 0) {
@@ -1348,7 +1345,7 @@ static void vine_graph_executor_link_submission(struct vine_graph_executor *e, s
 		}
 		node->profile = MAX(profile, 0);
 		node->open = (t->flags & VINE_GRAPH_TASK_CLIENT) != 0;
-		if (!error && vine_graph_executor_mount_outputs(e, node, t) != 0) {
+		if (!error && e->manager && vine_graph_executor_mount_outputs(e, node, t) != 0) {
 			error = xxstrdup("its outputs could not be declared");
 		}
 	}
@@ -1380,7 +1377,7 @@ static void vine_graph_executor_link_submission(struct vine_graph_executor *e, s
 	node->keyed = !error && node->keys && node->keys->run[0];
 	node->read_again &= node->keyed;
 	if (!again) {
-		adopted = !error && t->adopt && !node->open && e->manager && vine_graph_executor_adopt_outputs(e, node, t);
+		node->storing = !error && !node->open && node->outputs.count > 0 && node->keys && *node->keys->shared && !node->keys->found;
 		vine_graph_executor_set_state(e, node, VINE_GRAPH_NODE_WAITING);
 	} else {
 		node->open = (t->flags & VINE_GRAPH_TASK_CLIENT) != 0;
@@ -1390,9 +1387,9 @@ static void vine_graph_executor_link_submission(struct vine_graph_executor *e, s
 		/* A later run does the step again, and runs the node again. */
 		vine_graph_output_parents_read_again(&e->outputs, node);
 	}
-	if (!error && !node->open && !adopted && !e->manager) {
+	if (!error && !node->open && !e->manager) {
 		error = xxstrdup("it needs a Worker, and the run has none");
-	} else if (!error && !node->open && !adopted && !t->command && !e->library_name) {
+	} else if (!error && !node->open && !t->command && !e->library_name) {
 		error = xxstrdup("it calls a function of a library, and the run has none; give it a command");
 	}
 	if (vine_graph_node_failed(node)) {
@@ -1401,8 +1398,6 @@ static void vine_graph_executor_link_submission(struct vine_graph_executor *e, s
 		vine_graph_executor_fail_node(e, node, node->node_id, VINE_GRAPH_FAILURE_SUBMIT, NULL);
 	} else if (error) {
 		vine_graph_executor_fail_node(e, node, node->node_id, VINE_GRAPH_FAILURE_SUBMIT, error);
-	} else if (adopted) {
-		vine_graph_executor_complete_node(e, node, 0);
 	} else if (node->open || vine_graph_executor_find_failed_parent(e, node) || !vine_graph_executor_inherit(e, node)) {
 		vine_graph_executor_start_node(e, node);
 	}
