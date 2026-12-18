@@ -520,6 +520,12 @@ int vine_graph_watch_add(struct vine_graph_watch *w, uint64_t node);
  * hands out those that ended before. Node is zero unless the call returns DONE. */
 vine_graph_wait_t vine_graph_watch_next(struct vine_graph_watch *w, int timeout_ms, uint64_t *node);
 
+/* Return a file descriptor that is readable when vine_graph_watch_next() may have something to say, so a runtime can wait
+ * for many watches in an event loop of its own and needs no thread for each. It calls vine_graph_watch_next() with the
+ * timeout 0 until that returns VINE_GRAPH_WAIT_TIMEOUT, and only then waits for the descriptor. That one belongs to the
+ * watch, so nobody else reads or closes it. Return -1 when the system has none left. */
+int vine_graph_watch_get_fd(const struct vine_graph_watch *w);
+
 /* Free a watch, before its executor is deleted. */
 void vine_graph_watch_delete(struct vine_graph_watch *w);
 

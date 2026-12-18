@@ -9,6 +9,7 @@ package vg
 import "C"
 
 import (
+	"cmp"
 	"context"
 	"encoding/json/jsontext"
 	"encoding/json/v2"
@@ -24,7 +25,7 @@ import (
 	"unsafe"
 )
 
-// slice is how many milliseconds a wait stays in C before it looks at its context.
+// slice is how many milliseconds a read stays in C before it looks at its context.
 const slice = 100
 
 // Task is a submitted task, and stands for its first output, which is the value of a function or what a command
@@ -211,7 +212,7 @@ func (t *Task) Wait(ctx context.Context) error {
 }
 
 // AsCompleted hands out the tasks in the order they end, each with why it failed, if it did. When the context or the run
-// ends first, it hands out a nil Task with the reason and ends.
+// ends first, it hands out a nil Task with the reason and ends. No thread waits meanwhile.
 func (ex *Executor) AsCompleted(ctx context.Context, tasks ...*Task) iter.Seq2[*Task, error] {
 	return func(yield func(*Task, error) bool) {
 		w := C.vine_graph_executor_watch(ex.e, 0)
@@ -219,6 +220,15 @@ func (ex *Executor) AsCompleted(ctx context.Context, tasks ...*Task) iter.Seq2[*
 			C.vine_graph_watch_delete(w)
 			runtime.KeepAlive(ex)
 		}()
+		fd, err := syscall.Dup(int(C.vine_graph_watch_get_fd(w)))
+		if err != nil {
+			yield(nil, err)
+			return
+		}
+		ready := os.NewFile(uintptr(fd), "watch")
+		defer ready.Close()
+		defer context.AfterFunc(ctx, func() { ready.SetReadDeadline(time.Unix(1, 0)) })()
+		signal, _ := ready.SyscallConn()
 		waiting := map[C.uint64_t]*Task{}
 		for _, t := range tasks {
 			waiting[t.node] = t
@@ -228,15 +238,18 @@ func (ex *Executor) AsCompleted(ctx context.Context, tasks ...*Task) iter.Seq2[*
 		}
 		for len(waiting) > 0 {
 			var node C.uint64_t
-			how := C.vine_graph_watch_next(w, slice, &node)
-			if how == C.VINE_GRAPH_WAIT_DONE {
-				t := waiting[node]
-				delete(waiting, node)
-				if !yield(t, t.failure()) {
-					return
-				}
-			} else if err := ex.err(ctx, how); err != nil {
-				yield(nil, err)
+			var how C.vine_graph_wait_t
+			signal.Read(func(uintptr) bool {
+				how = C.vine_graph_watch_next(w, 0, &node)
+				return how != C.VINE_GRAPH_WAIT_TIMEOUT
+			})
+			if how != C.VINE_GRAPH_WAIT_DONE {
+				yield(nil, ex.err(ctx, how))
+				return
+			}
+			t := waiting[node]
+			delete(waiting, node)
+			if !yield(t, t.failure()) {
 				return
 			}
 		}
@@ -294,18 +307,18 @@ func (o *Output) Save(ctx context.Context, path string) error {
 func (o *Output) fetch(ctx context.Context, flags C.int, use func(*C.struct_vine_graph_data) error) error {
 	defer runtime.KeepAlive(o)
 	t := o.task
-	for {
+	for timeout := C.int(0); ; timeout = slice {
 		var d C.struct_vine_graph_data
-		switch how := C.vine_graph_executor_read(t.ex.e, t.node, C.int(o.index), C.VINE_GRAPH_READ_KEEP|flags, slice, &d); how {
+		switch C.vine_graph_executor_read(t.ex.e, t.node, C.int(o.index), C.VINE_GRAPH_READ_KEEP|flags, timeout, &d) {
 		case C.VINE_GRAPH_WAIT_DONE:
 			defer C.vine_graph_data_free(&d)
 			return use(&d)
 		case C.VINE_GRAPH_WAIT_FAILED:
 			return t.failure()
-		default:
-			if err := t.ex.err(ctx, how); err != nil {
-				return err
-			}
+		}
+		// C brings the output once the task ended, so only that takes a thread.
+		if err := cmp.Or(t.Wait(ctx), ctx.Err()); err != nil {
+			return err
 		}
 	}
 }

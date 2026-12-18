@@ -825,6 +825,12 @@ vine_graph_wait_t vine_graph_watch_next(struct vine_graph_watch *w, int timeout_
 	return result;
 }
 
+int vine_graph_watch_get_fd(const struct vine_graph_watch *w)
+{
+	/* The byte that wakes a waiting thread stays in the pipe until a call finds nothing to hand out. */
+	return w ? w->pipe->fds[0] : -1;
+}
+
 void vine_graph_watch_delete(struct vine_graph_watch *w)
 {
 	if (w && w->bar) {
