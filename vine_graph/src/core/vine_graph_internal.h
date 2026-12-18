@@ -9,7 +9,8 @@ See the file COPYING for details.
 
 /* What the parts of the executor share, which nothing else includes. The executor is one object in three files:
  * vine_graph_executor.c runs the graph, vine_graph_frontend.c stands between it and the threads of the frontend, and
- * vine_graph_recovery.c keeps its results. The comment of each function is at its definition, with who may call it. */
+ * vine_graph_recovery.c keeps its results, as vine_graph_output.h decides. The comment of each function is at its
+ * definition, with who may call it. */
 
 #include <pthread.h>
 #include <stdint.h>
@@ -26,6 +27,7 @@ See the file COPYING for details.
 #include "vine_graph.h"
 #include "vine_graph_executor.h"
 #include "vine_graph_journal.h"
+#include "vine_graph_output.h"
 #include "vine_graph_vault.h"
 
 /* What a node whose own task failed and was tried again remembers: the failures that its profile's retries covered,
@@ -73,12 +75,6 @@ struct vine_graph_window {
 	uint64_t large;	       // of which large
 	uint64_t large_anchor; // large outputs the vault anchored in the window
 	int drained;	       // an admission round of the window left no large output in the queue
-};
-
-/* A large output whose checkpoint waits for the readers of its node (see vine_graph_executor_hold()). */
-struct vine_graph_hold {
-	struct vine_file *file; // a reference to the held file, which a withdrawal or removal leaves valid until expiry
-	timestamp_t start;	// when the hold started, so the holds expire in list order whatever checkpoint-yield is
 };
 
 /* A task that copies an output that the vault cannot take to a local file, as any task brings its outputs back. */
@@ -138,9 +134,7 @@ struct vine_graph_call {
 /* What the executor knows of a node with a key while it keeps a journal. */
 struct vine_graph_saved {
 	char key[VINE_GRAPH_KEY_LENGTH + 1];
-	unsigned logged : 1;	// the journal has the key
-	unsigned inherited : 1; // an earlier run completed it and left its outputs, whose readers may still be submitted
-	unsigned needed : 1;	// a later run would read its outputs again, so their files outlive its release
+	unsigned logged : 1; // the journal has the key
 };
 
 /* One run of a graph on a Manager, or without one. The run thread, which calls vine_graph_executor_run(), owns
@@ -187,42 +181,32 @@ struct vine_graph_executor {
 	char *library_name;  // library that runs the calls, or NULL before it was installed
 	char *function_name; // library function that runs one node
 
-	struct itable *task_id_to_node;		 // maps Manager task id to the id of its graph node after submission
-	struct itable *fit_nodes;		 // ids of submitted nodes of a profile other than the default, checked
-						 // against the largest connected Worker while their outputs may be recomputed
-	timestamp_t fit_check_time;		 // when fit_nodes was last checked
-	int unfit_marked;			 // nodes that the last walk of fit_nodes left marked unfit
-	struct vine_graph_class *profiles;	 // owned array of the interned profiles, indexed by profile id
-	int profile_count;			 // profiles in use, at least the default profile 0
-	int profile_capacity;			 // profiles the array holds
-	struct hash_table *profile_ids;		 // "cores:memory:gpus" -> profile id + 1, so equal profiles are one
-	struct priority_queue *checkpoint_queue; // borrowed large idata awaiting admission, longest producer first
-	struct priority_queue *checkpoint_small; // the same for small idata, which other slots receive
-	struct list *checkpoint_failed;		 // files whose checkpoint or fetch failed, to requeue
-	timestamp_t checkpoint_retry_time;	 // when failed files are requeued, so a lost source is not retried at once
-	struct set *checkpoint_pending;		 // queued or in-flight files; release withdraws them, and the queue drops
-						 // files that are no longer pending when they reach its head
-	uint64_t checkpoint_sequence;		 // completion order used to break equal checkpoint priorities
+	struct itable *task_id_to_node;	   // maps Manager task id to the id of its graph node after submission
+	struct itable *fit_nodes;	   // ids of submitted nodes of a profile other than the default, checked
+					   // against the largest connected Worker while their outputs may be recomputed
+	timestamp_t fit_check_time;	   // when fit_nodes was last checked
+	int unfit_marked;		   // nodes that the last walk of fit_nodes left marked unfit
+	struct vine_graph_class *profiles; // owned array of the interned profiles, indexed by profile id
+	int profile_count;		   // profiles in use, at least the default profile 0
+	int profile_capacity;		   // profiles the array holds
+	struct hash_table *profile_ids;	   // "cores:memory:gpus" -> profile id + 1, so equal profiles are one
+	struct list *checkpoint_failed;	   // files whose checkpoint or fetch failed, to requeue
+	timestamp_t checkpoint_retry_time; // when failed files are requeued, so a lost source is not retried at once
+	struct vine_graph_outputs outputs; // which outputs get a copy in the vault, and which are released
 
-	struct set *fetch_pending;		    // borrowed outputs requested at the Manager and not in the vault yet
-	struct list *fetch_ready;		    // borrowed pending fetches to try now, queued when one can make progress, maybe twice
-	struct list *fetch_small;		    // the same for small files, which other slots receive
-	struct itable *copies;			    // vine_file address -> owned path of a fetched output that the vault cannot take
-	struct itable *copy_tasks;		    // id of a task that makes such a copy -> its vine_graph_copy
-	uint64_t next_copy;			    // number in the name of the next such copy
-	struct vine_graph_id_queue removable;	    // ids of nodes let go by the frontend that may have become removable
-	int release_holds;			    // holds of the release rule that were not resumed yet
-	struct vine_graph_id_queue release_waiting; // ids of nodes that became releasable while releases were held
-	int vault_full_noticed;			    // the user was told once that the vault is full
-	int failure_noticed;			    // the user was told once that a task failed that the program let go of
-	int unsendable_noticed;			    // the user was told once that the vault cannot take an output
+	struct set *fetch_pending;	      // borrowed outputs requested at the Manager and not in the vault yet
+	struct list *fetch_ready;	      // borrowed pending fetches to try now, queued when one can make progress, maybe twice
+	struct list *fetch_small;	      // the same for small files, which other slots receive
+	struct itable *copies;		      // vine_file address -> owned path of a fetched output that the vault cannot take
+	struct itable *copy_tasks;	      // id of a task that makes such a copy -> its vine_graph_copy
+	uint64_t next_copy;		      // number in the name of the next such copy
+	struct vine_graph_id_queue removable; // ids of nodes let go by the frontend that may have become removable
+	int vault_full_noticed;		      // the user was told once that the vault is full
+	int failure_noticed;		      // the user was told once that a task failed that the program let go of
+	int unsendable_noticed;		      // the user was told once that the vault cannot take an output
 
 	vine_graph_priority_mode_t priority_mode; // order of ready nodes
 	int max_retries;			  // failed attempts allowed per node before it fails
-	int release_outputs;			  // release-outputs: 1 lets the release rule prune outputs, 0 keeps them all
-	int release_done;			  // release-rule: 0 settles a reader once it is durable, 1 once it is done
-	int checkpoint_outputs;			  // checkpoint-outputs: 1 queues outputs for the vault, 0 queues none
-	int checkpoint_sync;			  // checkpoint-sync: 1 starts the readers of a node only once it is anchored
 	int sync_noticed;			  // the user was told once that readers started before their inputs were anchored
 	struct set *sync_waiting;		  // borrowed completed nodes whose children wait for them to be anchored (sync_wait)
 
@@ -237,11 +221,9 @@ struct vine_graph_executor {
 	uint64_t completed_recovery_tasks;	// tasks that recomputed outputs of completed nodes
 
 	/* Durability (see vine_graph_executor_get_durability()). */
-	int64_t exposed_outputs;		 // outputs of completed nodes that are neither released nor anchored
 	struct vine_graph_window window;	 // counts of the current measurement window
 	struct vine_graph_durability durability; // what the last complete window measured
 	int cut_setting;			 // checkpoint-cut: -1 adapts the band, 0 anchors every output, k fixes it
-	int cut;				 // generations per anchored band of large outputs, or 0 to anchor each
 	int overloaded_windows;			 // consecutive windows in which large outputs always waited
 	int underloaded_windows;		 // consecutive windows of a cut in which the vault would keep up
 	int cut_noticed;			 // the user was told once that anchoring falls behind
@@ -250,11 +232,6 @@ struct vine_graph_executor {
 	double rate_limit;     // bytes per second of outputs whose checkpoints may start, or 0 for no limit
 	double rate_tokens;    // bytes that may start now, negative after a start until the limit has paid for it
 	timestamp_t rate_time; // when the tokens were last filled
-
-	timestamp_t yield_us; // checkpoint-yield: how long a large checkpoint waits for the readers of its node, or 0
-	struct set *held;     // borrowed pending large files whose checkpoint waits for the readers of their node
-	struct set *yielded;  // borrowed queued files that waited once, which are admitted when they reach the head again
-	struct list *holds;   // owned holds in the order they started
 
 	struct itable *attempts; // node id -> owned vine_graph_attempts of a node whose own failures were retried
 
@@ -297,8 +274,7 @@ void vine_graph_copy_delete(struct vine_graph_executor *e, struct vine_graph_cop
 void vine_graph_executor_handle_copy(struct vine_graph_executor *e, struct vine_graph_copy *copy, struct vine_task *task);
 void vine_graph_executor_fetch_output(struct vine_graph_executor *e, struct vine_graph_node *node, struct vine_graph_request *request);
 void vine_graph_executor_process_fetches(struct vine_graph_executor *e);
-void vine_graph_executor_forget_fetch(struct vine_graph_executor *e, struct vine_graph_mount *output);
-void vine_graph_executor_remove_copy(struct vine_graph_executor *e, struct vine_file *file);
+void vine_graph_executor_discard_output(struct vine_graph_executor *e, struct vine_graph_mount *output, int leave);
 void vine_graph_executor_refuse_reads(struct vine_graph_executor *e);
 
 /* vine_graph_files.c */
@@ -315,16 +291,8 @@ static inline const char *vine_graph_given(const char *string)
 /* vine_graph_recovery.c */
 
 char *vine_graph_executor_saved_name(struct vine_graph_executor *e, struct vine_file *file);
-void vine_graph_executor_recount(struct vine_graph_executor *e, struct vine_graph_node *node);
-void vine_graph_executor_uncount_local(struct vine_graph_mount *mount);
-void vine_graph_executor_queue_off_cut(struct vine_graph_executor *e, struct vine_graph_node *node);
-void vine_graph_executor_keep_node(struct vine_graph_executor *e, struct vine_graph_node *node);
-void vine_graph_executor_keep_parents(struct vine_graph_executor *e, struct vine_graph_node *node);
-void vine_graph_executor_forget_checkpoint(struct vine_graph_executor *e, struct vine_file *file);
-void vine_graph_executor_reader_start(struct vine_graph_executor *e, struct vine_graph_node *node);
-void vine_graph_executor_reader_done(struct vine_graph_executor *e, struct vine_graph_node *node);
 void vine_graph_executor_measure(struct vine_graph_executor *e);
-void vine_graph_executor_release_from(struct vine_graph_executor *e, struct vine_graph_node *start, int release_self);
+void vine_graph_executor_release(struct vine_graph_executor *e);
 void vine_graph_executor_fetch_ready(struct vine_graph_executor *e, struct vine_file *file);
 void vine_graph_executor_process_vault(struct vine_graph_executor *e);
 void vine_graph_executor_process_checkpoints(struct vine_graph_executor *e);

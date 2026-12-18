@@ -1307,8 +1307,7 @@ static int vine_graph_executor_has_copy(struct vine_graph_executor *e, struct vi
 	debug(D_VINE, "the vault lost its copy of %s", vine_file_cached_name(file));
 	struct vine_graph_mount *mount = vine_graph_find_output(e->graph, file);
 	vine_graph_vault_remove(e->vault, file);
-	vine_graph_executor_uncount_local(mount);
-	vine_graph_executor_recount(e, mount->node);
+	vine_graph_output_withdraw(&e->outputs, mount);
 	return 0;
 }
 
@@ -1383,9 +1382,10 @@ static vine_graph_fetch_result_t vine_graph_executor_fetch_one(struct vine_graph
 	if (producer->state == VINE_GRAPH_NODE_WAITING || producer->state == VINE_GRAPH_NODE_RUNNING || producer->state == VINE_GRAPH_NODE_RERUNNING) {
 		return VINE_GRAPH_FETCH_DONE;
 	}
-	if (vine_graph_find_output(e->graph, file)->unsendable && vine_temp_exists_somewhere(e->manager, file)) {
+	struct vine_graph_mount *output = vine_graph_find_output(e->graph, file);
+	if (output->state == VINE_GRAPH_OUTPUT_REFUSED && vine_temp_exists_somewhere(e->manager, file)) {
 		/* A caller that waits in slices asks again while the copy is made. */
-		if (!vine_graph_find_output(e->graph, file)->copying) {
+		if (!output->copying) {
 			vine_graph_executor_start_copy(e, file, 0);
 		}
 		return VINE_GRAPH_FETCH_DONE;
@@ -1397,6 +1397,8 @@ static vine_graph_fetch_result_t vine_graph_executor_fetch_one(struct vine_graph
 		return VINE_GRAPH_FETCH_BUSY;
 	}
 	if (result != VINE_GRAPH_VAULT_NO_SOURCE) {
+		/* The copy serves the checkpoint too. */
+		vine_graph_output_asked(&e->outputs, output);
 		return VINE_GRAPH_FETCH_DONE;
 	}
 	if (vine_temp_exists_somewhere(e->manager, file)) {
@@ -1445,23 +1447,19 @@ void vine_graph_executor_process_fetches(struct vine_graph_executor *e)
 	vine_graph_executor_fetch_list(e, e->fetch_ready);
 }
 
-/* Stop fetching an output that goes away. */
-void vine_graph_executor_forget_fetch(struct vine_graph_executor *e, struct vine_graph_mount *output)
+/* Delete every copy that the Manager has of an output, which is not needed anymore in this run, and refuse the reads
+ * that wait for it. With leave set, a later run finds the file of the vault. */
+void vine_graph_executor_discard_output(struct vine_graph_executor *e, struct vine_graph_mount *output, int leave)
 {
-	if (set_remove(e->fetch_pending, output->file)) {
+	struct vine_file *file = output->file;
+	if (set_remove(e->fetch_pending, file)) {
 		vine_graph_executor_answer_output(e, output, VINE_GRAPH_WAIT_FAILED);
 	}
-}
-
-/* Delete the copy of an output at the Manager, which is not needed anymore in this run. */
-void vine_graph_executor_remove_copy(struct vine_graph_executor *e, struct vine_file *file)
-{
-	struct vine_graph_mount *mount = e->journal ? vine_graph_find_output(e->graph, file) : NULL;
-	struct vine_graph_saved *saved = mount ? vine_graph_executor_get_saved(e, mount->node) : NULL;
-	if (saved && saved->needed) {
+	if (leave) {
 		vine_graph_vault_leave(e->vault, file);
 	}
 	vine_graph_vault_remove(e->vault, file);
+	vine_graph_output_withdraw(&e->outputs, output);
 	char *path = itable_remove(e->copies, (uint64_t)(uintptr_t)file);
 	if (path) {
 		unlink_recursive(path);
