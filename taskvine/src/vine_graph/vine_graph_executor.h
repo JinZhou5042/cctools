@@ -80,6 +80,11 @@
  *    an input too, under a name on which the frontend and its library agreed. The process of the call exits as a runner
  *    does.
  *
+ * A task finds the cores that it requested in the variable CORES, which a program that starts threads should respect, and
+ * the memory in MEMORY if it requested any. The names infile and outfile and names that start with .taskvine.,
+ * vine-graph-, or cctools-monitor belong to the runtime. vine_graph_name_files() gives none of them to a file, and a
+ * frontend may use names with vine-graph- for files of its own.
+ *
  * A runner of functions may say more. The last line of its output that starts with VINE_GRAPH_FAILURE_DATA is cut from
  * the message and kept apart for the frontend (vine_graph_failure.data), such as an encoded error value. An output with
  * VINE_GRAPH_RUNNER_BROKEN, followed by the name of the host, a newline, and the reason, says that no function can run
@@ -435,9 +440,9 @@ const char *vine_graph_executor_check_setting(const char *name, const char *valu
 #define VINE_GRAPH_FILE_URL 1	/* The path is a URL of http, https, ftp, file, or root (XRootD), which Workers fetch. */
 #define VINE_GRAPH_FILE_OWNED 2 /* The executor deletes the file once nothing needs it. */
 
-/* Return the id of a local file or URL that nodes may read, or zero for no path. The same path with the same flags
- * has the same id. A local file must stay readable while a node may run that reads it, since its loss fails the
- * node. */
+/* Return the id of a local file or URL that nodes may read, or zero for no path. A relative path counts from the working
+ * directory at the time of this call. The same path with the same flags has the same id. A local file must stay readable
+ * while a node may run that reads it, since its loss fails the node. */
 uint64_t vine_graph_executor_add_file(struct vine_graph_executor *e, const char *path, int flags);
 
 /* Let go of a file that no node submitted later reads. It goes once no node that may still run reads it. Return one
