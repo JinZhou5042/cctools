@@ -7,6 +7,7 @@ runs Python tasks on Workers. What is left to do here is to turn tasks into comm
 serialized objects that several tasks pass, and to run builders of Expands."""
 
 import collections
+import contextlib
 import hashlib
 import itertools
 import os
@@ -227,13 +228,15 @@ class _Remote(_Runner):
             path = os.path.join(entry, name)
             if os.path.exists(path):
                 continue
+            temporary = f"{path}-{uuid.uuid4().hex}"
             try:
                 if result is None:
                     result = library.load_result(os.path.join(entry, "0"))
-                temporary = f"{path}-{uuid.uuid4().hex}"
                 library.save_selection(temporary, result, steps)
                 os.rename(temporary, path)
             except Exception:
+                with contextlib.suppress(OSError):
+                    os.unlink(temporary)
                 return  # the task runs, as without an entry
 
     def _stage_call(self, task, holder, names):

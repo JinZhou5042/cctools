@@ -31,6 +31,7 @@ instead of loading the file each (_learn()).
 """
 
 import base64
+import errno
 import gc
 import hashlib
 import importlib
@@ -330,7 +331,7 @@ def save_selection(path, result, steps):
     task that produced the result, so the file always exists. A value that cannot be serialized on its own, such as
     state that the result's own serialization replaces, is selected again from a serialized copy of the result, which
     is what a task that loads the whole result selects from. The file holds a flag that tells a value from an
-    exception, followed by either."""
+    exception, followed by either. An error of the disk raises here, since it says nothing about the value."""
     with open(path, "wb") as stream:
         try:
             value = _select(result, steps)
@@ -340,12 +341,20 @@ def save_selection(path, result, steps):
         try:
             _save_outcome(stream, True, value)
             return
-        except Exception:
+        except Exception as error:
+            if _is_disk_error(error):
+                raise
             del value
         try:
             _save_outcome(stream, True, _select(cloudpickle.loads(cloudpickle.dumps(result)), steps))
         except Exception as error:
+            if _is_disk_error(error):
+                raise
             _save_outcome(stream, False, _portable_error(error))
+
+
+def _is_disk_error(error):
+    return isinstance(error, OSError) and error.errno in (errno.ENOSPC, errno.EDQUOT, errno.EIO)
 
 
 def _save_outcome(stream, selected, value):
