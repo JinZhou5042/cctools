@@ -144,9 +144,7 @@ func (ex *Executor) Command(format string, args ...any) *Task {
 		}
 	}
 	command := fmt.Sprintf(format, words...)
-	script := C.vine_graph_command_text(text(&in.Pinner, command), texts(&in.Pinner, outputs), C.int(len(outputs)), 0)
-	defer C.free(unsafe.Pointer(script))
-	return ex.submit(command, C.GoString(script), 0, &in, outputs, nil)
+	return ex.submit(command, command, 0, &in, outputs, nil)
 }
 
 // submit hands a task to C, which fails it when err says that it could not be prepared.

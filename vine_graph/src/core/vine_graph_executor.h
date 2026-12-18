@@ -66,8 +66,10 @@
  * with status 0 and every output exists, and the outputs of an attempt that failed are never used. All that the task
  * wrote to its standard output and standard error becomes the message of a failure, and is dropped otherwise.
  *
- * 1. A command. The node has a command line for /bin/sh. A status other than 0 fails it as COMMAND with that exit code,
- *    which is retried when the profile says so.
+ * 1. A command of the user, which is a shell script. What it prints to its standard output is the first output of the
+ *    node, so the message of a failure holds only its standard error. A status other than 0 fails the node as COMMAND with
+ *    that exit code, and so does a script that succeeds without writing the other outputs, with the status 1. The frontend
+ *    quotes the text that it puts into the script.
  * 2. A program that runs functions of the frontend, such as the frontend's own executable started as a worker. The node
  *    has a command line too, with VINE_GRAPH_TASK_RUNNER. The program, and bytes that say which function to call with
  *    what, are inputs of the node, as in "./program --task spec". It needs no library and nothing installed on the
@@ -221,6 +223,7 @@ struct vine_graph_task {
 	const char *command;		   /* a command line, or NULL to call the function of the library */
 	struct vine_graph_profile profile; /* what it requests */
 	int flags;			   /* VINE_GRAPH_TASK_* bits */
+	size_t print_limit;		   /* bytes to which the first output of a command is cut, or 0 for all */
 	int output_count;		   /* files or directories that it writes */
 	const char *const *outputs;	   /* their names in the sandbox */
 	int input_count;		   /* what it reads */
@@ -552,10 +555,9 @@ void vine_graph_data_free(struct vine_graph_data *d);
  * the frontend's own, which start with vine-graph-, are added afterwards. */
 int vine_graph_name_files(struct vine_graph_input *inputs, int count, const char *const *outputs, int output_count, char **text);
 
-/* Return the owned command line of a node that runs the command of a user, which is a shell script. Standard output
- * goes to the first output, cut to limit bytes unless that is zero, and a command that succeeds without writing the
- * other outputs fails and says so. Text that is put into a command is quoted by the frontend. */
-char *vine_graph_command_text(const char *command, const char *const *outputs, int output_count, size_t limit);
+/* Return the owned script that a node with a command and these outputs runs, for a frontend that runs a command itself in
+ * the step of a client node. */
+char *vine_graph_command_text(const char *command, const char *const *outputs, int output_count, size_t print_limit);
 
 /* Fill s with what the executor measures, which may take long while the run thread receives a file from a Worker that
  * hangs. */

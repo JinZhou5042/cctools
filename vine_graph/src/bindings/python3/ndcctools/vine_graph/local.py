@@ -20,7 +20,7 @@ import time
 import cloudpickle
 
 from . import digest as _digest_module, library, task as _task_module
-from .task import Command, Expand, _COMPLETED, _Lasting, _RUNNING, _kind, _label
+from .task import COMMAND_RESULT_LIMIT, Command, Expand, _COMPLETED, _Lasting, _RUNNING, _kind, _label
 from .runner import _Lock, _WORK, _Pickler, _Runner, _Watch, _check_task, _references, capi
 
 # Held while a local runner executes a task, so the local tasks of every Executor run one at a time. A local task
@@ -253,7 +253,8 @@ class _Local(_Runner):
 
     def _run_command(self, task, directory):
         """Run a command in directory, and return as _run_function() does."""
-        line, results, files = self._command_line(task, shlex.quote(sys.executable))
+        script, results, files = self._command_line(task, shlex.quote(sys.executable))
+        line = capi.vine_graph_command_text(script, (library.RESULT, *(task._outputs or ())), COMMAND_RESULT_LIMIT)
         for path, source, _ in results:
             os.symlink(self._written[source._node].result, os.path.join(directory, path))
         for identity, path, source in files:

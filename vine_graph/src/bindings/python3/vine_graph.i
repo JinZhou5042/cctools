@@ -23,8 +23,8 @@
 %thread vine_graph_data_save;
 %thread vine_graph_watch_next;
 
-/* A task is a tuple of its name, command, profile, flags, outputs, inputs, adopted files, error, and perhaps its digest and
- * step, as in struct vine_graph_task, with None for NULL. An input is a tuple of its node, output, path, data, and task path. The task points into the
+/* A task is a tuple of its name, command, profile, flags, outputs, inputs, adopted files, error, and perhaps its digest,
+ * step, and print limit, as in struct vine_graph_task, with None for NULL. An input is a tuple of its node, output, path, data, and task path. The task points into the
  * objects of the tuple, which the caller holds until the call returns. */
 %{
 static int vine_graph_string_of(PyObject *object, const char **string)
@@ -92,7 +92,7 @@ static struct vine_graph_input *vine_graph_inputs_of(PyObject *list, int *count)
 	PyObject *name, *command, *profile, *outputs, *inputs, *adopt, *error;
 	void *requests = NULL;
 	unsigned long long step = 0;
-	if (!PyTuple_Check($input) || !PyArg_ParseTuple($input, "OOOiOOOO|zK", &name, &command, &profile, &task.flags, &outputs, &inputs, &adopt, &error, &task.digest, &step)) {
+	if (!PyTuple_Check($input) || !PyArg_ParseTuple($input, "OOOiOOOO|zKn", &name, &command, &profile, &task.flags, &outputs, &inputs, &adopt, &error, &task.digest, &step, &task.print_limit)) {
 		SWIG_fail;
 	}
 	task.step = step;

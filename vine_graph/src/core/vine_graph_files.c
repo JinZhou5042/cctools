@@ -133,15 +133,15 @@ int vine_graph_name_files(struct vine_graph_input *inputs, int count, const char
 	return error ? -1 : 0;
 }
 
-char *vine_graph_command_text(const char *command, const char *const *outputs, int output_count, size_t limit)
+char *vine_graph_command_text(const char *command, const char *const *outputs, int output_count, size_t print_limit)
 {
 	buffer_t text;
 	buffer_init(&text);
 	buffer_abortonfailure(&text, 1);
 	char *result = output_count > 0 ? string_escape_shell(outputs[0]) : NULL;
 	buffer_putfstring(&text, "(\n%s\n)%s%s\nvine_graph_status=$?\n", command, result ? " > " : "", result ? result : "");
-	if (result && limit > 0) {
-		buffer_putfstring(&text, "truncate -s '<%zu' %s 2>/dev/null\n", limit, result);
+	if (result && print_limit > 0) {
+		buffer_putfstring(&text, "truncate -s '<%zu' %s 2>/dev/null\n", print_limit, result);
 	}
 	free(result);
 	buffer_putliteral(&text, "if [ $vine_graph_status -eq 0 ]; then\n:\n");

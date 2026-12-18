@@ -587,7 +587,7 @@ class _Runner:
             self._expect(task._node, task)
         self._submit_node(task._node, (_live_label(task), command, self._profile(task._options), flags,
                                        self._outputs(task), inputs, adopt, error,
-                                       self._digest(task) if error is None else None, step))
+                                       self._digest(task) if error is None else None, step, COMMAND_RESULT_LIMIT))
         task._flags |= _LIVE
 
     def _submit_node(self, node, specification):
@@ -804,16 +804,14 @@ class _Runner:
         return dict(zip(identities, names))
 
     def _command_line(self, task, python, selection_files=False):
-        """Return the shell command line of a Command task and what it mounts: (sandbox path of each result it reads,
+        """Return the shell script of a Command task and what it mounts: (sandbox path of each result it reads,
         Task, selection key of the producer's selection file or None for its whole result), and (file identity, sandbox path,
         Task that writes it or None) of each file.
         Placeholders take the shell-quoted path of a file in the sandbox, the text of a task result, which the shell
         reads into a variable first, without its trailing newlines, str() of a value selected from a result, as a
         Python task selects it, and str() of any other value. With selection_files, a selection that the producer writes
         to a file of its own is read from that file. A list or tuple
-        renders each element so, separated by spaces. The command's standard output goes to the result file, which
-        keeps at most COMMAND_RESULT_LIMIT bytes, and a command that exits with status zero fails when it did not write
-        a file it declared."""
+        renders each element so, separated by spaces."""
         kwargs = task._kwargs
         fields = kwargs  # every placeholder has a value, and every value a placeholder
         parents = _references(task) if task._parents else None
@@ -887,9 +885,7 @@ class _Runner:
                 values[name] = render(value)
         results = [(path, source, chain) for path, (source, chain) in results.items()]
         files = list(files.values())
-        line = _capi.vine_graph_command_text("\n".join([*prelude, task._func.format_map(values)]),
-                                             (library.RESULT, *(task._outputs or ())), COMMAND_RESULT_LIMIT)
-        return line, results, files
+        return "\n".join([*prelude, task._func.format_map(values)]), results, files
 
 
 def _load_result(task, fetched):

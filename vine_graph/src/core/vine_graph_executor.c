@@ -1465,8 +1465,14 @@ static void vine_graph_executor_link_submission(struct vine_graph_executor *e, s
 	node->runner = (t->flags & VINE_GRAPH_TASK_RUNNER) != 0;
 	node->wanted |= (t->flags & VINE_GRAPH_TASK_WANTED) != 0;
 	if (t->command) {
-		/* The shell has to outlive the last program of the command, since it is what reports a signal as 128 + N. */
-		char *command = string_format("%s\nexit $?", t->command);
+		/* The shell has to outlive the last program of the command, since it is what reports a signal as 128 + N. The
+		 * outputs of a client node come from its first submission, whose names its mounts have. */
+		const char **outputs = xxcalloc(node->outputs.count + 1, sizeof(*outputs));
+		for (int i = 0; i < node->outputs.count; i++) {
+			outputs[i] = ((struct vine_graph_mount *)node->outputs.items[i])->task_path;
+		}
+		char *command = node->runner ? string_format("%s\nexit $?", t->command) : vine_graph_command_text(t->command, outputs, node->outputs.count, t->print_limit);
+		free(outputs);
 		if (vine_graph_set_command(e->graph, node, command) != 0 && !error) {
 			error = xxstrdup("its command could not be kept");
 		}
