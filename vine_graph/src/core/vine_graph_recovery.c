@@ -74,8 +74,7 @@ static void vine_graph_executor_log_node(struct vine_graph_executor *e, const st
 	}
 }
 
-/* Take in that the vault has a copy of an output, whose file is written before the journal gets the node. The store gets
- * the outputs of a node with the last one. */
+/* Take in that the vault has a copy of an output, whose file is written before the journal gets the node. */
 void vine_graph_executor_count_stored(struct vine_graph_executor *e, struct vine_graph_mount *output)
 {
 	struct vine_file *file = output->file;
@@ -87,10 +86,8 @@ void vine_graph_executor_count_stored(struct vine_graph_executor *e, struct vine
 	vine_graph_output_stored(&e->outputs, output);
 	if (vine_graph_node_is_stored(output->node)) {
 		vine_graph_executor_log_node(e, output->node);
-		if (output->node->storing) {
-			vine_graph_executor_store_outputs(e, output->node);
-		}
 	}
+	vine_graph_executor_store_if_ready(e, output->node);
 	if (vine_graph_file_is_large(file)) {
 		e->window.large_anchor++;
 	}
@@ -378,7 +375,10 @@ void vine_graph_executor_process_vault(struct vine_graph_executor *e)
 				debug(D_NOTICE | D_VINE, "the vault cannot take the output %s of a task, which is a directory, or its Worker cannot reach port %d of the Manager, so such outputs stay on Workers and are computed again if they are lost", mount->task_path, vine_graph_vault_port(e->vault));
 			}
 			vine_graph_output_refused(&e->outputs, mount);
-			vine_graph_executor_give_up_entry(e, producer);
+			if (producer->storing) {
+				producer->keys->refused = 1;
+				set_insert(e->fetch_pending, file);
+			}
 			vine_graph_executor_fetch_ready(e, file);
 			vine_graph_executor_sync_release(e, producer, "the vault cannot take an output");
 		}
@@ -424,7 +424,8 @@ void vine_graph_executor_process_checkpoints(struct vine_graph_executor *e)
  * a loss needs it. */
 int vine_graph_executor_start_restore(struct vine_graph_executor *e, struct vine_graph_node *node, struct vine_file *file, int asked)
 {
-	if (vine_graph_executor_take_entry(e, node)) {
+	/* A reader on a Worker cannot use a directory of the store. */
+	if (vine_graph_executor_take_entry(e, node, 0)) {
 		debug(D_VINE, "node %" PRIu64 " takes %s from the store", node->node_id, vine_file_cached_name(file));
 		if (node->state == VINE_GRAPH_NODE_RELEASED) {
 			node->wanted |= asked;
@@ -924,8 +925,10 @@ void vine_graph_executor_complete_node(struct vine_graph_executor *e, struct vin
 	vine_graph_executor_set_state(e, node, VINE_GRAPH_NODE_DONE);
 	for (int i = 0; i < node->outputs.count; i++) {
 		struct vine_graph_mount *mount = node->outputs.items[i];
-		if (!released) {
+		if (!released && vine_graph_vault_contains(e->vault, mount->file)) {
 			vine_graph_executor_count_stored(e, mount);
+		} else if (!released) {
+			vine_graph_output_refused(&e->outputs, mount);
 		}
 		vine_graph_executor_fetch_ready(e, mount->file);
 	}

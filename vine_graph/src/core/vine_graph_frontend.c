@@ -1195,7 +1195,7 @@ void vine_graph_executor_stop(struct vine_graph_executor *e)
 void vine_graph_executor_copy_output(struct vine_graph_executor *e, struct vine_file *file, struct vine_graph_data *d)
 {
 	const char *path = itable_lookup(e->copies, (uint64_t)(uintptr_t)file);
-	d->lasting = !path && vine_graph_vault_lasts(e->vault, file);
+	d->lasting = path ? !vine_graph_executor_owns_copy(e, path) : vine_graph_vault_lasts(e->vault, file);
 	path = path ? path : vine_graph_vault_path(e->vault, file);
 	if (path) {
 		d->path = xxstrdup(path);
@@ -1281,6 +1281,21 @@ void vine_graph_executor_queue_step(struct vine_graph_executor *e, struct vine_g
 	}
 }
 
+/* Return non-zero when a path of copies is one that a task made (vine_graph_executor_start_copy()). The others are entries
+ * of the store, which nobody may delete. */
+int vine_graph_executor_owns_copy(const struct vine_graph_executor *e, const char *path)
+{
+	size_t length = strlen(e->directory);
+	return !strncmp(path, e->directory, length) && !strncmp(path + length, "/copy-", 6);
+}
+
+/* Delete a copy in the thread of the vault that deletes files, which may still write it to the store before. */
+static void vine_graph_run_delete_copy(void *path, void *unused)
+{
+	unlink_recursive(path);
+	free(path);
+}
+
 void vine_graph_copy_delete(struct vine_graph_executor *e, struct vine_graph_copy *copy)
 {
 	vine_undeclare_file(e->manager, copy->target);
@@ -1334,7 +1349,8 @@ void vine_graph_executor_handle_copy(struct vine_graph_executor *e, struct vine_
 	}
 	if (success && set_remove(e->fetch_pending, copy->source)) {
 		itable_insert(e->copies, (uint64_t)(uintptr_t)copy->source, xxstrdup(copy->path));
-		vine_graph_executor_answer_output(e, vine_graph_find_output(e->graph, copy->source), VINE_GRAPH_WAIT_DONE);
+		vine_graph_executor_answer_output(e, output, VINE_GRAPH_WAIT_DONE);
+		vine_graph_executor_store_if_ready(e, output->node);
 	} else {
 		unlink_recursive(copy->path);
 		if (!vine_temp_exists_somewhere(e->manager, copy->source)) {
@@ -1343,8 +1359,11 @@ void vine_graph_executor_handle_copy(struct vine_graph_executor *e, struct vine_
 		} else if (copy->failures < e->max_retries && set_lookup(e->fetch_pending, copy->source)) {
 			vine_graph_executor_start_copy(e, copy->source, copy->failures + 1);
 		} else if (set_remove(e->fetch_pending, copy->source)) {
-			vine_graph_executor_note_unsendable(e, vine_graph_find_output(e->graph, copy->source)->node);
-			vine_graph_executor_answer_output(e, vine_graph_find_output(e->graph, copy->source), VINE_GRAPH_WAIT_FAILED);
+			if (output->node->requests) {
+				vine_graph_executor_note_unsendable(e, output->node);
+			}
+			vine_graph_executor_answer_output(e, output, VINE_GRAPH_WAIT_FAILED);
+			vine_graph_executor_give_up_entry(e, output->node);
 		}
 	}
 	vine_graph_copy_delete(e, copy);
@@ -1435,6 +1454,7 @@ static vine_graph_fetch_result_t vine_graph_executor_fetch_one(struct vine_graph
 	if (vine_graph_executor_has_copy(e, file)) {
 		set_remove(e->fetch_pending, file);
 		vine_graph_executor_answer_output(e, vine_graph_find_output(e->graph, file), VINE_GRAPH_WAIT_DONE);
+		vine_graph_executor_store_if_ready(e, vine_graph_get_producer(e->graph, file));
 		return VINE_GRAPH_FETCH_DONE;
 	}
 	struct vine_graph_node *producer = vine_graph_get_producer(e->graph, file);
@@ -1526,8 +1546,9 @@ void vine_graph_executor_discard_output(struct vine_graph_executor *e, struct vi
 	vine_graph_vault_remove(e->vault, file);
 	vine_graph_output_withdraw(&e->outputs, output);
 	char *path = itable_remove(e->copies, (uint64_t)(uintptr_t)file);
-	if (path) {
-		unlink_recursive(path);
+	if (path && vine_graph_executor_owns_copy(e, path)) {
+		vine_graph_vault_run(e->vault, vine_graph_run_delete_copy, path, NULL);
+	} else {
 		free(path);
 	}
 }

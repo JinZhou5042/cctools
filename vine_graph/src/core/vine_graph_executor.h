@@ -129,8 +129,8 @@
  * any other such node are written there once they are at the Manager, off the thread of the run. The executor knows the
  * node by the same digest. But a program that runs something else may ask for it, so the order of submission and the
  * step do not count, and equal nodes share one entry. A node is in the store only if it has a digest, reads no URL, whose
- * content may change, and reads only nodes that are in the store too. Any other one runs as usual. Outputs that are
- * directories are stored by a run without Workers only, and a node with one runs again with Workers.
+ * content may change, and reads only nodes that are in the store too. Any other one runs as usual. A directory that comes
+ * from the store serves the program, and a task on a Worker that reads it makes the node run again.
  *
  * Without a Manager the frontend does the steps of its nodes itself. In the step of a node with the flag it takes the
  * outputs from vine_graph_executor_get_entry(), or makes them and gives them to vine_graph_executor_store().

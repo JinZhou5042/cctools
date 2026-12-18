@@ -541,7 +541,9 @@ static void vine_graph_executor_clear(struct vine_graph_executor *e)
 	char *path;
 	ITABLE_ITERATE(e->copies, file_id, path)
 	{
-		unlink_recursive(path);
+		if (vine_graph_executor_owns_copy(e, path)) {
+			unlink_recursive(path);
+		}
 		free(path);
 	}
 	itable_delete(e->copies);
@@ -1293,7 +1295,7 @@ static int vine_graph_executor_inherit(struct vine_graph_executor *e, struct vin
 	}
 	node->wanted |= found;
 	if (!found && node->keys && node->keys->found) {
-		found = vine_graph_executor_take_entry(e, node);
+		found = vine_graph_executor_take_entry(e, node, 1);
 	}
 	if (!found && !logged) {
 		return 0;

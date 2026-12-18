@@ -381,7 +381,8 @@ static vine_graph_verdict_t vine_graph_output_judge(const struct vine_graph_outp
 	}
 	for (int i = 0; i < node->outputs.count; i++) {
 		const struct vine_graph_mount *output = node->outputs.items[i];
-		if (output->state != VINE_GRAPH_OUTPUT_STORED && !vine_graph_output_is_pending(output)) {
+		int for_store = node->storing && output->state == VINE_GRAPH_OUTPUT_REFUSED;
+		if (output->state != VINE_GRAPH_OUTPUT_STORED && !vine_graph_output_is_pending(output) && !for_store) {
 			return VINE_GRAPH_VERDICT_PASS;
 		}
 	}

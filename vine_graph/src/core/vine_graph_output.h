@@ -29,6 +29,9 @@ This is what happens to a node whose task succeeded.
  later        | LEAVE      | KEEP         | PASS
  this run     | KEEP       | KEEP         | KEEP
 
+Pending is an output that waits for its copy, from QUEUED to ASKED. So is one that is REFUSED while the store waits for the
+node, since a task then brings it to the Manager for the entry.
+
 This run needs a node while the program may ask for it, or while a reader is not settled. A reader is settled when it
 will not read its inputs again whatever Workers are lost, because all its outputs are STORED, it was released, or it
 failed. So a lost output needs at most the parents of its node, never a chain of released ancestors. The loss of the
@@ -38,8 +41,10 @@ so their parents stay on Workers.
 
 The executor keeps an order on disk. The files of a node come first, then its key in the journal, and only then are files
 deleted that it was made from. So whenever the Manager dies, the journal names no node whose files are missing while a
-later run needs them. The store gets its entry of a node in the same order, once all outputs are STORED. Until then the
-node is needed LATER, like one that a later run reads, and the executor clears storing when it passed the entry on.
+later run needs them. The store gets its entry of a node in the same order, once all outputs are at the Manager. Until
+then the node is needed LATER, like one that a later run reads, and the executor clears storing when it passed the entry
+on or gave it up. A node whose directories come from the store has them REFUSED, so they serve the program, and a reader
+on a Worker runs the node again.
 
 A policy that weighs storage against recomputing has two places to change. vine_graph_output_gets_copy() chooses the
 outputs that get a copy, and vine_graph_output_judge() judges a release.

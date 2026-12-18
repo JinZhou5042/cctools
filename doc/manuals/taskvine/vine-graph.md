@@ -333,8 +333,9 @@ are never cached. An input file counts as unchanged while its path, size, and
 modification time are.
 
 A task can be cached only if every task that it reads is cached too, and if it
-reads no URL and no `vg.Shared` object. A message says why a task is not. A task
-that writes a directory is cached with `local=True` only.
+reads no URL and no `vg.Shared` object. A message says why a task is not. The
+program reads a cached directory from the store, but a task on a worker that
+reads it makes the task that wrote it run again.
 
 Several programs may use one directory at once. The Executor waits at its end
 until all results are stored.

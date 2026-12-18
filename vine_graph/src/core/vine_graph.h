@@ -42,7 +42,7 @@ struct vine_graph_mount {
 	struct vine_graph_source *source; // on an input, the file of the frontend, else NULL
 	struct vine_graph_node *node;	  // borrowed node that writes the file, or NULL on an input that no node writes
 	unsigned state : 8;		  // on an output, a vine_graph_output_state_t, which only vine_graph_output.c changes
-	unsigned copying : 1;		  // on an output, a task copies it to the Manager for a read
+	unsigned copying : 1;		  // on an output, a task copies it to the Manager for a read or the store
 	unsigned after : 1;		  // on an input, it only orders the node after its producer: never sent to the task
 	unsigned owned : 1;		  // on an input, the node owns the declaration, which goes with it
 	int index;			  // on an output, its position among the outputs of the node

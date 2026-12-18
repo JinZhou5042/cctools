@@ -138,6 +138,7 @@ struct vine_graph_keys {
 	char run[VINE_GRAPH_KEY_LENGTH + 1];	// the same in every run of the program, for the journal, or empty
 	char shared[VINE_GRAPH_KEY_LENGTH + 1]; // the same in every program, for the store, or empty
 	int parts;				// how many outputs after the first one are only parts of it
+	char refused;				// the vault refused an output that the store waits for, which a task copies instead
 	char found;				// the store had its entry when it was submitted
 	char logged;				// the journal has the key of the run, which only the run thread uses
 };
@@ -206,7 +207,7 @@ struct vine_graph_executor {
 	struct set *fetch_pending;	      // borrowed outputs requested at the Manager and not in the vault yet
 	struct list *fetch_ready;	      // borrowed pending fetches to try now, queued when one can make progress, maybe twice
 	struct list *fetch_small;	      // the same for small files, which other slots receive
-	struct itable *copies;		      // vine_file address -> owned path of a fetched output that the vault cannot take
+	struct itable *copies;		      // vine_file address -> owned path of an output that the vault cannot take, in directory or in the store
 	struct itable *copy_tasks;	      // id of a task that makes such a copy -> its vine_graph_copy
 	uint64_t next_copy;		      // number in the name of the next such copy
 	struct vine_graph_id_queue removable; // ids of nodes let go by the frontend that may have become removable
@@ -281,6 +282,7 @@ void vine_graph_executor_end_entry(struct vine_graph_executor *e);
 void vine_graph_executor_answer(struct vine_graph_executor *e, struct vine_graph_request *request, int result, struct vine_file *file);
 void vine_graph_executor_answer_output(struct vine_graph_executor *e, struct vine_graph_mount *output, int result);
 void vine_graph_executor_queue_step(struct vine_graph_executor *e, struct vine_graph_node *node);
+int vine_graph_executor_owns_copy(const struct vine_graph_executor *e, const char *path);
 void vine_graph_copy_delete(struct vine_graph_executor *e, struct vine_graph_copy *copy);
 void vine_graph_executor_handle_copy(struct vine_graph_executor *e, struct vine_graph_copy *copy, struct vine_task *task);
 void vine_graph_executor_fetch_output(struct vine_graph_executor *e, struct vine_graph_node *node, struct vine_graph_request *request);
@@ -306,9 +308,9 @@ void vine_graph_stamps_delete(char **stamps, int count);
 int vine_graph_executor_look_up_task(struct vine_graph_executor *e, const struct vine_graph_task *t, char **stamps, int parts, char key[VINE_GRAPH_KEY_LENGTH + 1]);
 void vine_graph_executor_set_shared_key(struct vine_graph_executor *e, struct vine_graph_node *node, const struct vine_graph_task *t, const char *key, int found);
 void vine_graph_executor_note_store_error(struct vine_graph_executor *e);
-void vine_graph_executor_store_outputs(struct vine_graph_executor *e, struct vine_graph_node *node);
 void vine_graph_executor_give_up_entry(struct vine_graph_executor *e, struct vine_graph_node *node);
-int vine_graph_executor_take_entry(struct vine_graph_executor *e, struct vine_graph_node *node);
+int vine_graph_executor_take_entry(struct vine_graph_executor *e, struct vine_graph_node *node, int directories);
+void vine_graph_executor_store_if_ready(struct vine_graph_executor *e, struct vine_graph_node *node);
 void vine_graph_executor_make_run_key(struct vine_graph_executor *e, struct vine_graph_node *node, const struct vine_graph_task *t, char **stamps, int again);
 
 /* vine_graph_recovery.c */

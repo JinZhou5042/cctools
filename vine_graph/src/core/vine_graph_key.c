@@ -275,7 +275,6 @@ int vine_graph_executor_look_up_task(struct vine_graph_executor *e, const struct
 	md5_context_t context;
 	md5_init(&context);
 	int known = vine_graph_executor_hash_task(e, &context, t, stamps, 1);
-	int regular = e->manager != NULL;
 	vine_graph_executor_unlock(e);
 	if (!known) {
 		return 0;
@@ -289,9 +288,7 @@ int vine_graph_executor_look_up_task(struct vine_graph_executor *e, const struct
 		}
 		char *name = vine_graph_store_name(i, t->parts, t->outputs[i]);
 		char *path = string_format("%s/%s", entry, name);
-		struct stat info;
-		/* Workers get their files from the vault, which takes no directory. */
-		found = stat(path, &info) == 0 && (!regular || S_ISREG(info.st_mode));
+		found = access(path, F_OK) == 0;
 		free(path);
 		free(name);
 	}
@@ -417,12 +414,23 @@ void vine_graph_executor_note_store_error(struct vine_graph_executor *e)
 	}
 }
 
-/* Write the outputs of a node to the store, all of which the vault has. The thread that deletes files of the vault does it,
- * so a file that is deleted after this call is still there when it is copied, and the node may be released at once. */
-void vine_graph_executor_store_outputs(struct vine_graph_executor *e, struct vine_graph_node *node)
+/* Write the outputs of a node to the store once the Manager has all of them. The thread that deletes files of the vault
+ * does it, so a file that is deleted after this call is still there when it is copied, and the node may be released at
+ * once. Costs O(1), or O(outputs) when the vault refused one. */
+void vine_graph_executor_store_if_ready(struct vine_graph_executor *e, struct vine_graph_node *node)
 {
+	if (!node->storing || (!vine_graph_node_is_stored(node) && !node->keys->refused)) {
+		return;
+	}
+	for (int i = 0; i < node->outputs.count; i++) {
+		const struct vine_graph_mount *output = node->outputs.items[i];
+		if (output->state != VINE_GRAPH_OUTPUT_STORED && !itable_lookup(e->copies, (uint64_t)(uintptr_t)output->file)) {
+			return;
+		}
+	}
 	struct vine_graph_entry *entry = xxcalloc(1, sizeof(*entry));
 	node->storing = 0;
+	vine_graph_output_changed(&e->outputs, node);
 	memcpy(entry->key, node->keys->shared, sizeof(entry->key));
 	entry->count = node->outputs.count;
 	entry->files = xxcalloc(entry->count, sizeof(*entry->files));
@@ -443,6 +451,7 @@ void vine_graph_executor_give_up_entry(struct vine_graph_executor *e, struct vin
 		return;
 	}
 	node->storing = 0;
+	vine_graph_output_changed(&e->outputs, node);
 	for (int i = 0; i < node->outputs.count; i++) {
 		const struct vine_graph_mount *output = node->outputs.items[i];
 		const struct vine_graph_request *request = node->requests;
@@ -459,15 +468,17 @@ void vine_graph_executor_give_up_entry(struct vine_graph_executor *e, struct vin
 	}
 }
 
-/* Return the owned path of the copy that the store has of an output, or NULL. */
-static char *vine_graph_executor_stored_path(struct vine_graph_executor *e, const struct vine_graph_node *node, const struct vine_graph_mount *output, struct stat *info)
+/* Return the owned path of the copy that the store has of an output, or NULL. A directory counts only with directories
+ * set. */
+static char *vine_graph_executor_stored_path(struct vine_graph_executor *e, const struct vine_graph_node *node, const struct vine_graph_mount *output, int directories)
 {
+	struct stat info;
 	char *entry = vine_graph_store_entry(e->store, node->keys->shared);
 	char *name = vine_graph_store_name(output->index, node->keys->parts, output->task_path);
 	char *path = string_format("%s/%s", entry, name);
 	free(entry);
 	free(name);
-	if (stat(path, info) != 0 || !S_ISREG(info->st_mode)) {
+	if (stat(path, &info) != 0 || !(S_ISREG(info.st_mode) || (directories && S_ISDIR(info.st_mode)))) {
 		free(path);
 		return NULL;
 	}
@@ -475,8 +486,9 @@ static char *vine_graph_executor_stored_path(struct vine_graph_executor *e, cons
 }
 
 /* Take the outputs of a node that exist nowhere from the store. Return non-zero when all outputs exist then, and change
- * nothing otherwise. The vault has those that it took, and the caller says so with vine_graph_executor_count_stored(). */
-int vine_graph_executor_take_entry(struct vine_graph_executor *e, struct vine_graph_node *node)
+ * nothing otherwise. The vault has the files that it took, and the caller says so with vine_graph_executor_count_stored().
+ * With directories set it takes those too, which then serve the program and no task. */
+int vine_graph_executor_take_entry(struct vine_graph_executor *e, struct vine_graph_node *node, int directories)
 {
 	struct stat info;
 	if (!e->manager || !node->keys || !*node->keys->shared) {
@@ -489,7 +501,7 @@ int vine_graph_executor_take_entry(struct vine_graph_executor *e, struct vine_gr
 	for (int i = 0; all && i < count; i++) {
 		const struct vine_graph_mount *output = node->outputs.items[i];
 		if (!vine_temp_exists_somewhere(e->manager, output->file)) {
-			paths[i] = vine_graph_executor_stored_path(e, node, output, &info);
+			paths[i] = vine_graph_executor_stored_path(e, node, output, directories);
 			all = paths[i] != NULL;
 		}
 	}
@@ -500,6 +512,11 @@ int vine_graph_executor_take_entry(struct vine_graph_executor *e, struct vine_gr
 		}
 		vine_graph_vault_remove(e->vault, output->file);
 		vine_graph_output_withdraw(&e->outputs, output);
+		if (stat(paths[taken], &info) == 0 && S_ISDIR(info.st_mode)) {
+			free(itable_remove(e->copies, (uint64_t)(uintptr_t)output->file));
+			itable_insert(e->copies, (uint64_t)(uintptr_t)output->file, xxstrdup(paths[taken]));
+			continue;
+		}
 		if (stat(paths[taken], &info) != 0 || !vine_graph_vault_adopt(e->vault, output->file, paths[taken])) {
 			all = 0;
 			break;
@@ -511,6 +528,7 @@ int vine_graph_executor_take_entry(struct vine_graph_executor *e, struct vine_gr
 		const struct vine_graph_mount *output = node->outputs.items[i];
 		if (!all && i < taken && paths[i]) {
 			vine_graph_vault_remove(e->vault, output->file);
+			free(itable_remove(e->copies, (uint64_t)(uintptr_t)output->file));
 		}
 		free(paths[i]);
 	}
