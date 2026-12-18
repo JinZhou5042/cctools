@@ -9,7 +9,6 @@ See the file COPYING for details.
 
 #include "vine_graph_internal.h"
 
-#include <ctype.h>
 #include <inttypes.h>
 #include <limits.h>
 #include <math.h>
@@ -830,15 +829,9 @@ void vine_graph_executor_note_failure(struct vine_graph_executor *e, const struc
 	}
 	e->failure_noticed = 1;
 	const char *text = source && source->own ? source->own->text : "";
-	size_t end = strlen(text);
-	while (end > 0 && isspace((unsigned char)text[end - 1])) {
-		end--;
-	}
-	size_t start = end;
-	while (start > 0 && text[start - 1] != '\n') {
-		start--;
-	}
-	debug(D_NOTICE | D_VINE, "%s failed%s%.*s (printed once, for a task that the program does not hold; its progress counts them all)", vine_graph_node_name(source), end > start ? ": " : "", (int)MIN(end - start, (size_t)VINE_GRAPH_ERROR_LOGGED), text + start);
+	const char *last = strrchr(text, '\n');
+	last = last ? last + 1 : text;
+	debug(D_NOTICE | D_VINE, "%s failed%s%.*s (printed once, for a task that the program does not hold; its progress counts them all)", vine_graph_node_name(source), *last ? ": " : "", VINE_GRAPH_ERROR_LOGGED, last);
 }
 
 /* Mark a node failed because of the node source_id, cancel its active task, and tell the frontend unless it
@@ -958,7 +951,7 @@ static void vine_graph_executor_fail_free(struct vine_graph_executor *e, struct 
 void vine_graph_executor_cancel_node(struct vine_graph_executor *e, struct vine_graph_node *node)
 {
 	if (node->state == VINE_GRAPH_NODE_WAITING || node->state == VINE_GRAPH_NODE_RUNNING) {
-		vine_graph_executor_fail_node(e, node, node->node_id, VINE_GRAPH_FAILURE_CANCELLED, "it was cancelled");
+		vine_graph_executor_fail_node(e, node, node->node_id, VINE_GRAPH_FAILURE_CANCELLED, VINE_GRAPH_CANCELLED_TEXT);
 	}
 }
 

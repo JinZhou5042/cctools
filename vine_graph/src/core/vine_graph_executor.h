@@ -244,7 +244,8 @@ struct vine_graph_failure {
 	int exit_code;	     /* the exit status of its command, or -1 when that is not why */
 	int attempts;	     /* how often it failed by itself, 1 without retries */
 	const char *history; /* the kinds of the failures before the last, as in "timeout, function", or NULL */
-	const char *message; /* what went wrong, for people, as in "its command exited with status 1:" and its output */
+	const char *message; /* a sentence that says it, as in "it was cancelled", or "its command exited with status 1:" with
+			      * what it printed on the lines that follow; never NULL, and without a newline at its end */
 	const char *data;    /* what its runner added after VINE_GRAPH_FAILURE_DATA, or NULL */
 };
 

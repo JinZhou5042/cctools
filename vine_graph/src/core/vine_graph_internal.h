@@ -55,6 +55,9 @@ struct vine_graph_id_queue {
 /* States that the frontend can see. */
 #define VINE_GRAPH_SHOWN_STATES (VINE_GRAPH_STATE_CANCELLED + 1)
 
+/* Why a cancelled node did not complete. */
+#define VINE_GRAPH_CANCELLED_TEXT "it was cancelled"
+
 /* Added to the priority of a task that restores lost outputs, so it goes ahead of every other task. It is above any
  * input size, depth, or time that orders the others. */
 #define VINE_GRAPH_RESTORE_PRIORITY 1e18

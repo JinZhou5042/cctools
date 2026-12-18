@@ -254,7 +254,7 @@ func (t *Task) failure() error {
 	if f.kind == C.VINE_GRAPH_FAILURE_CANCELLED {
 		return fmt.Errorf("task %s was %w", C.GoString(f.name), ErrCancelled)
 	}
-	return &Error{C.GoString(f.name), strings.TrimSpace(C.GoString(f.message)), int(f.exit_code), int(f.attempts)}
+	return &Error{C.GoString(f.name), C.GoString(f.message), int(f.exit_code), int(f.attempts)}
 }
 
 // Result waits for a task and returns the value of its function. The output of a command is a value when it is JSON, as

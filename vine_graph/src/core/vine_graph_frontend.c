@@ -9,6 +9,7 @@ See the file COPYING for details.
 
 #include "vine_graph_internal.h"
 
+#include <ctype.h>
 #include <fcntl.h>
 #include <inttypes.h>
 #include <limits.h>
@@ -411,8 +412,9 @@ static void vine_graph_executor_end_waits(struct vine_graph_executor *e)
 	pthread_cond_broadcast(&e->stepped);
 }
 
-/* Describe the own failure of a node. The output of a runner may end with a line for the frontend, which is kept apart.
- * Return NULL when there is no memory. */
+/* Describe the own failure of a node, in a text without white space at its end. The output of a runner may end with a line
+ * for the frontend, which is kept apart, and a text that only announces an output loses its colon. Return NULL when there
+ * is no memory. */
 struct vine_graph_own_failure *vine_graph_describe_failure(vine_graph_failure_t kind, const char *text)
 {
 	text = text ? text : "it failed";
@@ -433,6 +435,14 @@ struct vine_graph_own_failure *vine_graph_describe_failure(vine_graph_failure_t 
 		mark[1] = 0;
 		own->data = mark + strlen("\n" VINE_GRAPH_FAILURE_DATA);
 		own->data[strcspn(own->data, "\n")] = 0;
+	}
+	char *end = own->text + strlen(own->text);
+	while (end > own->text && isspace((unsigned char)end[-1])) {
+		end--;
+	}
+	*end = 0;
+	if (end > own->text && end[-1] == ':' && !strchr(own->text, '\n')) {
+		end[-1] = 0;
 	}
 	return own;
 }
@@ -657,6 +667,8 @@ int vine_graph_executor_get_failure(struct vine_graph_executor *e, uint64_t node
 		} else {
 			/* A cancelled node says so before the run thread heard of it. */
 			f->kind = VINE_GRAPH_FAILURE_CANCELLED;
+			f->attempts = 1;
+			f->message = VINE_GRAPH_CANCELLED_TEXT;
 		}
 	}
 	vine_graph_executor_unlock(e);
