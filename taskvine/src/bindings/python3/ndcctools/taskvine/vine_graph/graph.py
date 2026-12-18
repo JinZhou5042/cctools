@@ -881,8 +881,9 @@ def _place(source, destination):
     if not isinstance(source, bytes) and os.path.isdir(source):
         shutil.copytree(source, destination, symlinks=True, copy_function=_link_or_copy)
         return
-    # The file appears at destination whole, under a name of this thread first.
-    temporary = f"{destination}.vine-graph-{os.getpid()}-{threading.get_ident()}"
+    # The file appears at destination whole, under a name of this thread first, which is short since that of the file
+    # may have the greatest length.
+    temporary = os.path.join(os.path.dirname(destination), f".vine-graph-{os.getpid()}-{threading.get_ident()}")
     try:
         if os.path.lexists(temporary):
             os.unlink(temporary)
