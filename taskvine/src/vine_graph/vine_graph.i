@@ -1,25 +1,19 @@
-/* SWIG interface for the vine_graph executor. The graph module is internal and is not wrapped. */
+/* SWIG interface for the vine_graph executor. */
 %module vine_graph_capi
 
 %{
-#include "int_sizes.h"
-#include "vine_graph.h"
 #include "vine_graph_executor.h"
-#include "progress_bar.h"
 %}
 
 %include "stdint.i"
 %include "typemaps.i"
-%include "int_sizes.h"
-
-/* Import existing SWIG interface for type information (do not wrap again) */
-%import "../bindings/python3/taskvine.i"
 
 /* The module is built with -threads, which makes every wrapper release the GIL around its call. A thread that releases
  * the GIL must wait for it again afterwards, which takes up to the interpreter's switch interval (5 ms) while another
  * thread runs Python. So only the calls that can wait release it. Every other call works on memory. It may take the
  * lock of the executor with the GIL held, because no thread needs the GIL while it holds that lock. */
 %nothread;
+%thread vine_graph_executor_open;
 %thread vine_graph_executor_run;
 %thread vine_graph_executor_delete;
 %thread vine_graph_executor_next_step;
@@ -164,6 +158,9 @@ static struct vine_graph_input *vine_graph_inputs_of(PyObject *list, int *count)
 %immutable vine_graph_failure::history;
 %immutable vine_graph_failure::message;
 %immutable vine_graph_failure::data;
+/* SWIG copies what these members are set to, and one set of options is made for each run. */
+%warnfilter(451) vine_graph_options;
+%immutable vine_graph_options::error;
 %ignore vine_graph_data;
 %ignore vine_graph_data_free;
 
@@ -171,6 +168,3 @@ static struct vine_graph_input *vine_graph_inputs_of(PyObject *list, int *count)
 %ignore vine_graph_input;
 %ignore vine_graph_task;
 %include "vine_graph_executor.h"
-
-/* The dttools progress bar, which the frontend draws for a run of a graph in Workers and in local runs alike. */
-%include "progress_bar.h"

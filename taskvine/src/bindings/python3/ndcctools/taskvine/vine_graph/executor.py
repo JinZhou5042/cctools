@@ -7,7 +7,6 @@ through one runner, _Workers (workers.py) on TaskVine Workers or _Local (local.p
 how far every task is."""
 
 import collections
-import ctypes
 import dataclasses
 import os
 import re
@@ -23,7 +22,7 @@ from .graph import (
 from .local import _Local
 from .runner import (
     COMMAND_ERROR_TAIL, _Lock, _Watch, _check_params, _collect, _load_result, _milliseconds, _read_file, _references,
-    capi, cvine,
+    capi,
 )
 from .workers import _Workers
 
@@ -40,39 +39,6 @@ _REASONS = {
 # A line that the library runtime logs to a function call's standard output (stdout_timed_message()): its progress,
 # which a failure message leaves out, or an error, of which it keeps the text after the prefix.
 LIBRARY_LOG_LINE = re.compile(r"^\d\d/\d\d/\d\d \d\d:\d\d:\d\d\.\d+ (?:TASK \d+ (?=error:)|.*\n?)", re.MULTILINE)
-
-
-# The C library, whose standard output the progress bar writes to.
-_libc = ctypes.CDLL(None)
-
-
-class _ProgressBar:
-    """The progress bar that Executor.run() draws over the tasks that did not finish when it started and those made
-    live since, while standard output, which the C library writes it to, is a terminal."""
-
-    def __init__(self, total, done):
-        self.bar = capi.progress_bar_init("Executing Tasks")
-        capi.progress_bar_set_update_interval(self.bar, 0.1)
-        self.total = total
-        self.done = 0
-        self.part = capi.progress_bar_create_part("Tasks", total)
-        capi.progress_bar_bind_part(self.bar, self.part)
-        self.show(total, done)
-
-    def show(self, total, done):
-        if total != self.total:
-            self.total = total
-            capi.progress_bar_set_part_total(self.bar, self.part, total)
-        if done > self.done:
-            capi.progress_bar_update_part(self.bar, self.part, done - self.done)
-            self.done = done
-
-    def finish(self):
-        sys.stdout.flush()
-        capi.progress_bar_finish(self.bar)
-        capi.progress_bar_delete(self.bar)
-        # The bar writes to the C library's standard output, which Python's own buffer does not flush.
-        _libc.fflush(None)
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -229,7 +195,7 @@ class Executor:
     again, which the caller does not see. A task is let go when its Task is collected, and a Task keeps the Tasks it
     reads."""
 
-    def __init__(self, *, port=cvine.VINE_DEFAULT_PORT, name=None, local=False, progress_bar=True, shared=None,
+    def __init__(self, *, port=capi.VINE_GRAPH_DEFAULT_PORT, name=None, local=False, progress_bar=True, shared=None,
                  params=None, library_modules=(), library_files=None, output_dir="./outputs", ssl=None,
                  staging_path=None, run_info_path="vine-run-info", run_info_template=None, store=None):
         self._runner = None
@@ -380,25 +346,18 @@ class Executor:
         waiting = [task for task in dict.fromkeys(tasks) if self._state(task) == _RUNNING]
         if not waiting:
             return
-        watch = _Watch(self._runner)
-        for task in waiting:
-            watch.add(task)
-        bar = None
-        progress = self.progress()
-        before = progress.total - progress.waiting
+        # C draws the bar on the standard output of the process, which Python's own buffer is not part of.
+        sys.stdout.flush()
+        watch = _Watch(self._runner, capi.VINE_GRAPH_WATCH_PROGRESS_BAR if self._progress_bar else 0)
         try:
-            if self._progress_bar and _stdout_is_terminal():
-                bar = _ProgressBar(progress.waiting, 0)
+            for task in waiting:
+                watch.add(task)
             left = len(waiting)
             while left:
                 if watch.next(None):
                     left -= 1
-                if bar is not None:
-                    progress = self.progress()
-                    bar.show(progress.total - before, progress.total - progress.waiting - before)
         finally:
-            if bar is not None:
-                bar.finish()
+            watch.close()
 
     def as_completed(self, tasks, timeout=None):
         """Return an iterator over live tasks of this Executor that yields each as it finishes, whatever its outcome,
@@ -590,12 +549,3 @@ def _missing_module_note(exception):
     return (f"The module {name!r} is a local file of this program ({origin}), which Workers do not have. Give it to the "
             f"Executor with library_files={{{origin!r}: {os.path.basename(origin)!r}}} and "
             f"library_modules=[{name!r}], or install it in the environment of the Workers.")
-
-
-def _stdout_is_terminal():
-    """Return whether the standard output of the process, which the C library writes the progress bar to, is a
-    terminal."""
-    try:
-        return os.isatty(1)
-    except OSError:
-        return False

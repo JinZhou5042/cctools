@@ -9,7 +9,9 @@
  *
  * A frontend in short.
  *
- *     e = vine_graph_executor_create(manager, directory, 0, 0);
+ *     struct vine_graph_options options = {0};
+ *     options.low_port = options.high_port = 9123;
+ *     e = vine_graph_executor_open(&options);
  *     start a thread that calls vine_graph_executor_run(e);
  *     node = vine_graph_executor_new_node(e);
  *     vine_graph_executor_submit(e, node, &task);
@@ -277,7 +279,34 @@ struct vine_graph_stats {
 /* The run */
 /*************************************************************/
 
-/* Create an executor on a Manager. It keeps copies of outputs in directory, an existing one of its own, and listens for them on a port of the range, or of the default range if both
+/* The default port of TaskVine, to which Workers connect without further ado. */
+#define VINE_GRAPH_DEFAULT_PORT 9123
+
+/* What vine_graph_executor_open() makes a Manager with. Zero is the default of every member. */
+struct vine_graph_options {
+	int low_port;		       /* the first port of a range from which the Manager and the vault each take one, or 0 for any */
+	int high_port;		       /* the last one; a range of one port is that of the Manager, and the vault takes any */
+	const char *name;	       /* the name under which Workers find the Manager in the catalog, or NULL */
+	int ssl;		       /* talk to Workers over SSL, with the key and certificate below, or with temporary ones */
+	const char *ssl_key;	       /* a file in the PEM format, or NULL */
+	const char *ssl_cert;	       /* a file in the PEM format, or NULL */
+	const char *run_info_path;     /* directory of the logs of runs, or NULL for vine-run-info */
+	const char *run_info_template; /* the name of the directory of this run in it, or NULL for the time */
+	const char *staging_path;      /* directory for temporary files, or NULL for one in the directory of this run */
+	char error[1024];	       /* filled with why the open failed */
+};
+
+/* Open a run: make a Manager and an executor on it, which share their end. Return NULL on failure. Ports are handed to
+ * the Manager through the environment of the process, so no other thread should read or change it meanwhile. */
+struct vine_graph_executor *vine_graph_executor_open(struct vine_graph_options *options);
+
+/* Return the port to which Workers connect, or 0 without a Manager or once the run ended. */
+int vine_graph_executor_get_port(struct vine_graph_executor *e);
+
+/* Return the directory of an open run where the frontend may put files that tasks read, which goes with the run, or NULL. */
+const char *vine_graph_executor_get_directory(struct vine_graph_executor *e);
+
+/* Create an executor on a Manager that the caller made and deletes. It keeps copies of outputs in directory, an existing one of its own, and listens for them on a port of the range, or of the default range if both
  * ends are zero. Without a manager and a directory there are no Workers, and every node must be a client node, which is
  * how a frontend runs a graph in its own process by the same rules. The Manager is tuned for graphs, which
  * vine_graph_executor_tune() changes. Return NULL on failure. */
@@ -290,11 +319,12 @@ struct vine_graph_executor *vine_graph_executor_create(struct vine_manager *mana
 int vine_graph_executor_set_library(struct vine_graph_executor *e, const char *function, const struct vine_graph_task *library);
 
 /* Run the graph until vine_graph_executor_stop(), also while it is empty or failed as a whole, so Workers stay connected
- * and nodes can follow. Then it cancels what still runs and undeclares every file. Files of the frontend stay. */
+ * and nodes can follow. Then it cancels what still runs, undeclares every file, and ends a Manager that vine_graph_executor_open()
+ * made, with its directory. Other files of the frontend stay. */
 void vine_graph_executor_run(struct vine_graph_executor *e);
 
 /* End the run and every wait. It does not wait for vine_graph_executor_run() to return, which the frontend does before it
- * deletes the Manager. Afterwards nodes still tell how they ended, and every other call fails. */
+ * deletes a Manager of its own. Afterwards nodes still tell how they ended, and every other call fails. */
 void vine_graph_executor_stop(struct vine_graph_executor *e);
 
 /* Free an executor whose run returned or never began, after its watches. No thread may use it anymore. */
@@ -430,8 +460,13 @@ int vine_graph_executor_get_failure(struct vine_graph_executor *e, uint64_t node
 /* Return how far the nodes are, at O(1). */
 struct vine_graph_progress vine_graph_executor_get_progress(struct vine_graph_executor *e);
 
-/* Create an empty watch, or return NULL. One thread at a time waits on a watch, and any may add to it. */
-struct vine_graph_watch *vine_graph_executor_watch(struct vine_graph_executor *e);
+/* Draw a progress bar while the watch waits, when standard output is a terminal. It shows the nodes that did not end
+ * when the watch was made and those submitted since. */
+#define VINE_GRAPH_WATCH_PROGRESS_BAR 1
+
+/* Create an empty watch, or return NULL. One thread at a time waits on a watch, and any may add to it. flags holds
+ * VINE_GRAPH_WATCH_* bits. */
+struct vine_graph_watch *vine_graph_executor_watch(struct vine_graph_executor *e, int flags);
 
 /* Wait for a submitted node too. A node that ended already is handed out at once, and one that was added twice is handed
  * out twice. Return zero, or -1 for an unknown node. */

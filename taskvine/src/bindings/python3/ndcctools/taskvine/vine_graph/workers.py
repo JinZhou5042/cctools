@@ -7,18 +7,13 @@ runs Python tasks on Workers. What is left to do here is to turn tasks into comm
 serialized objects that several tasks pass, and to run builders of Expands and write entries of the store."""
 
 import collections
-import functools
 import os
-import re
 import shutil
 import sys
-import tempfile
 import time
 import types
 
 import cloudpickle
-
-from ndcctools.taskvine.manager import Manager
 
 from . import install, library, store as _store_module
 from .graph import (
@@ -26,8 +21,8 @@ from .graph import (
     _RUNNING, _Ref, _Executable, _kind, _label, _link_or_copy, _place, _plain,
 )
 from .runner import (
-    COMMAND_ERROR_TAIL, EDATA_CACHE, _capi, _check_task, _load_result, _Lock, _NO_CONTEXT, _open_lock, _open_runners,
-    _references, _Runner, _written_size, capi, cvine,
+    EDATA_CACHE, _capi, _check_task, _load_result, _Lock, _NO_CONTEXT, _open_lock, _open_runners,
+    _references, _Runner, _written_size, capi,
 )
 
 # The shell command line of a Python task that runs as a standard task, as a task of a Function with GPUs does
@@ -35,8 +30,6 @@ from .runner import (
 # tells apart from an exit status.
 _STANDALONE_LINE = "python -c 'from ndcctools.taskvine.vine_graph import library; library.run_standalone()'; exit $?"
 
-# The name of the log of a library instance that the Manager keeps under watch-library-logfiles, with its task id.
-LIBRARY_LOG_NAME = re.compile(r"library-task-(\d+)\.log")
 
 # Bytes up to which a serialized function or argument travels inside the manifest of its task. Larger objects become
 # staged files, which every task that passes the same object shares. A file takes at least one 4 KiB page on disk, so a
@@ -122,13 +115,13 @@ class _Workers(_Runner):
     smallest function and argument objects of the first submission when it starts. Command tasks run as standard
     TaskVine tasks. The other arguments are those of the Executor."""
 
-    def __init__(self, port=cvine.VINE_DEFAULT_PORT, name=None, *, output_dir="./outputs", library_modules=(),
+    def __init__(self, port=capi.VINE_GRAPH_DEFAULT_PORT, name=None, *, output_dir="./outputs", library_modules=(),
                  library_files=None, shared=None, params=None, ssl=None, staging_path=None,
                  run_info_path="vine-run-info", run_info_template=None, store=None):
         super().__init__(output_dir, shared, store)
-        self._manager = None
+        self.name = name  # the name of the Manager in the catalog, or None
         self._claimed = False  # it is the one runner on Workers of the process, until it is closed
-        self._work_dir = None  # what the runner writes for itself, in the Manager's staging directory
+        self._work_dir = None  # what the runner writes for itself, which goes with the run
         params = dict(params or {})
         # Until the first submission decides the cached edata, the library waits to be installed.
         self._edata_cache = params.pop(EDATA_CACHE, 0)
@@ -149,12 +142,15 @@ class _Workers(_Runner):
         try:
             self._close_executor_on(port)
             self._claim_slot()
-            self._start(port, name, ssl, staging_path, run_info_path, run_info_template)
+            if run_info_path and run_info_template:
+                _remove_files(os.path.join(run_info_path, run_info_template))
+            self._open(_options_of(port, name, ssl, staging_path, run_info_path, run_info_template))
+            self._work_dir = capi.vine_graph_executor_get_directory(self._executor)
+            self._share()
             for setting, value in params.items():
                 capi.vine_graph_executor_tune(self._executor, setting, str(value))
             if not self._edata_cache:
                 self._install_library()
-            self._run()
         except BaseException:
             self._close(True)
             raise
@@ -183,28 +179,14 @@ class _Workers(_Runner):
                                        "One Executor runs any number of tasks at once.")
             self._claimed = True
 
-    def _start(self, port, name, ssl, staging_path, run_info_path, run_info_template):
-        if run_info_path and run_info_template:
-            _remove_files(os.path.join(run_info_path, run_info_template))
-        # The vault listens in the range of the Manager's port, or in that of the environment, which the Manager clears.
-        # A single port leaves it none, so it takes any.
-        limits = {name: os.environ[name] for name in ("TCP_LOW_PORT", "TCP_HIGH_PORT") if name in os.environ}
-        low, high = port if isinstance(port, (list, tuple)) else (0, 0)
-        self._manager = Manager(port=port, name=name, ssl=ssl, staging_path=staging_path, run_info_path=run_info_path,
-                                run_info_template=run_info_template)
-        os.environ.update(limits)
-        self._work_dir = tempfile.mkdtemp(prefix="vine-graph-work-", dir=self._manager.staging_directory)
+    def _share(self):
+        """Add the shared objects to the files of the library."""
         if self._shared:
             path = os.path.join(self._work_dir, library.SHARED)
             install.save_objects(path, self._shared)
             self._files[path] = library.SHARED
             # Workers load the shared objects from the library's file, so this process keeps only their names.
             self._shared = dict.fromkeys(self._shared)
-        vault = os.path.join(self._work_dir, "vault")
-        os.mkdir(vault)
-        self._executor = _capi.vine_graph_executor_create(self._manager._taskvine, vault, low, high)
-        if not self._executor:
-            raise MemoryError("could not create the graph executor")
 
     def _install_library(self):
         """Give C the library, which loads the cached edata, if any, when it starts on a Worker."""
@@ -227,25 +209,16 @@ class _Workers(_Runner):
         """Return how C mounts a local file, or a URL, under a sandbox name."""
         return (0, 0, _capi.vine_graph_executor_add_file(self._executor, path, flags), None, name)
 
-    def _take_down(self):
-        return functools.partial(_free_manager, self._manager, self._work_dir)
-
     def _release(self):
         self._staged.clear()
         self._idle.clear()
         self._dropped.clear()
-        self._manager = None
         self._claimed = False
 
     @property
     def port(self):
         """The port Workers connect to."""
-        return None if self._manager is None else self._manager.port
-
-    @property
-    def name(self):
-        """The name of the Manager in the catalog, or None."""
-        return None if self._manager is None else self._manager.name
+        return capi.vine_graph_executor_get_port(self._executor) or None
 
     # Submission.
 
@@ -681,31 +654,33 @@ class _Workers(_Runner):
                                  "requests", "admitted", "stored", "failed", "removed")}
 
     def _explain(self, error):
-        """Return why the run stopped as a whole, with what Python tasks need on Workers, and the end of the log of the
-        last instance of a library that kept dying, when the Manager keeps library logs (watch-library-logfiles)."""
-        if "library" not in error and "runner" not in error:
+        """Return why the run stopped as a whole, with what Python tasks need on Workers when they could not start."""
+        if "could not start" not in error and "failed to start" not in error:
             return error
-        error = (f"{error.rstrip()}\nWorkers need the Python environment of this program, and reach its local modules and "
-                 f"files only through library_files.")
+        return (f"{error.rstrip()}\nWorkers need the Python environment of this program, and reach its local modules and "
+                f"files only through library_files.")
+
+
+def _options_of(port, name, ssl, staging_path, run_info_path, run_info_template):
+    """Return the vine_graph_options of an Executor."""
+    if isinstance(port, int):
+        low, high = port, port
+    else:
         try:
-            directory = os.path.join(self._manager.runtime_directory, "library-logs")
-            names = [name for name in os.listdir(directory) if LIBRARY_LOG_NAME.fullmatch(name)]
-            path = os.path.join(directory, max(names, key=lambda name: int(LIBRARY_LOG_NAME.fullmatch(name)[1])))
-            with open(path, "rb") as stream:
-                stream.seek(0, os.SEEK_END)
-                stream.seek(max(stream.tell() - COMMAND_ERROR_TAIL, 0))
-                log = stream.read().decode("utf-8", "replace").strip()
-        except (OSError, ValueError, AttributeError):
-            return error
-        return f"{error}\nThe log of its last instance ({path}) ends with:\n{log}"
-
-
-def _free_manager(manager, work_dir):
-    """Free the Manager of a run that ended, and remove what its runner wrote for itself."""
-    if work_dir is not None:
-        shutil.rmtree(work_dir, ignore_errors=True)
-    if manager is not None:
-        manager._free()
+            low, high = port
+        except (TypeError, ValueError):
+            raise ValueError("port takes a port, or a pair of the lowest and the highest one") from None
+    options = capi.vine_graph_options()
+    options.low_port, options.high_port = low, high
+    options.name = name
+    options.ssl = bool(ssl)
+    if ssl and ssl is not True:
+        options.ssl_key, options.ssl_cert = map(os.fspath, ssl)
+    # Files are named there, which the working directory of the program must not change.
+    options.staging_path = None if staging_path is None else os.path.abspath(staging_path)
+    options.run_info_path = None if run_info_path is None else os.fspath(run_info_path)
+    options.run_info_template = run_info_template
+    return options
 
 
 def _fields(structure, *names):

@@ -48,7 +48,7 @@ from pathlib import Path
 
 import cloudpickle
 
-from .. import utils as library_utils
+from ndcctools.taskvine import utils as library_utils
 
 from .graph import (
     COMMAND_RESULT_LIMIT, URL, File, Shared, _Attribute, _EachRef, _NoSuchItem, _Ref, _Symbol, replace_symbols,

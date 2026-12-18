@@ -87,10 +87,7 @@ class _Local(_Runner):
         self._downloads = {}  # URL -> local path of its copy in the run directory
         self._seconds = 0.0
         self._task_pickler = None  # of the thread of the steps, which serializes the arguments of the tasks it runs
-        self._executor = capi._vine_graph_capi.vine_graph_executor_create(None, None, 0, 0)
-        if not self._executor:
-            raise MemoryError("could not create the graph executor")
-        self._run()
+        self._open()
 
     @staticmethod
     def _set_up_steps():

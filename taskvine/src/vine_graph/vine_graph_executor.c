@@ -2,6 +2,7 @@
 #include <inttypes.h>
 #include <limits.h>
 #include <ctype.h>
+#include <dirent.h>
 #include <fcntl.h>
 #include <math.h>
 #include <poll.h>
@@ -17,8 +18,10 @@
 #include "debug.h"
 #include "hash_table.h"
 #include "macros.h"
+#include "mkdir_recursive.h"
 #include "path_disk_size_info.h"
 #include "priority_queue.h"
+#include "progress_bar.h"
 #include "set.h"
 #include "stringtools.h"
 #include "timestamp.h"
@@ -79,6 +82,9 @@ struct vine_graph_id_queue {
 #define VINE_GRAPH_SHOWN_STATES (VINE_GRAPH_STATE_CANCELLED + 1)
 
 /* Seconds for which the run thread waits at most before it looks whether something is due. */
+/* Bytes at the end of the log of a library that failed to start which the user is shown. */
+#define VINE_GRAPH_LIBRARY_LOG_TAIL 4096
+
 #define VINE_GRAPH_STEP_SECONDS 1
 
 /* Milliseconds between two looks of a thread that the system gave no pipe to wait on. */
@@ -185,6 +191,12 @@ struct vine_graph_watch {
 	struct vine_graph_waiter *waiting;    // for nodes that did not end
 	struct vine_graph_waiter *ready;      // for nodes that ended, oldest first
 	struct vine_graph_waiter **ready_end; // where the next one is linked
+
+	/* Of the thread that waits. */
+	struct ProgressBar *bar;      // the progress bar, or NULL
+	struct ProgressBarPart *part; // its only part
+	uint64_t ended_before;	      // nodes that had ended when the watch was made, which it leaves out
+	uint64_t drawn;		      // how many ended nodes the bar shows
 };
 
 /* A profile and whether the user heard already that no Worker is large enough for it. */
@@ -239,6 +251,10 @@ struct vine_graph_executor {
 	struct vine_manager *manager;  // TaskVine runtime, or NULL for a run whose nodes are all done by the frontend
 	struct vine_graph_vault *vault;
 	char *directory;	   // owned path of a directory for the vault and for outputs that it cannot take
+	int owns_manager;	   // vine_graph_executor_open() made the Manager, which ends with the run
+	int port;		   // port of that Manager
+	char *work_directory;	   // owned path of the directory of an open run, or NULL
+	char *ssl_directory;	   // owned path of its temporary key and certificate, or NULL
 	double vault_disk_limit;   // vault-disk-limit in GB, or 0 for no limit
 	double vault_memory_limit; // vault-memory-limit in GB
 
@@ -966,7 +982,22 @@ const char *vine_graph_executor_get_error(struct vine_graph_executor *e)
 	return error;
 }
 
-struct vine_graph_watch *vine_graph_executor_watch(struct vine_graph_executor *e)
+/* Draw what ended since the watch was made. Called without the lock, by the thread that waits. */
+static void vine_graph_watch_draw(struct vine_graph_watch *w)
+{
+	struct vine_graph_progress p = vine_graph_executor_get_progress(w->executor);
+	uint64_t total = p.total - w->ended_before;
+	uint64_t ended = p.total - p.running - w->ended_before;
+	if (total != w->part->total) {
+		progress_bar_set_part_total(w->bar, w->part, total);
+	}
+	if (ended > w->drawn) {
+		progress_bar_update_part(w->bar, w->part, ended - w->drawn);
+		w->drawn = ended;
+	}
+}
+
+struct vine_graph_watch *vine_graph_executor_watch(struct vine_graph_executor *e, int flags)
 {
 	struct vine_graph_watch *w = calloc(1, sizeof(*w));
 	if (!w || !vine_graph_executor_lock(e)) {
@@ -988,6 +1019,14 @@ struct vine_graph_watch *vine_graph_executor_watch(struct vine_graph_executor *e
 	if (!w->pipe) {
 		free(w);
 		return NULL;
+	}
+	if ((flags & VINE_GRAPH_WATCH_PROGRESS_BAR) && isatty(STDOUT_FILENO)) {
+		struct vine_graph_progress p = vine_graph_executor_get_progress(e);
+		w->ended_before = p.total - p.running;
+		w->bar = progress_bar_init("Executing Tasks");
+		progress_bar_set_update_interval(w->bar, 0.1);
+		w->part = progress_bar_create_part("Tasks", p.running);
+		progress_bar_bind_part(w->bar, w->part);
 	}
 	return w;
 }
@@ -1050,11 +1089,19 @@ uint64_t vine_graph_watch_next(struct vine_graph_watch *w, int timeout_ms)
 	vine_graph_executor_unlock(e);
 	uint64_t node_id = waiter ? waiter->node_id : 0;
 	free(waiter);
+	if (w->bar) {
+		vine_graph_watch_draw(w);
+	}
 	return node_id;
 }
 
 void vine_graph_watch_delete(struct vine_graph_watch *w)
 {
+	if (w && w->bar) {
+		progress_bar_finish(w->bar);
+		progress_bar_delete(w->bar);
+		fflush(stdout);
+	}
 	if (!w || !vine_graph_executor_lock(w->executor)) {
 		return;
 	}
@@ -1416,6 +1463,157 @@ struct vine_graph_executor *vine_graph_executor_create(struct vine_manager *mana
 	return e;
 }
 
+/* Set a variable of the environment, or remove it without a value. */
+static void vine_graph_set_environment(const char *name, const char *value)
+{
+	if (value) {
+		setenv(name, value, 1);
+	} else {
+		unsetenv(name);
+	}
+}
+
+/* Make a directory with a name of its own in another one, which is made too. Return its owned path, or NULL. */
+static char *vine_graph_make_directory(const char *parent, const char *prefix)
+{
+	if (mkdir_recursive(parent, 0777) != 0 && errno != EEXIST) {
+		return NULL;
+	}
+	char *path = string_format("%s/%s-XXXXXX", parent, prefix);
+	if (!mkdtemp(path)) {
+		free(path);
+		return NULL;
+	}
+	return path;
+}
+
+/* Make a temporary key and certificate in a directory of their own. Return its owned path, or NULL. */
+static char *vine_graph_make_certificate(const char *parent)
+{
+	char *directory = vine_graph_make_directory(parent, "ssl");
+	if (!directory) {
+		return NULL;
+	}
+	char *quoted = string_escape_shell(directory);
+	char *command = string_format("cd %s && openssl req -x509 -newkey rsa:4096 -keyout key -out cert -sha256 -days 365 -nodes -batch >/dev/null 2>&1", quoted);
+	int status = system(command);
+	free(command);
+	free(quoted);
+	if (status != 0) {
+		unlink_recursive(directory);
+		free(directory);
+		return NULL;
+	}
+	return directory;
+}
+
+/* Make a Manager that listens on a port of the range of the options, which link_serve() reads from the environment. */
+static struct vine_manager *vine_graph_make_manager(const struct vine_graph_options *o, const char *key, const char *cert)
+{
+	vine_set_runtime_info_path(o->run_info_path ? o->run_info_path : "vine-run-info");
+	if (o->run_info_template) {
+		vine_set_runtime_info_template(o->run_info_template);
+	}
+	const char *names[] = {"TCP_LOW_PORT", "TCP_HIGH_PORT"};
+	const int ports[] = {o->low_port, o->high_port};
+	char *before[2];
+	for (int i = 0; i < 2; i++) {
+		const char *value = getenv(names[i]);
+		before[i] = value ? xxstrdup(value) : NULL;
+		char *port = string_format("%d", ports[i]);
+		setenv(names[i], port, 1);
+		free(port);
+	}
+	struct vine_manager *manager = vine_ssl_create(0, key, cert);
+	for (int i = 0; i < 2; i++) {
+		vine_graph_set_environment(names[i], before[i]);
+		free(before[i]);
+	}
+	if (manager && o->name) {
+		vine_set_name(manager, o->name);
+	}
+	return manager;
+}
+
+struct vine_graph_executor *vine_graph_executor_open(struct vine_graph_options *o)
+{
+	if (!o) {
+		return NULL;
+	}
+	if (o->low_port < 0 || o->high_port > 65535 || o->low_port > o->high_port) {
+		snprintf(o->error, sizeof(o->error), "%d to %d is no range of ports", o->low_port, o->high_port);
+		return NULL;
+	}
+	char *ssl_directory = NULL;
+	char *key = o->ssl_key ? xxstrdup(o->ssl_key) : NULL;
+	char *cert = o->ssl_cert ? xxstrdup(o->ssl_cert) : NULL;
+	if (o->ssl && !key && !cert) {
+		ssl_directory = vine_graph_make_certificate(o->run_info_path ? o->run_info_path : "vine-run-info");
+		if (!ssl_directory) {
+			snprintf(o->error, sizeof(o->error), "could not create a temporary SSL key and certificate with openssl");
+			return NULL;
+		}
+		key = string_format("%s/key", ssl_directory);
+		cert = string_format("%s/cert", ssl_directory);
+	}
+	struct vine_graph_executor *e = NULL;
+	char *work_directory = NULL;
+	struct vine_manager *manager = vine_graph_make_manager(o, key, cert);
+	if (!manager) {
+		snprintf(o->error, sizeof(o->error), "could not create a Manager on port %d to %d with its logs in %s", o->low_port, o->high_port, o->run_info_path ? o->run_info_path : "vine-run-info");
+	} else {
+		char *staging = o->staging_path ? string_format("%s/vine-staging", o->staging_path) : vine_get_path_staging(manager, NULL);
+		work_directory = vine_graph_make_directory(staging, "vine-graph-work");
+		char *vault = string_format("%s/vault", work_directory ? work_directory : staging);
+		/* One port leaves none for the vault, which takes any then. */
+		int range = o->low_port < o->high_port;
+		if (work_directory && mkdir(vault, 0777) == 0) {
+			e = vine_graph_executor_create(manager, vault, range ? o->low_port : 0, range ? o->high_port : 0);
+		}
+		if (!e) {
+			snprintf(o->error, sizeof(o->error), "could not create the graph executor in %s: %s", staging, strerror(errno));
+		}
+		free(vault);
+		free(staging);
+	}
+	free(key);
+	free(cert);
+	if (e) {
+		e->owns_manager = 1;
+		e->port = vine_port(manager);
+		e->work_directory = work_directory;
+		e->ssl_directory = ssl_directory;
+		return e;
+	}
+	if (manager) {
+		vine_delete(manager);
+	}
+	if (work_directory) {
+		unlink_recursive(work_directory);
+		free(work_directory);
+	}
+	if (ssl_directory) {
+		unlink_recursive(ssl_directory);
+		free(ssl_directory);
+	}
+	return NULL;
+}
+
+int vine_graph_executor_get_port(struct vine_graph_executor *e)
+{
+	if (!vine_graph_executor_lock(e)) {
+		return 0;
+	}
+	int port = e->manager ? e->port : 0;
+	vine_graph_executor_unlock(e);
+	return port;
+}
+
+const char *vine_graph_executor_get_directory(struct vine_graph_executor *e)
+{
+	return e ? e->work_directory : NULL;
+}
+
 static void vine_graph_executor_release_inputs(struct vine_graph_executor *e, struct vine_graph_node *node);
 static void vine_graph_executor_undeclare_source(struct vine_graph_executor *e, struct vine_graph_source *source);
 
@@ -1576,6 +1774,19 @@ static void vine_graph_executor_clear(struct vine_graph_executor *e)
 	free(e->release_waiting.ids);
 	free(e->library_name);
 	free(e->function_name);
+	/* A call may still stop the executor, which must not wake a Manager that is gone. */
+	pthread_mutex_lock(&e->lock);
+	struct vine_manager *manager = e->manager;
+	e->manager = NULL;
+	pthread_mutex_unlock(&e->lock);
+	if (e->owns_manager) {
+		vine_delete(manager);
+		unlink_recursive(e->work_directory);
+		if (e->ssl_directory) {
+			unlink_recursive(e->ssl_directory);
+			free(e->ssl_directory);
+		}
+	}
 }
 
 void vine_graph_executor_delete(struct vine_graph_executor *e)
@@ -1588,6 +1799,7 @@ void vine_graph_executor_delete(struct vine_graph_executor *e)
 		vine_graph_pipes_delete(e->unused);
 		priority_queue_delete(e->steps);
 		free(e->error);
+		free(e->work_directory);
 		pthread_cond_destroy(&e->awake);
 		pthread_cond_destroy(&e->stepped);
 		pthread_mutex_destroy(&e->lock);
@@ -4397,6 +4609,53 @@ static void vine_graph_executor_idle(struct vine_graph_executor *e)
 	}
 }
 
+/* Return the owned sentence that shows the end of the log of the last instance of the library, or NULL when the Manager
+ * does not watch library logs. */
+static char *vine_graph_executor_read_library_log(struct vine_graph_executor *e)
+{
+	char *directory = vine_get_path_library_log(e->manager, NULL);
+	DIR *entries = opendir(directory);
+	int last = 0;
+	struct dirent *entry;
+	while (entries && (entry = readdir(entries))) {
+		int id = 0;
+		if (sscanf(entry->d_name, "library-task-%d.log", &id) == 1) {
+			last = MAX(last, id);
+		}
+	}
+	if (entries) {
+		closedir(entries);
+	}
+	char *path = string_format("%s/library-task-%d.log", directory, last);
+	free(directory);
+	FILE *log = last ? fopen(path, "r") : NULL;
+	char *text = NULL;
+	if (log) {
+		char end[VINE_GRAPH_LIBRARY_LOG_TAIL + 1];
+		if (fseek(log, -VINE_GRAPH_LIBRARY_LOG_TAIL, SEEK_END) != 0) {
+			rewind(log);
+		}
+		end[fread(end, 1, VINE_GRAPH_LIBRARY_LOG_TAIL, log)] = 0;
+		fclose(log);
+		text = string_format("The log of its last instance (%s) ends with:\n%s", path, end);
+	}
+	free(path);
+	return text;
+}
+
+/* End the run because the Manager removed the library. */
+static void vine_graph_executor_fail_library(struct vine_graph_executor *e)
+{
+	char *log = vine_graph_executor_read_library_log(e);
+	const char *reason = "failed to start on workers too many times and was removed; check that workers can run it and use the manager's environment";
+	if (log) {
+		vine_graph_executor_fail_run(e, string_format("library %s %s\n%s", e->library_name, reason, log));
+	} else {
+		vine_graph_executor_fail_run(e, string_format("library %s %s, and set the manager tuning watch-library-logfiles to 1 to keep its logs", e->library_name, reason));
+	}
+	free(log);
+}
+
 /* Do what is due between two waits for tasks. Return non-zero when something is left to do at once. */
 static int vine_graph_executor_work(struct vine_graph_executor *e)
 {
@@ -4405,7 +4664,7 @@ static int vine_graph_executor_work(struct vine_graph_executor *e)
 		/* TaskVine removes a library that keeps failing to start, and then no node can run. */
 		int done = vine_graph_executor_unfinished(e) == 0 && set_size(e->fetch_pending) == 0;
 		if (!done && e->library_name && !vine_manager_find_library_template(e->manager, e->library_name)) {
-			vine_graph_executor_fail_run(e, string_format("library %s failed to start on workers too many times and was removed; check that workers can run it and use the manager's environment, and set the manager tuning watch-library-logfiles to 1 to keep its logs", e->library_name));
+			vine_graph_executor_fail_library(e);
 			return 1;
 		}
 		/* Reads come first, so a receive slot freed during the last wait goes to an output the caller waits for. */

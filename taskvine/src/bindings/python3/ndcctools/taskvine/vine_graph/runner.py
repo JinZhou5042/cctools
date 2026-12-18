@@ -11,7 +11,7 @@ import base64
 import contextlib
 import ctypes
 import errno
-import importlib
+import importlib.util
 import io
 import math
 import os
@@ -32,12 +32,13 @@ from pathlib import Path
 
 import cloudpickle
 
-# SWIG-generated vine_graph_capi.py imports "cvine"; wire that top-level name to the real TaskVine Python module before
-# importing the generated bindings. Also expose _cvine's C symbols globally so _vine_graph_capi reuses the same
-# TaskVine/dttools runtime instead of loading a second copy of those globals.
-cvine = importlib.import_module("ndcctools.taskvine.cvine")
-ctypes.CDLL(cvine._cvine.__file__, mode=getattr(os, "RTLD_NOW", 0) | getattr(os, "RTLD_GLOBAL", ctypes.RTLD_GLOBAL))
-sys.modules.setdefault("cvine", cvine)
+# The binding of the C executor has no TaskVine of its own and takes that of _cvine, the binding of the TaskVine Python
+# API, whose symbols are made global here. The library is found by its path, without importing that API, and a program
+# that imports it too gets the same library.
+_taskvine = next(os.path.join(directory, "taskvine", "_cvine.so")
+                 for directory in importlib.util.find_spec("ndcctools").submodule_search_locations
+                 if os.path.exists(os.path.join(directory, "taskvine", "_cvine.so")))
+ctypes.CDLL(_taskvine, mode=os.RTLD_NOW | os.RTLD_GLOBAL)
 
 from . import vine_graph_capi as capi  # noqa: E402
 from . import graph as _graph_module, library, store as _store_module  # noqa: E402
@@ -270,16 +271,23 @@ def _references(task):
 class _Watch:
     """Tasks of which a thread waits for the next one that ends."""
 
-    def __init__(self, runner):
+    _watch = None
+
+    def __init__(self, runner, flags=0):
         self._runner = runner
-        self._watch = _capi.vine_graph_executor_watch(runner._executor)
+        self._watch = _capi.vine_graph_executor_watch(runner._executor, flags)
         if self._watch is None:
             raise MemoryError("could not wait for tasks")
 
     def __del__(self):
+        self.close()
+
+    def close(self):
+        """End the watch, which ends its progress bar."""
+        watch, self._watch = self._watch, None
         # The C executor goes with its runner.
-        if self._runner._executor is not None:
-            _capi.vine_graph_watch_delete(self._watch)
+        if watch is not None and self._runner._executor is not None:
+            _capi.vine_graph_watch_delete(watch)
 
     def add(self, task):
         if _capi.vine_graph_watch_add(self._watch, task._node) != 0:
@@ -336,8 +344,9 @@ class _Runner:
         self._closed = False  # takes no more calls
         self._closing = _Lock()  # of the thread that closes the runner
         self._process = os.getpid()
-        self._driver = None  # thread that runs the C executor
-        self._stepper = None  # thread that does the steps, started for the first
+        self._opening = None  # the C executor while it is opened
+        self._driver = None  # job of the thread that runs the C executor
+        self._stepper = None  # job of the thread that does the steps, started for the first
         # C node id -> what to do once C hands its step out: the Task, or a _StoreWrite
         self._steps = {}
         self._store = store
@@ -367,16 +376,15 @@ class _Runner:
             self._executor = None
             delete(executor)
 
-    def _run(self):
-        """Start the thread that runs the C executor until the runner closes, and then takes down what the run used."""
-        if self._driver is None or not self._driver.started:
-            self._driver = self._driver or _Job(_drive, self._executor, self._take_down())
-            _start_thread("vine-graph-executor", self._driver)
-
-    def _take_down(self):
-        """Return what the thread of the run calls at its end, where no interrupt can stop it halfway, or None. It holds no
-        runner."""
-        return None
+    def _open(self, options=None):
+        """Start the thread that opens the C executor, with a Manager of its own when options are given, and runs it until
+        the runner closes. No interrupt reaches that thread, so none can lose what it opens."""
+        self._opening = _Opening(options)
+        self._driver = _Job(_drive, self._opening)
+        _start_thread("vine-graph-executor", self._driver)
+        self._executor = self._opening.wait()
+        if self._executor is None:
+            raise RuntimeError("the graph executor did not start" if options is None else options.error)
 
     @property
     def closed(self):
@@ -411,16 +419,19 @@ class _Runner:
         if self._released:
             return
         self._closed = True
-        if self._executor is not None:
-            _capi.vine_graph_executor_stop(self._executor)
-        # An interrupt may have stopped the start of a thread, or the construction before it.
-        self._run()
+        if self._driver is not None:
+            # An interrupt may have stopped the start of a thread.
+            if not self._driver.started:
+                _start_thread("vine-graph-executor", self._driver)
+            self._executor = self._opening.wait()
+            if self._executor is not None:
+                _capi.vine_graph_executor_stop(self._executor)
         if self._stepper is not None:
             self._run_steps()
         with self.waiting():
-            if self._stepper is not None:
-                self._stepper.join()
-            self._driver.join()
+            for job in (self._stepper, self._driver):
+                if job is not None:
+                    job.join()
         self._steps.clear()
         try:
             self._release()
@@ -1091,13 +1102,38 @@ def _serve(role, jobs):
                 return
 
 
-def _drive(executor, take_down):
-    """Run a C executor until it is stopped, and take down what it used. The thread holds no runner, so one that nothing
-    else refers to is collected, which closes it."""
+class _Opening:
+    """A C executor that another thread opens."""
+
+    __slots__ = ("options", "executor", "_ready")
+
+    def __init__(self, options):
+        self.options = options
+        self.executor = None
+        self._ready = threading.Event()
+
+    def open(self):
+        try:
+            if self.options is None:
+                self.executor = _capi.vine_graph_executor_create(None, None, 0, 0)
+            else:
+                self.executor = capi.vine_graph_executor_open(self.options)
+        finally:
+            self._ready.set()
+        return self.executor
+
+    def wait(self):
+        """Return the C executor, or None when it could not be opened."""
+        self._ready.wait()
+        return self.executor
+
+
+def _drive(opening):
+    """Open a C executor and run it until it is stopped, which also ends its Manager. The thread holds no runner, so one
+    that nothing else refers to is collected, which closes it."""
+    executor = opening.open()
     if executor is not None:
         _capi.vine_graph_executor_run(executor)
-    if take_down is not None:
-        take_down()
 
 
 def _serve_steps(runner_reference, executor, set_up):
