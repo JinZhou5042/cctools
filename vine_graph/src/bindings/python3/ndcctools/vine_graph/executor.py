@@ -182,12 +182,10 @@ class Executor:
     import them as modules. progress_bar draws a progress bar while run() waits, when standard output is a terminal.
     output_dir holds the directory of the file paths that TaskFile.path returns, which stay after the Executor closed,
     and is made when the first is asked for. params is the escape hatch to TaskVine tuning: settings by name, applied
-    once, whose names follow TaskVine and may change with it. They are those of the graph executor (vine_graph_executor.h),
-    edata-cache, a budget in bytes of function and argument objects of the first submission that the library loads
-    when it starts, and every other name as TaskVine Manager tuning. resume is a directory that keeps what the same
-    program needs to go on from there when its process died. ssl, staging_path, run_info_path and run_info_template are
-    passed to the TaskVine Manager. Every other Manager setting is a TaskVine tuning name in
-    params. All arguments are keyword-only.
+    once, whose names follow TaskVine and may change with it. They are those of the graph executor (vine_graph_executor.h)
+    and those of TaskVine Manager tuning. resume is a directory that keeps what the same program needs to go on from
+    there when its process died. ssl, staging_path, run_info_path and run_info_template are passed to the TaskVine
+    Manager. All arguments are keyword-only.
 
     Results. The result of a task that can still be asked for without a new task is kept: a task that no task read
     when it was submitted, until a task that reads it is submitted, a task with a declared file that no task reads,

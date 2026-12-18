@@ -5,7 +5,7 @@
 """The TaskVine library that runs Python tasks on Workers, and the formats both sides share.
 
 This module is what a Worker's library process runs: prepare() when it starts, and run_node(), the library's only
-function, which every Python task calls without arguments. The Executor installs the library (install.py) and
+function, which every Python task calls without arguments. The Executor installs the library (remote.py) and
 reads what tasks write with the functions here, so the manifest, result, selection, and failure formats live in one
 place.
 
@@ -21,10 +21,8 @@ The manifest of the task that produces the result may list selections, which run
 own with save_selection(), and a task that reads one of them mounts only that file instead of the whole result.
 
 The library prepares itself once when it starts, in its own process: it imports the modules it was given, then loads
-the shared objects from one file, SHARED, which maps each name to the object serialized on its own, and the cached
-edata from another, EDATA_CACHE, which maps sandbox names of staged objects to their serialized bytes. Every task it
-forks inherits all of them, so tasks neither import those modules nor load those objects again, and a task reads a
-cached object instead of the file that its manifest names.
+the shared objects from a file, SHARED, which maps each name to the object serialized on its own. Every task it forks
+inherits all of them, so tasks neither import those modules nor load those objects again.
 
 The library also learns objects from its tasks: a staged object, result, or selection whose load took a task at least
 LEARN_SECONDS is linked into the library sandbox and reported to the library (ndcctools.taskvine.utils.note_library()),
@@ -58,8 +56,6 @@ MANIFEST = "vine-graph-node.pkl"
 RESULT = "outfile"
 # Library sandbox path of the shared objects.
 SHARED = "vine-graph-shared.pkl"
-# Library sandbox path of the cached edata.
-EDATA_CACHE = "vine-graph-edata-cache.pkl"
 # Sandbox path of what a Python task that runs as a standard task prepares itself from, as the library does when it
 # starts (run_standalone()).
 STANDALONE = "vine-graph-standalone.pkl"
@@ -72,8 +68,6 @@ _retry_on = None
 
 # The shared objects of this library process, by name, which forked tasks inherit.
 _shared = {}
-# The cached edata of this library process, by the sandbox name of its staged file, which forked tasks inherit.
-_edata = {}
 
 # Seconds that loading a file takes a task before the task reports the file to its library.
 LEARN_SECONDS = 0.01
@@ -114,14 +108,14 @@ START_FAILURE_MARK = "vine-graph-library-could-not-start "
 _start_failure = None
 
 
-def prepare(module_names, shared_path, edata_path=None, manager_identity=None, standalone=False):
+def prepare(module_names, shared_path, manager_identity=None, standalone=False):
     """Prepare this library process when it starts (_prepare()). A failure, such as a module that this Worker cannot
     import, is kept for the tasks to report instead of ending the process, because TaskVine would start the library
     again and again without telling the Manager why it failed. A standalone task (run_standalone()) prepares itself so
     for its one task."""
     global _start_failure
     try:
-        _prepare(module_names, shared_path, edata_path, manager_identity, standalone)
+        _prepare(module_names, shared_path, manager_identity, standalone)
     except Exception as error:
         _start_failure = f"{START_FAILURE_MARK}{socket.gethostname()}\n{format_user_traceback(error, __file__)}"
         # The library's own output keeps the failure too, for a Manager that watches library logs.
@@ -129,9 +123,9 @@ def prepare(module_names, shared_path, edata_path=None, manager_identity=None, s
         sys.stdout.flush()
 
 
-def _prepare(module_names, shared_path, edata_path, manager_identity, standalone=False):
-    """Check that this Worker can run the Manager's tasks, import the modules, then load the shared objects and the
-    cached edata, which may need them. Freezing what was loaded keeps the garbage collector from touching that memory,
+def _prepare(module_names, shared_path, manager_identity, standalone):
+    """Check that this Worker can run the Manager's tasks, import the modules, then load the shared objects, which may
+    need them. Freezing what was loaded keeps the garbage collector from touching that memory,
     so forked tasks share it instead of copying it. A standalone task forks nothing, so it skips that, the rehearsal,
     and learning."""
     if manager_identity is not None:
@@ -142,11 +136,9 @@ def _prepare(module_names, shared_path, edata_path, manager_identity, standalone
             raise RuntimeError("this Worker's environment does not match the Manager's: " + "; ".join(mismatched))
     for name in module_names:
         importlib.import_module(name)
-    for path, objects in ((shared_path, _shared), (edata_path, _edata)):
-        if path:
-            with open(path, "rb") as stream:
-                blobs = cloudpickle.load(stream)
-            objects.update((name, cloudpickle.loads(blob)) for name, blob in blobs.items())
+    if shared_path:
+        with open(shared_path, "rb") as stream:
+            _shared.update((name, cloudpickle.loads(blob)) for name, blob in cloudpickle.load(stream).items())
     if standalone:
         return
     rehearse()
@@ -580,10 +572,10 @@ def run_standalone():
     failure exits as run_node() exits."""
     try:
         with open(STANDALONE, "rb") as stream:
-            module_names, shared_path, edata_path, identity = cloudpickle.load(stream)
+            module_names, shared_path, identity = cloudpickle.load(stream)
     except BaseException as error:
         _exit(failure_report(error, __file__), 1)
-    prepare(module_names, shared_path, edata_path, identity, standalone=True)
+    prepare(module_names, shared_path, identity, standalone=True)
     try:
         from threadpoolctl import threadpool_limits
         threadpool_limits(limits=max(1, int(os.environ.get("CORES", "1"))))
@@ -617,8 +609,6 @@ def _run_node():
                 # A number, None, or string is held as it is (remote._LITERAL_TYPES), and any other object as bytes.
                 value = manifest["objects"][entry]
                 objects[entry] = cloudpickle.loads(value) if type(value) is bytes else value
-            elif entry in _edata:
-                objects[entry] = _edata[entry]
             else:
                 objects[entry] = _load_file(entry, "e", _load_pickle)
         return objects[entry]

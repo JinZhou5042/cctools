@@ -50,10 +50,6 @@ from .task import (  # noqa: E402
 # The C functions themselves, without the generated Python wrappers, for the calls of every task.
 _capi = capi._vine_graph_capi
 
-# The setting of the Executor itself: a budget in bytes of function and argument objects of the first submission that
-# the library on each Worker loads when it starts, so tasks do not fetch their files. Zero, the default, caches none.
-EDATA_CACHE = "edata-cache"
-
 # Milliseconds that one wait in C takes at most. A signal ends the wait at once when it reaches the thread that waits,
 # and otherwise the thread sees it after this time.
 WAIT_SLICE = 500
@@ -934,12 +930,7 @@ def _check_task(task, shared):
 def _check_params(params):
     """Raise ValueError for a setting that an Executor would refuse."""
     for setting, value in params.items():
-        if setting != EDATA_CACHE:
-            problem = capi.vine_graph_executor_tune(None, str(setting), str(value))
-        elif type(value) is not int or value < 0:
-            problem = "it takes a number of bytes, zero or more"
-        else:
-            problem = None
+        problem = capi.vine_graph_executor_tune(None, str(setting), str(value))
         if problem:
             raise ValueError(f"invalid value {value!r} for {setting}: {problem}")
 

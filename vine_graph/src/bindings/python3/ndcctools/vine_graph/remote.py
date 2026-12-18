@@ -12,16 +12,17 @@ import os
 import sys
 import time
 import types
+import uuid
 
 import cloudpickle
 
-from . import digest as _digest_module, install, library
+from . import digest as _digest_module, library
 from .task import (
     _LEAF_TYPE_SET, Command, Expand, File, Function, Shared, TaskError, URL, _COMPLETED, _EachRef, _FileRef, _READ,
     _RUNNING, _Ref, _Executable, _Lasting, _kind, _label, _plain,
 )
 from .runner import (
-    EDATA_CACHE, _capi, _check_task, _load_result, _Lock, _NO_CONTEXT, _open_lock, _open_runners,
+    _capi, _check_task, _load_result, _Lock, _NO_CONTEXT, _open_lock, _open_runners,
     _references, _Runner, _written_size, capi,
 )
 
@@ -89,7 +90,7 @@ class _Staged:
     def __init__(self, value, name, path, data):
         self.value = value
         self.name = name  # its name in sandboxes, or None when it travels in manifests
-        self.path = path  # its local file, or None, as for an object that the library loads
+        self.path = path  # its local file, or None
         self.data = data  # its bytes when it travels in manifests, or None
         self.holders = 0  # how often Tasks that exist pass it
         self.node = 0  # the latest node that passed it, of the Tasks that are gone
@@ -111,9 +112,8 @@ class _StoreWrite:
 
 class _Remote(_Runner):
     """The runner of an Executor on TaskVine Workers that connect to port, or to the Manager named name through the
-    catalog. The library on each Worker imports library_modules, loads shared and, with edata-cache in params, the
-    smallest function and argument objects of the first submission when it starts. Command tasks run as standard
-    TaskVine tasks. The other arguments are those of the Executor."""
+    catalog. The library on each Worker imports library_modules and loads shared when it starts. Command tasks run as
+    standard TaskVine tasks. The other arguments are those of the Executor."""
 
     def __init__(self, port=capi.VINE_GRAPH_DEFAULT_PORT, name=None, *, output_dir="./outputs", library_modules=(),
                  library_files=None, shared=None, params=None, ssl=None, staging_path=None,
@@ -124,12 +124,8 @@ class _Remote(_Runner):
         self._numbers = itertools.count(1)  # of staged objects, which names them in sandboxes
         self._claimed = False  # it is the one runner on Workers of the process, until it is closed
         self._work_dir = None  # what the runner writes for itself, which goes with the run
-        params = dict(params or {})
-        # Until the first submission decides the cached edata, the library waits to be installed.
-        self._edata_cache = params.pop(EDATA_CACHE, 0)
-        self._edata_path = None  # the file of the cached edata
         # What the library and a Python task that runs as a standard task load: modules, {local path: sandbox name}
-        self._modules = [install.module_name(module) for module in library_modules]
+        self._modules = [_module_name(module) for module in library_modules]
         self._files = dict(library_files or {})
         for local in self._files:
             if not os.path.exists(local):
@@ -148,11 +144,9 @@ class _Remote(_Runner):
                 _remove_files(os.path.join(run_info_path, run_info_template))
             self._open(_options_of(port, name, ssl, staging_path, run_info_path, run_info_template, resume))
             self._work_dir = capi.vine_graph_executor_get_directory(self._executor)
-            self._share()
-            for setting, value in params.items():
+            for setting, value in (params or {}).items():
                 capi.vine_graph_executor_tune(self._executor, setting, str(value))
-            if not self._edata_cache:
-                self._install_library()
+            self._install_library()
         except BaseException:
             self._close(True)
             raise
@@ -181,31 +175,35 @@ class _Remote(_Runner):
                                        "One Executor runs any number of tasks at once.")
             self._claimed = True
 
-    def _share(self):
-        """Add the shared objects to the files of the library."""
+    def _install_library(self):
+        """Give C the library, which calls library.prepare() when it starts on a Worker and library.run_node() for each
+        task."""
         if self._shared:
             path = os.path.join(self._work_dir, library.SHARED)
-            install.save_objects(path, self._shared)
+            with open(path, "wb") as stream:
+                cloudpickle.dump(self._shared, stream)
             self._files[path] = library.SHARED
             # Workers load the shared objects from the library's file, so this process keeps only their names.
             self._shared = dict.fromkeys(self._shared)
+        # Loading poncho takes time, which a program without an Executor on Workers does not need.
+        from ndcctools.poncho import package_serverize
 
-    def _install_library(self):
-        """Give C the library, which loads the cached edata, if any, when it starts on a Worker."""
-        files = self._files
-        if self._edata_path:
-            files[self._edata_path] = library.EDATA_CACHE
-        library_name = install.unique_name()
-        generated = install.generate(self._work_dir, library_name, self._context())
-        inputs = [self._mount(path, name) for path, name in (*generated.items(), *files.items())]
+        # An Executor never reaches a library of an earlier one that Workers have not removed yet.
+        name = f"vine-graph-{uuid.uuid4().hex}"
+        code, info = (os.path.join(self._work_dir, file) for file in ("library_code.py", "library_info.clpk"))
+        package_serverize.generate_library(
+            library_cache_path=self._work_dir, library_code_path=code, library_env_path=None, library_info_path=info,
+            functions=[library.run_node], library_name=name, need_pack=False, exec_mode="fork",
+            library_context_info=[library.prepare, self._context(), {}])
+        files = {code: "library_code.py", info: "library_info.clpk", **self._files}
         if _capi.vine_graph_executor_set_library(self._executor, library.run_node.__name__, (
-                library_name, install.COMMAND, None, 0, (), inputs, None, None)) != 0:
+                name, "python library_code.py", None, 0, (), [self._mount(*file) for file in files.items()], None,
+                None)) != 0:
             raise RuntimeError("could not install the library that runs Python tasks")
 
     def _context(self):
         """Return the arguments of library.prepare()."""
-        return [self._modules, library.SHARED if self._shared else None,
-                library.EDATA_CACHE if self._edata_path else None, library.runtime_identity()]
+        return [self._modules, library.SHARED if self._shared else None, library.runtime_identity()]
 
     @staticmethod
     def _mount(path, name):
@@ -224,41 +222,6 @@ class _Remote(_Runner):
         return capi.vine_graph_executor_get_port(self._executor) or None
 
     # Submission.
-
-    def submit(self, owner, order, readers):
-        if not self._edata_cache or not order:
-            super().submit(owner, order, readers)
-            return
-        # The objects of the first submission decide what the library loads, so all of it is staged first.
-        plans = [(task, self._plan_or_fail(task, readers[task])) for task in order
-                 if self._take(owner, task, readers[task])]
-        cached = self._cache_edata()
-        self._install_library()
-        self._edata_cache = 0
-        # The library holds the cached objects, so tasks neither mount nor fetch their files.
-        self._send_all([(task, (command, flags, [mount for mount in inputs or () if mount[4] not in cached], adopt, error))
-                        for task, (command, flags, inputs, adopt, error) in plans], True)
-
-    def _cache_edata(self):
-        """Write the smallest staged objects that fit in edata-cache bytes to the file the library loads, and return their
-        sandbox names."""
-        chosen = {}
-        total = 0
-        # Equal sizes keep the order of staging.
-        for staged in sorted((staged for staged in self._staged.values() if staged.path),
-                             key=lambda staged: os.path.getsize(staged.path)):
-            total += os.path.getsize(staged.path)
-            if total > self._edata_cache:
-                break
-            with open(staged.path, "rb") as stream:
-                chosen[staged.name] = stream.read()
-            # Only the library's file holds the object from now on.
-            _capi.vine_graph_executor_drop_file(self._executor, staged.path)
-            staged.path = None
-        if chosen:
-            self._edata_path = os.path.join(self._work_dir, library.EDATA_CACHE)
-            install.save_objects(self._edata_path, chosen)
-        return chosen
 
     def _chains(self, task, readers):
         """Return the distinct selections of a task's result that readers, the tasks submitted with it that read it, read
@@ -698,6 +661,15 @@ def _writes_unread_file(task, readers):
     read = {ref.path for reader in readers or () for ref in reader._reads or ()
             if type(ref) is _FileRef and ref.key == task.key}
     return len(read) < len(task._outputs)
+
+
+def _module_name(module):
+    """Return the name of a module given as a module object or a name."""
+    if isinstance(module, types.ModuleType):
+        return module.__name__
+    if isinstance(module, str) and module:
+        return module
+    raise TypeError(f"library_modules takes modules or module names, not {module!r}")
 
 
 def _remove_files(root):
