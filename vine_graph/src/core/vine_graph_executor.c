@@ -1760,8 +1760,8 @@ static struct vine_graph_node *vine_graph_executor_find_blocker(struct vine_grap
 }
 
 /* Tell the user once when nodes are unfinished and nothing will finish them, which only a defect of this module or of
- * the Manager can cause. Every way forward is a task in the Manager, a checkpoint that readers wait for, or an open
- * node that the frontend will seal. Called while no returned task waits to be handled. Costs O(1) while tasks run, and
+ * the Manager can cause. Every way forward is a task in the Manager, a checkpoint that readers wait for, or a step
+ * that the frontend does. Called while no returned task waits to be handled. Costs O(1) while tasks run, and
  * only a stuck run looks for a name. The run goes on, because nothing is lost by waiting. */
 static void vine_graph_executor_check_stuck(struct vine_graph_executor *e)
 {
