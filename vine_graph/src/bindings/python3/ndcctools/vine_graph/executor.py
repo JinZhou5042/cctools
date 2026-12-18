@@ -177,17 +177,16 @@ class Executor:
         params = dict(params or {})
         # A bad setting raises before a Manager starts for it.
         _check_params(params)
-        if resume is not None and (store is not None or local):
-            raise ValueError("resume=path cannot be combined with store=path or local=True")
+        if resume is not None and local:
+            raise ValueError("resume=path cannot be combined with local=True")
         self._progress_bar = bool(progress_bar)
         self._local = bool(local)
         self._lock = _Lock()  # held while tasks go live
         # node of a task whose failure an error named -> its Task, while it exists (_source_of())
         self._known = weakref.WeakValueDictionary()
-        store = None if store is None else _digest_module.Store(store, library_files)
         if local:
             # A local runner has no Manager, so it takes only what it uses.
-            self._runner = _Local(output_dir=output_dir, shared=shared, store=store)
+            self._runner = _Local(output_dir=output_dir, library_files=library_files, shared=shared, store=store)
         else:
             self._runner = _Remote(port, name, output_dir=output_dir, library_modules=library_modules,
                                    library_files=library_files, shared=shared, params=params, ssl=ssl,

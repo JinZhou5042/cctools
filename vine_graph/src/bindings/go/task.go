@@ -117,7 +117,7 @@ func (ex *Executor) Call(function any, args ...any) *Task {
 	in.list = append(in.list,
 		C.struct_vine_graph_input{path: text(&in.Pinner, program), task_path: text(&in.Pinner, programFile)},
 		C.struct_vine_graph_input{data: text(&in.Pinner, string(spec)), length: C.size_t(len(spec)), task_path: text(&in.Pinner, callFile)})
-	return ex.submit(c.Function, workerCommand, C.VINE_GRAPH_TASK_RUNNER, &in, []string{resultFile}, err)
+	return ex.submit(c.Function, workerCommand, string(spec), C.VINE_GRAPH_TASK_RUNNER, &in, []string{resultFile}, err)
 }
 
 // Command submits a shell command, formatted as by fmt.Sprintf. A Task, an Output, and a File become the path of a copy
@@ -145,11 +145,12 @@ func (ex *Executor) Command(format string, args ...any) *Task {
 		}
 	}
 	command := fmt.Sprintf(format, words...)
-	return ex.submit(command, command, 0, &in, outputs, nil)
+	return ex.submit(command, command, "", 0, &in, outputs, nil)
 }
 
-// submit hands a task to C, which fails it when err says that it could not be prepared.
-func (ex *Executor) submit(name, command string, flags C.int, in *inputs, outputs []string, err error) *Task {
+// submit hands a task to C, which fails it when err says that it could not be prepared. The command and what it calls say
+// what the task is, and C adds the files, with the program among them.
+func (ex *Executor) submit(name, command, calls string, flags C.int, in *inputs, outputs []string, err error) *Task {
 	r, s := ex.run, ex.settings
 	t := &Task{ex: ex, node: C.vine_graph_executor_new_node(r.e), outputs: outputs}
 	t.Output = Output{task: t}
@@ -172,6 +173,10 @@ func (ex *Executor) submit(name, command string, flags C.int, in *inputs, output
 		output_count: C.int(len(outputs)), outputs: texts(p, outputs), input_count: C.int(len(in.list)), inputs: pin(p, in.list)}
 	task.profile = C.struct_vine_graph_profile{cores: C.int(s.Cores), memory: C.int64_t(s.Memory), gpus: C.int(s.GPUs),
 		time_limit: C.int64_t((s.TimeLimit + time.Second - 1) / time.Second), retries: C.int(s.Retries)}
+	if s.Cache {
+		task.flags |= C.VINE_GRAPH_TASK_CACHE
+		task.digest = text(p, command+"\n"+calls)
+	}
 	if err != nil {
 		task.error, task.input_count = text(p, err.Error()), 0
 	}

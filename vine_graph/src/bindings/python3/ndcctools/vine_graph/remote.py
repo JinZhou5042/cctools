@@ -4,9 +4,10 @@
 
 """The runner of an Executor on TaskVine Workers (_Remote). It owns a Manager, and gives the C executor the library that
 runs Python tasks on Workers. What is left to do here is to turn tasks into command lines and files, to share the
-serialized objects that several tasks pass, and to run builders of Expands and write entries of the store."""
+serialized objects that several tasks pass, and to run builders of Expands."""
 
 import collections
+import hashlib
 import itertools
 import os
 import sys
@@ -18,7 +19,7 @@ import cloudpickle
 
 from . import digest as _digest_module, library
 from .task import Command, Expand, Function, TaskError, _COMPLETED, _Executable, _Lasting, _READ, _RUNNING, _Symbol, _label
-from .runner import _capi, _check_task, _load_result, _Lock, _open_lock, _open_runners, _Runner, _store_names, capi
+from .runner import _capi, _check_task, _load_result, _Lock, _open_lock, _open_runners, _Runner, capi
 
 # The shell command line of a Python task that runs as a standard task, as a task of a Function with GPUs does
 # (library.run_standalone()). The shell does not exec Python, so a Python killed by signal N exits with 128 + N, which C
@@ -65,7 +66,8 @@ class _Remote(_Runner):
                  library_files=None, shared=None, params=None, ssl=None, staging_path=None,
                  run_info_path="vine-run-info", run_info_template=None, store=None, resume=None):
         super().__init__(output_dir, shared, store)
-        self._digests = None if resume is None else _digest_module.Digests(library_files, self._staged_copy)
+        if store is not None or resume is not None:
+            self._digests = _digest_module.Digests(library_files, self._staged_copy, resume is not None)
         self.name = name  # the name of the Manager in the catalog, or None
         self._numbers = itertools.count(1)  # of staged objects, which names them in sandboxes
         self._claimed = False  # it is the one runner on Workers of the process, until it is closed
@@ -176,7 +178,8 @@ class _Remote(_Runner):
             entry = (reader._selections or {}).get(task.key)
             if entry is not None and entry[0] is not None and entry[0] not in chains:
                 number = len(chains) + 1
-                chains[entry[0]] = (number, entry[1], f"vine-graph-selection-output-{number}")
+                name = hashlib.sha256(repr(entry[0]).encode()).hexdigest()[:32]
+                chains[entry[0]] = (number, entry[1], f"vine-graph-selection-output-{name}")
         return chains or None
 
     def _plan(self, task, readers):
@@ -185,15 +188,19 @@ class _Remote(_Runner):
             # Its builder runs here once C brought what it reads, and finds local files where they are.
             reads = [(parent._node, 0) for parent in task._results]
             reads.extend((file.task._node, file.output) for wire, file in task._reads.items() if wire[0] == "output")
-            return None, capi.VINE_GRAPH_TASK_CLIENT, _step_inputs(reads), None, None
+            inputs = _step_inputs(reads)
+            inputs.extend((0, 0, wire[1], None, None) for wire in task._reads if wire[0] == "input")
+            return None, capi.VINE_GRAPH_TASK_CLIENT, inputs, None
         names = self._file_names(task)
         inputs = [(file.task._node, file.output, None, None, names[wire]) if wire[0] == "output" else
                   (0, 0, wire[1], None, names[wire]) for wire, file in task._reads.items()]
-        self._look_up(task)
         flags = 0
         if isinstance(task, Command):
             command, results = self._command_line(task, "python3", names)
-            inputs.extend((source._node, output, None, None, path) for path, (source, output) in results.items())
+            # In the order of the tasks it reads, so a local runner knows the task by the same entry of the store.
+            places = {parent: place for place, parent in enumerate(task._results)}
+            inputs.extend((source._node, output, None, None, path) for path, (source, output) in
+                          sorted(results.items(), key=lambda item: places[item[1][0]]))
         else:
             command = None
             inputs.extend(self._stage_call(task, task, names))
@@ -203,30 +210,37 @@ class _Remote(_Runner):
                 command = _STANDALONE_LINE
                 flags |= capi.VINE_GRAPH_TASK_RUNNER
                 inputs.extend(self._standalone_inputs())
-        adopt = None
-        if task._store is not None and task._store[1] is not None:
-            adopt = tuple(os.path.join(task._store[1], name) for name in _store_names(task))
         # Only the program can ask for a file that no task reads, so the outputs of its task are kept. C keeps a task that
         # no task read yet, and leaves the rest to the release rule.
         if task._outputs and _writes_unread_file(task, readers):
             flags |= capi.VINE_GRAPH_TASK_WANTED
-        return command, flags, inputs, adopt, None
+        return command, flags, inputs, None
 
-    def _send(self, task, plan, step=0):
-        super()._send(task, plan, step)
-        if task._store is not None and task._store[1] is None and plan[4] is None:
-            # It missed the store, and the step of another node writes its results there.
-            node = _capi.vine_graph_executor_new_node(self._executor)
-            self._expect(node, task)
-            self._submit_node(node, (None, None, None, capi.VINE_GRAPH_TASK_CLIENT | capi.VINE_GRAPH_TASK_HIDDEN, (),
-                                     _step_inputs((task._node, output) for output in range(len(_store_names(task)))),
-                                     None, None))
-            _capi.vine_graph_executor_drop(self._executor, node)
+    def _add_parts(self, task, specification):
+        """Add to the entry that the store has for a task the selections of its result that its readers mount and the
+        entry lacks, as when another program read others. Every program writes the same bytes, and renames them."""
+        entry = _capi.vine_graph_executor_look_up(self._executor, specification)
+        if entry is None:
+            return
+        result = None
+        for _, steps, name in task._chains.values():
+            path = os.path.join(entry, name)
+            if os.path.exists(path):
+                continue
+            try:
+                if result is None:
+                    result = library.load_result(os.path.join(entry, "0"))
+                temporary = f"{path}-{uuid.uuid4().hex}"
+                library.save_selection(temporary, result, steps)
+                os.rename(temporary, path)
+            except Exception:
+                return  # the task runs, as without an entry
 
     def _stage_call(self, task, holder, names):
         """Stage the function, arguments, and manifest of a call, which the Task holder keeps, and return what it mounts
         besides its files, which names names (_file_names())."""
         held = holder._held = []
+        digested = self._digests is not None and self._digests.needed(task)
         mounts = []
         objects = []
         entries = {}  # id of an object -> its entry in the manifest, so one passed as several arguments is staged once
@@ -240,7 +254,7 @@ class _Remote(_Runner):
                 return known
             data = value
             if type(value) not in _LITERAL_TYPES or (type(value) is str and len(value) > INLINE_LIMIT):
-                staged = self._stage(value, held)
+                staged = self._stage(value, held, digested)
                 data = staged.data
                 if data is None:
                     mounts.append((0, 0, staged.path, None, staged.name))
@@ -291,12 +305,13 @@ class _Remote(_Runner):
             self._standalone = _mounts({context: library.STANDALONE, **self._files})
         return self._standalone
 
-    def _stage(self, value, held):
+    def _stage(self, value, held, digested=False):
         """Return the _Staged of the function or an argument of a task, which is added to held when tasks share it. What
-        an earlier task that may still run staged of the same object is used again."""
+        an earlier task that may still run staged of the same object is used again. With digested set, it is staged anew
+        when no digest was made of it then, since the object may have changed and a digest must tell what runs."""
         gone = []
         with self._staging:
-            staged = self._find_staged(value, held, gone)
+            staged = self._find_staged(value, held, gone, digested)
         gone.clear()
         if staged is not None:
             return staged
@@ -328,11 +343,12 @@ class _Remote(_Runner):
         with self._staging:
             return self._staged.get(id(value))
 
-    def _find_staged(self, value, held, gone):
+    def _find_staged(self, value, held, gone, digested):
         """Return what was staged of an object and is still in use, and count held as one more that holds it."""
         self._sweep(gone)
         staged = self._staged.get(id(value))
-        if staged is None or (not staged.holders and self._forget_idle(staged, gone)):
+        if staged is None or (digested and staged.digest is None) or \
+                (not staged.holders and self._forget_idle(staged, gone)):
             return None
         staged.holders += 1
         held.append(staged)
@@ -375,19 +391,16 @@ class _Remote(_Runner):
             return False
         if self._staged.get(id(staged.value)) is staged:
             del self._staged[id(staged.value)]
-            if staged.path:
-                _capi.vine_graph_executor_drop_file(self._executor, staged.path)
+        if staged.path:
+            _capi.vine_graph_executor_drop_file(self._executor, staged.path)
+            staged.path = None
         gone.append(staged)
         return True
 
     # Steps.
 
     def _do(self, node, task):
-        if node == task._node:
-            self._expand(task)
-            return
-        self._store_outputs(task, (self._read_input(task._node, output) for output in range(len(_store_names(task)))))
-        self._end_step(node)
+        self._expand(task)
 
     def _load(self, task):
         return _load_result(task, self._read_input(task._node, 0))

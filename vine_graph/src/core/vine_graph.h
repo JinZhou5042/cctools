@@ -42,7 +42,7 @@ struct vine_graph_mount {
 	struct vine_graph_source *source; // on an input, the file of the frontend, else NULL
 	struct vine_graph_node *node;	  // borrowed node that writes the file, or NULL on an input that no node writes
 	unsigned state : 8;		  // on an output, a vine_graph_output_state_t, which only vine_graph_output.c changes
-	unsigned copying : 1;		  // on an output, a task copies it to the Manager for a read
+	unsigned copying : 1;		  // on an output, a task copies it to the Manager for a read or the store
 	unsigned after : 1;		  // on an input, it only orders the node after its producer: never sent to the task
 	unsigned owned : 1;		  // on an input, the node owns the declaration, which goes with it
 	int index;			  // on an output, its position among the outputs of the node
@@ -95,13 +95,13 @@ struct vine_graph_node {
 	char queued;			    // in the queue of steps for the frontend
 	char told;			    // the frontend heard that its client node ended
 	char seen;			    // the frontend asked how the node ended, or was told
-	char hidden;			    // not one of the tasks of the program, so progress does not count it
 	char shown;			    // what the frontend sees, a vine_graph_state_t, which never changes again once the node ended
 	int output_count;		    // outputs that the submission named
 	char *name;			    // owned name for messages, or NULL
 	uint64_t failure_source_id;	    // the node whose own failure made this one fail, or 0
 	struct vine_graph_own_failure *own; // why the node failed or cannot send an output, set only on a failure source
 	struct vine_graph_waiter *waiters;  // watches that wait for the node to end
+	struct vine_graph_keys *keys;	    // owned keys by which others know the node, or NULL; the run thread reads them freely
 
 	/* Of the run thread. */
 	struct vine_task *task; // latest attempt until the Manager returns it, then NULL
@@ -116,7 +116,7 @@ struct vine_graph_node {
 	unsigned asked : 1;	 // runs again because the frontend asked for it after its release
 	unsigned let_go : 1;	 // the frontend no longer needs the node, which is removed once every child was removed
 	unsigned wanted : 1;	 // the frontend asked for its outputs and may ask again, so they are kept until it lets go
-	unsigned has_reader : 1; // a node that reads it and is not hidden was submitted at some time
+	unsigned has_reader : 1; // a node that reads it was submitted at some time
 	unsigned reading : 1;	 // submitted and not finished, so counted in each parent's readers
 	unsigned unfit : 1;	 // waited for more than the largest Worker had at the last check
 	unsigned runner : 1;	 // its command runs a function of the frontend and reports as a call of the library does
@@ -124,6 +124,7 @@ struct vine_graph_node {
 	unsigned stepped : 1;	 // its step was handed to the frontend, or queued for it
 	unsigned keyed : 1;	 // a later run knows it by a key, which only a run with a journal gives
 	unsigned read_again : 1; // it has a key, and something that a later run does again read it
+	unsigned storing : 1;	 // the store gets its outputs once the vault has all of them
 	unsigned sync_wait : 1;	 // completed under checkpoint-sync and not anchored yet, so its children still count it as a
 				 // parent that has not completed (remaining_parents) and none of them starts
 	unsigned listed : 1;	 // on the list of nodes that the release rule judges next
@@ -136,13 +137,12 @@ struct vine_graph_node {
 	int settled_children;	    // the release rule's check: every child before this index was settled when checked
 	int readers;		    // submitted children that have not finished, before which large checkpoints wait
 	int exit_code;		    // exit status of the last attempt of its command, or 0
+	int refs;		    // entries that point to the node in its parents' children arrays and in the executor's lists
 	uint64_t execution_time_us; // latest successful execution time on a Worker
 
 	struct vine_graph_request *requests; // reads that wait for an output of the node
 	int missing_inputs;		     // inputs of a ready client node that did not reach the Manager yet
-
-	int live_children; // children not removed yet
-	int refs;	   // entries that point to the node in its parents' children arrays and in the executor's lists
+	int live_children;		     // children not removed yet
 };
 
 /* Nodes, and the producer of each output file. */

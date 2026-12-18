@@ -18,14 +18,19 @@
 %thread vine_graph_executor_delete;
 %thread vine_graph_executor_next_step;
 %thread vine_graph_executor_drain;
+%thread vine_graph_executor_submit_files;
+%thread vine_graph_executor_set_store;
+%thread vine_graph_executor_look_up;
+%thread vine_graph_executor_store;
 %thread vine_graph_executor_read;
 %thread vine_graph_executor_get_stats;
 %thread vine_graph_data_save;
 %thread vine_graph_watch_next;
 
-/* A task is a tuple of its name, command, profile, flags, outputs, inputs, adopted files, error, and perhaps its digest,
- * step, and print limit, as in struct vine_graph_task, with None for NULL. An input is a tuple of its node, output, path, data, and task path. The task points into the
- * objects of the tuple, which the caller holds until the call returns. */
+/* A task is a tuple of its name, command, profile, flags, outputs, inputs, error, and perhaps its digest, step, print
+ * limit, and number of parts, as in struct vine_graph_task, with None for NULL. An input is a tuple of its node, output,
+ * path, data, and task path. The task points into the objects of the tuple, which the caller holds until the call
+ * returns. */
 %{
 static int vine_graph_string_of(PyObject *object, const char **string)
 {
@@ -89,10 +94,10 @@ static struct vine_graph_input *vine_graph_inputs_of(PyObject *list, int *count)
 {
 	memset(&task, 0, sizeof(task));
 	$1 = &task;
-	PyObject *name, *command, *profile, *outputs, *inputs, *adopt, *error;
+	PyObject *name, *command, *profile, *outputs, *inputs, *error;
 	void *requests = NULL;
 	unsigned long long step = 0;
-	if (!PyTuple_Check($input) || !PyArg_ParseTuple($input, "OOOiOOOO|zKn", &name, &command, &profile, &task.flags, &outputs, &inputs, &adopt, &error, &task.digest, &step, &task.print_limit)) {
+	if (!PyTuple_Check($input) || !PyArg_ParseTuple($input, "OOOiOOO|zKni", &name, &command, &profile, &task.flags, &outputs, &inputs, &error, &task.digest, &step, &task.print_limit, &task.parts)) {
 		SWIG_fail;
 	}
 	task.step = step;
@@ -111,25 +116,22 @@ static struct vine_graph_input *vine_graph_inputs_of(PyObject *list, int *count)
 	if (!task.inputs) {
 		SWIG_fail;
 	}
-	if (adopt != Py_None) {
-		int count;
-		task.adopt = vine_graph_strings_of(adopt, &count);
-		if (task.adopt && count != task.output_count) {
-			PyErr_SetString(PyExc_ValueError, "every output needs an adopted file");
-		}
-		if (PyErr_Occurred()) {
-			SWIG_fail;
-		}
-	}
 }
 %typemap(freearg) const struct vine_graph_task *t
 {
 	free((void *)task$argnum.outputs);
 	free((void *)task$argnum.inputs);
-	free((void *)task$argnum.adopt);
 }
 
 %apply const struct vine_graph_task *t { const struct vine_graph_task *library };
+
+/* A submission may look at files, which releases the GIL only when the frontend says that it does. */
+%inline %{
+static int vine_graph_executor_submit_files(struct vine_graph_executor *e, uint64_t node, const struct vine_graph_task *t)
+{
+	return vine_graph_executor_submit(e, node, t);
+}
+%}
 
 /* A read returns a tuple of its vine_graph_wait_t, the bytes or the path of the output or None, whether the owner may
  * execute it, and whether the path is lasting. */
@@ -167,7 +169,7 @@ static struct vine_graph_input *vine_graph_inputs_of(PyObject *list, int *count)
 	$1 = &data;
 }
 
-/* A command text is made of a tuple of outputs. */
+/* A command text is made of a tuple of outputs, and so is an entry of the store. */
 %typemap(in) (const char *const *outputs, int output_count) (const char **names = NULL)
 {
 	names = vine_graph_strings_of($input, &$2);
@@ -181,6 +183,9 @@ static struct vine_graph_input *vine_graph_inputs_of(PyObject *list, int *count)
 	free(names$argnum);
 }
 %newobject vine_graph_command_text;
+%newobject vine_graph_executor_look_up;
+%newobject vine_graph_executor_get_entry;
+%newobject vine_graph_stamp_file;
 
 /* Files are a list of tuples of a path and the given name or None. Their names in the sandbox come back as a list, and a
  * name that cannot be used raises ValueError. */

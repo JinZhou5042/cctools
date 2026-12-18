@@ -111,7 +111,8 @@
  * long as the node runs the same, and different otherwise. It covers the command, or the code of the function and its
  * arguments, every input that is given as bytes, every file in vine_graph_executor_get_directory(), and for a client
  * node all that its step reads besides its inputs. It says where each input is used, as in "the second argument is the
- * third input", but not what the input holds, since the executor takes care of that. A local file counts as the same
+ * third input", and which part of it, but not what the input holds, since the executor takes care of that. A file that
+ * no task reads but that decides what a client node does is an input without a task path. A local file counts as the same
  * while its path, size, and time of change are, a directory while those of its files are, and a URL while its address
  * is. The name and the profile of a node do not count. Equal nodes, such as ten simulations without a seed, are told
  * apart by the order in which they are submitted, so a frontend submits in the same order in every run as far as it
@@ -122,6 +123,17 @@
  * again in every run, and their second submission completes at once when an earlier run completed it. When the program
  * ended as it should, the frontend calls vine_graph_executor_finish() before vine_graph_executor_stop(), and the
  * directory is emptied unless a node failed. In any other case it stays. Without that option, all of this has no effect.
+ *
+ * The store. vine_graph_executor_set_store() names a directory that keeps outputs for every program that uses it, until
+ * somebody deletes them. A node of VINE_GRAPH_TASK_CACHE whose outputs are there completes without a task, and those of
+ * any other such node are written there once they are at the Manager, off the thread of the run. The executor knows the
+ * node by the same digest. But a program that runs something else may ask for it, so the order of submission and the
+ * step do not count, and equal nodes share one entry. A node is in the store only if it has a digest, reads no URL, whose
+ * content may change, and reads only nodes that are in the store too. Any other one runs as usual. A directory that comes
+ * from the store serves the program, and a task on a Worker that reads it makes the node run again.
+ *
+ * Without a Manager the frontend does the steps of its nodes itself. In the step of a node with the flag it takes the
+ * outputs from vine_graph_executor_get_entry(), or makes them and gives them to vine_graph_executor_store().
  *
  * Strings and structures. An empty string counts as NULL. What a call is given is copied before it returns. What a
  * call returns through a structure belongs to the caller when a function is named that frees it, and is otherwise valid
@@ -214,14 +226,15 @@ struct vine_graph_input {
 	const char *data;      /* bytes that go to the Worker with the task, or NULL */
 	size_t length;	       /* how many */
 	const char *path;      /* a file or URL, or beside a node or data only what vine_graph_name_files() names it after */
-	const char *task_path; /* the name in the sandbox, or NULL to only wait until the node completed */
+	const char *task_path; /* the name in the sandbox, or NULL to only wait until the node completed, or for a file that the
+				* digest counts on and no task reads */
 };
 
 /* Flags of a task. */
 #define VINE_GRAPH_TASK_RUNNER 1 /* The command runs functions of the frontend (see the runners above). */
 #define VINE_GRAPH_TASK_CLIENT 2 /* The frontend does a step of its own for the node (see vine_graph_executor_next_step()). */
 #define VINE_GRAPH_TASK_WANTED 4 /* Keep its outputs until it is dropped, whatever reads them. */
-#define VINE_GRAPH_TASK_HIDDEN 8 /* It is no task of the program: progress leaves it out, and its end releases nothing that nobody else read. */
+#define VINE_GRAPH_TASK_CACHE 8	 /* Take its outputs from the store, and keep them there (see the store above). */
 
 /* What a node runs. Zero is the default of every member, so a task of zeros calls the function of the library on one
  * core. */
@@ -233,13 +246,14 @@ struct vine_graph_task {
 	size_t print_limit;		   /* bytes to which the first output of a command is cut, or 0 for all */
 	int output_count;		   /* files or directories that it writes */
 	const char *const *outputs;	   /* their names in the sandbox */
+	int parts;			   /* how many outputs after the first one only repeat parts of it for tasks that need no
+					    * more, each under a name that says which part */
 	int input_count;		   /* what it reads */
 	const struct vine_graph_input *inputs;
-	const char *const *adopt; /* for each output a local file that is the output already, so nothing runs, or NULL;
-				   * the files must stay until the executor is deleted */
-	const char *error;	  /* why the frontend could not prepare the node, which fails it as SUBMIT, or NULL */
-	const char *digest;	  /* what it runs, by which a later run knows it again, or NULL (see going on after a crash) */
-	uint64_t step;		  /* the client node in whose step it is submitted, before that node is submitted again, or 0 */
+	const char *error;  /* why the frontend could not prepare the node, which fails it as SUBMIT, or NULL */
+	const char *digest; /* what it runs, by which a later run and the store know it again, or NULL (see going on after a
+			     * crash) */
+	uint64_t step;	    /* the client node in whose step it is submitted, before that node is submitted again, or 0 */
 };
 
 /* Why a node did not complete. The strings never change, and stay valid until the node is dropped that was asked
@@ -256,7 +270,7 @@ struct vine_graph_failure {
 	const char *data;    /* what its runner added after VINE_GRAPH_FAILURE_DATA, or NULL */
 };
 
-/* How far the nodes are that were submitted and not hidden, dropped ones included. */
+/* How far the nodes are that were submitted, dropped ones included. */
 struct vine_graph_progress {
 	uint64_t total;
 	uint64_t running; /* not ended, whether waiting for others, for a Worker, or running */
@@ -265,14 +279,15 @@ struct vine_graph_progress {
 	uint64_t cancelled;
 };
 
-/* An output at the Manager: a small one as bytes, and a larger one or a directory as a path. */
+/* An output at the Manager: a small one as bytes, and a larger one, a directory, or one that the store or an earlier run
+ * kept as a path. VINE_GRAPH_READ_BYTES asks for bytes in every case but a directory. */
 struct vine_graph_data {
 	char *bytes;	/* followed by a zero byte that length does not count, or NULL */
 	size_t length;	/* how many */
 	int executable; /* whether the owner may execute a file that came as bytes */
 	char *path;	/* a local file or directory, only to be read, which stays until the node is dropped or the run ends, or
 			 * NULL */
-	int lasting;	/* whether the path outlives the run, as one that was adopted or that a later run reads, so
+	int lasting;	/* whether the path outlives the run, as one of the store or one that a later run reads, so
 			 * vine_graph_data_save() copies the file and does not link it */
 };
 
@@ -511,6 +526,34 @@ vine_graph_state_t vine_graph_executor_get_state(struct vine_graph_executor *e, 
  * read. Return zero, or -1 when nothing failed. */
 int vine_graph_executor_get_failure(struct vine_graph_executor *e, uint64_t node, struct vine_graph_failure *f);
 
+/* Keep the outputs of nodes with VINE_GRAPH_TASK_CACHE in a directory, which is made when it is missing. Called at most
+ * once, before any submission, also for an executor without a Manager. Return zero or an errno. */
+int vine_graph_executor_set_store(struct vine_graph_executor *e, const char *path);
+
+/* Return the directory of the entry that the store has for a task, which the caller frees, or NULL. It holds the first
+ * output as 0, and the outputs after the parts as 1 and so on. When it lacks a part, the submission counts as one that the
+ * store does not know, unless the caller first adds the part under its name, with a rename. */
+char *vine_graph_executor_look_up(struct vine_graph_executor *e, const struct vine_graph_task *t);
+
+/* Return the same for a submitted node, or NULL if the store did not know it then. */
+char *vine_graph_executor_get_entry(struct vine_graph_executor *e, uint64_t node);
+
+/* Write local files or directories as the outputs of a node to the store, for a node whose step made them. Return zero,
+ * also when there is an entry already, or an errno, which is EINVAL for a node that the store does not take. */
+int vine_graph_executor_store(struct vine_graph_executor *e, uint64_t node, const char *const *outputs, int output_count);
+
+/* What the store did for a run. */
+struct vine_graph_store_stats {
+	uint64_t hits;	   /* nodes that it knew */
+	uint64_t stored;   /* entries written */
+	uint64_t uncached; /* nodes with the flag that it does not take */
+};
+struct vine_graph_store_stats vine_graph_executor_get_store_stats(struct vine_graph_executor *e);
+
+/* Return a text that changes when a local file changes, or any file of a directory, which the caller frees. A digest uses
+ * it for files that a node reads without naming them, such as those of a library. */
+char *vine_graph_stamp_file(const char *path);
+
 /* Return how far the nodes are, at O(1). */
 struct vine_graph_progress vine_graph_executor_get_progress(struct vine_graph_executor *e);
 
@@ -539,7 +582,7 @@ int vine_graph_watch_get_fd(const struct vine_graph_watch *w);
 /* Free a watch, before its executor is deleted. */
 void vine_graph_watch_delete(struct vine_graph_watch *w);
 
-/* Wait until every submitted node ended, hidden ones included. */
+/* Wait until every submitted node ended, and the store has what it gets of them. */
 vine_graph_wait_t vine_graph_executor_drain(struct vine_graph_executor *e, int timeout_ms);
 
 /* Flags of a read. */

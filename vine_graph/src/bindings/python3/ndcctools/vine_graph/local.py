@@ -19,9 +19,9 @@ import time
 
 import cloudpickle
 
-from . import library, task as _task_module
-from .task import COMMAND_RESULT_LIMIT, Command, Expand, _COMPLETED, _Lasting, _Packer, _RUNNING, _references
-from .runner import _Lock, _WORK, _Runner, _Watch, _check_task, _store_names, capi
+from . import digest as _digest_module, library, task as _task_module
+from .task import COMMAND_RESULT_LIMIT, Command, Expand, _CACHED, _COMPLETED, _Lasting, _Packer, _RUNNING, _label, _references
+from .runner import _Lock, _WORK, _Runner, _Watch, _capi, _check_task, capi
 
 # Held while a local runner executes a task, so the local tasks of every Executor run one at a time. A local task
 # changes the working directory of its thread, which has a working directory of its own (_own_working_directory()).
@@ -59,8 +59,10 @@ class _Local(_Runner):
     _step_role = "vine-graph-local"
     _task_lock = _LOCAL_TASKS
 
-    def __init__(self, *, output_dir="./outputs", shared=None, store=None):
+    def __init__(self, *, output_dir="./outputs", library_files=None, shared=None, store=None):
         super().__init__(output_dir, shared, store)
+        if store is not None:
+            self._digests = _digest_module.Digests(library_files, lambda value: None, False)
         # node of a task that completed and whose Task exists -> the local paths of its outputs, its result first
         self._written = {}
         self._dropped = collections.deque()  # nodes of Tasks that were collected, whose files are removed
@@ -75,10 +77,7 @@ class _Local(_Runner):
     def waiting(self):
         return _local_tasks_released()
 
-    # Submission. A node writes nothing that C knows, and only waits for the tasks it reads.
-
-    def _outputs(self, task):
-        return ()
+    # Submission. C hands out a node once the tasks it reads completed, and reads none of its outputs or files.
 
     def _plan(self, task, readers):
         _check_task(task, self._shared)
@@ -88,9 +87,11 @@ class _Local(_Runner):
             if not isinstance(task, Command):
                 cloudpickle.dumps(task._func)
                 _serialized(task)
-            self._look_up(task)
         self._file_names(task)
-        return None, capi.VINE_GRAPH_TASK_CLIENT, self._after(task._parents), None, None
+        # In the order of a runner on Workers, so both know a task by the same entry of the store.
+        inputs = [(file.task._node, file.output, None, None, None) if wire[0] == "output" else
+                  (0, 0, wire[1], None, None) for wire, file in task._reads.items()]
+        return None, capi.VINE_GRAPH_TASK_CLIENT, [*inputs, *self._after(task._results)], None
 
     def _after(self, tasks):
         """Return the inputs of a node that waits for tasks."""
@@ -122,11 +123,12 @@ class _Local(_Runner):
         elif isinstance(step, Expand):
             self._expand(step)
             return
-        elif step._store is not None and step._store[1] is not None:
-            self._written[node] = [_Lasting(os.path.join(step._store[1], name)) for name in _store_names(step)]
         else:
-            self._run_task(node, step)
-            return
+            entry = _capi.vine_graph_executor_get_entry(self._executor, node) if step._flags & _CACHED else None
+            if entry is None:
+                self._run_task(node, step)
+                return
+            self._written[node] = [_Lasting(os.path.join(entry, str(output))) for output in range(len(self._outputs(step)))]
         self._end_step(node)
 
     @staticmethod
@@ -172,8 +174,11 @@ class _Local(_Runner):
             self._seconds += time.time() - started
         if failure is None:
             paths = self._written[node] = [result, *(os.path.join(directory, path) for path in task._outputs or ())]
-            if task._store is not None:
-                self._store_outputs(task, paths)
+            if task._flags & _CACHED:
+                error = _capi.vine_graph_executor_store(self._executor, node, tuple(paths))
+                if error and not self.closed:
+                    print(f"vine_graph: the store could not keep the result of {_label(task)}: {os.strerror(error)}",
+                          file=sys.stderr, flush=True)
         self._end_step(node, *failure or ())
 
     def _run_function(self, task, directory):

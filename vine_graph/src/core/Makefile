@@ -2,9 +2,9 @@ include ../../../config.mk
 include ../../../rules.mk
 
 # The executor is a C library like that of TaskVine, which a frontend links with libtaskvine.a and libdttools.a.
-SOURCES = vine_graph.c vine_graph_executor.c vine_graph_frontend.c vine_graph_recovery.c vine_graph_output.c vine_graph_files.c vine_graph_vault.c vine_graph_journal.c
+SOURCES = vine_graph.c vine_graph_executor.c vine_graph_frontend.c vine_graph_recovery.c vine_graph_output.c vine_graph_files.c vine_graph_key.c vine_graph_vault.c vine_graph_journal.c vine_graph_store.c
 PUBLIC_HEADERS = vine_graph_executor.h
-HEADERS = vine_graph.h vine_graph_internal.h vine_graph_journal.h vine_graph_output.h vine_graph_vault.h $(PUBLIC_HEADERS)
+HEADERS = vine_graph.h vine_graph_internal.h vine_graph_journal.h vine_graph_output.h vine_graph_store.h vine_graph_vault.h $(PUBLIC_HEADERS)
 OBJECTS = $(SOURCES:%.c=%.o)
 LIBRARIES = libvine_graph.a
 TARGETS = $(LIBRARIES)
