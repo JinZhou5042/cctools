@@ -184,8 +184,9 @@ class Executor:
     and is made when the first is asked for. params is the escape hatch to TaskVine tuning: settings by name, applied
     once, whose names follow TaskVine and may change with it. They are those of the graph executor (vine_graph_executor.h),
     edata-cache, a budget in bytes of function and argument objects of the first submission that the library loads
-    when it starts, and every other name as TaskVine Manager tuning. ssl, staging_path, run_info_path and
-    run_info_template are passed to the TaskVine Manager. Every other Manager setting is a TaskVine tuning name in
+    when it starts, and every other name as TaskVine Manager tuning. resume is a directory that keeps what the same
+    program needs to go on from there when its process died. ssl, staging_path, run_info_path and run_info_template are
+    passed to the TaskVine Manager. Every other Manager setting is a TaskVine tuning name in
     params. All arguments are keyword-only.
 
     Results. The result of a task that can still be asked for without a new task is kept: a task that no task read
@@ -197,11 +198,13 @@ class Executor:
 
     def __init__(self, *, port=capi.VINE_GRAPH_DEFAULT_PORT, name=None, local=False, progress_bar=True, shared=None,
                  params=None, library_modules=(), library_files=None, output_dir="./outputs", ssl=None,
-                 staging_path=None, run_info_path="vine-run-info", run_info_template=None, store=None):
+                 staging_path=None, run_info_path="vine-run-info", run_info_template=None, store=None, resume=None):
         self._runner = None
         params = dict(params or {})
         # A bad setting raises before a Manager starts for it.
         _check_params(params)
+        if resume is not None and (store is not None or local):
+            raise ValueError("resume=path cannot be combined with store=path or local=True")
         self._progress_bar = bool(progress_bar)
         self._local = bool(local)
         self._lock = _Lock()  # held while tasks go live
@@ -215,7 +218,7 @@ class Executor:
             self._runner = _Workers(port, name, output_dir=output_dir, library_modules=library_modules,
                                     library_files=library_files, shared=shared, params=params, ssl=ssl,
                                     staging_path=staging_path, run_info_path=run_info_path,
-                                    run_info_template=run_info_template, store=store)
+                                    run_info_template=run_info_template, store=store, resume=resume)
 
     def __enter__(self):
         return self
@@ -234,7 +237,7 @@ class Executor:
                 except RuntimeError:
                     pass
         finally:
-            runner.close()
+            self.close()
 
     # A call with a positional argument or an unknown keyword raises before __init__ sets it.
     _runner = None
@@ -257,7 +260,11 @@ class Executor:
         """Cancel the tasks that did not finish and release the Workers and every task result. File paths that
         TaskFile.path returned stay in output_dir. Leaving a with block without an exception first waits for the tasks
         that still run, and leaving it with one discards those file paths too. A local Executor finishes the task that
-        runs. Closing a closed Executor does nothing."""
+        runs. Closing a closed Executor does nothing.
+
+        With resume, this empties its directory, unless a task failed or an exception is on its way."""
+        if sys.exc_info()[0] is None:
+            self._runner.finish()
         self._runner.close()
 
     @property

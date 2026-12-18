@@ -52,8 +52,9 @@ void vine_graph_vault_delete(struct vine_graph_vault *v);
 /* Bound the bytes of all copies, and of those in memory. Zero means no bound, and no memory, respectively. */
 void vine_graph_vault_set_limits(struct vine_graph_vault *v, int64_t bytes, int64_t memory_bytes);
 
-/* Ask for a copy of a created temporary file. A required file is taken beyond the limits. */
-vine_graph_vault_answer_t vine_graph_vault_request(struct vine_graph_vault *v, struct vine_file *f, int required);
+/* Ask for a copy of a created temporary file. A required file is taken beyond the limits. A name begins the name of the
+ * file on disk, which ends with a number and the size, and may be NULL. */
+vine_graph_vault_answer_t vine_graph_vault_request(struct vine_graph_vault *v, struct vine_file *f, int required, const char *name);
 
 /* Return a file whose request ended, and its result, or NULL if there is none now. Each request that was admitted ends
  * here exactly once, unless the file is removed before. Call this until it returns NULL after each vine_wait(). */
@@ -61,6 +62,22 @@ struct vine_file *vine_graph_vault_next(struct vine_graph_vault *v, vine_graph_v
 
 /* Use a local file as the copy of a temporary file that no task writes. The vault never deletes it. Return true on success. */
 int vine_graph_vault_adopt(struct vine_graph_vault *v, struct vine_file *f, const char *path);
+
+/* These five serve the journal of a run, see vine_graph_journal.h. The vault leaves the named files when it is deleted,
+ * numbers new files from first on, and counts bytes of files that are there already. */
+void vine_graph_vault_continue(struct vine_graph_vault *v, uint64_t first, int64_t bytes);
+
+/* Do as vine_graph_vault_adopt() with one of those files, which belongs to the vault from then on. */
+int vine_graph_vault_take(struct vine_graph_vault *v, struct vine_file *f, const char *path);
+
+/* Write a copy that is in memory to a named file with these mode bits too, which is deleted with the copy. */
+void vine_graph_vault_save(struct vine_graph_vault *v, struct vine_file *f, const char *name, int mode);
+
+/* Leave the file of a copy on disk when the copy is removed. */
+void vine_graph_vault_leave(struct vine_graph_vault *v, struct vine_file *f);
+
+/* Run a function in the thread that deletes files, after all that was passed to it before, deletions included. */
+void vine_graph_vault_run(struct vine_graph_vault *v, void (*function)(void *, void *), void *first, void *second);
 
 /* Return true if the vault has a complete copy. Only the manager knows whether tasks can read it: it forgets a url that
  * fails three times in a row, and vine_temp_exists_somewhere() is false once no worker has the file either. Then the

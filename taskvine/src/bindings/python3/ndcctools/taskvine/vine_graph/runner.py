@@ -336,6 +336,7 @@ class _Runner:
     # The name of the thread that does the steps, and what it does first.
     _step_role = "vine-graph-steps"
     _set_up_steps = None
+    _resumes = False  # a later run may go on from this one, and read the files that fetch() returns
     _executor = None  # opaque C executor, until the runner is collected
     _released = True  # nothing is left to close
 
@@ -390,6 +391,10 @@ class _Runner:
         """Cancel unfinished tasks and release every task result. File paths that TaskFile.path returned stay in
         output_dir. Closing a closed runner does nothing."""
         self._close(False)
+
+    def finish(self):
+        """The program ended as it should, so no later run goes on from this one. Called before close()."""
+        _capi.vine_graph_executor_finish(self._executor)
 
     def discard(self):
         """Close, and remove the run directory with the file paths that TaskFile.path returned."""
@@ -571,13 +576,18 @@ class _Runner:
         its inputs, the local files that are its outputs already or None, and None for no error."""
         raise NotImplementedError
 
-    def _send(self, task, plan):
-        """Submit the node of a task, which makes the task live."""
+    def _digest(self, task):
+        """Return what a later run knows a task by (vine_graph_task.digest), or None."""
+        return None
+
+    def _send(self, task, plan, step=0):
+        """Submit the node of a task, which makes the task live. step is the node of the Expand that returned it."""
         command, flags, inputs, adopt, error = plan
         if flags & capi.VINE_GRAPH_TASK_CLIENT:
             self._expect(task._node, task)
         self._submit_node(task._node, (_live_label(task), command, self._profile(task._options), flags,
-                                       self._outputs(task), inputs, adopt, error))
+                                       self._outputs(task), inputs, adopt, error,
+                                       self._digest(task) if error is None else None, step))
         task._flags |= _LIVE
 
     def _submit_node(self, node, specification):
@@ -703,13 +713,13 @@ class _Runner:
                     self.let_go(child)
             message = "".join(traceback.format_exception_only(error)).strip()
             return f"a task that its builder returned could not be submitted: {message}"
-        flags, inputs = gathering
+        flags, inputs, digest = gathering
         _capi.vine_graph_executor_hold_releases(self._executor)
         try:
             for child, plan in plans:
-                self._send(child, plan)
+                self._send(child, plan, task._node)
             task._children = order
-            self._submit_node(task._node, (None, None, None, flags, (), inputs, None, None))
+            self._submit_node(task._node, (None, None, None, flags, (), inputs, None, None, digest))
         finally:
             _capi.vine_graph_executor_resume_releases(self._executor)
         if not flags & capi.VINE_GRAPH_TASK_CLIENT:
@@ -717,7 +727,7 @@ class _Runner:
         return None
 
     def _plan_gather(self, task, tasks):
-        """Return the flags and the inputs of the second submission of the node of an Expand, which gathers the results of
+        """Return the flags, the inputs, and the digest of the second submission of the node of an Expand, which gathers the results of
         the tasks that its builder returned."""
         raise NotImplementedError
 
@@ -759,7 +769,10 @@ class _Runner:
 
     def save(self, fetched, path):
         """Put an output that fetch() returned at a local path, replacing a file there."""
-        data = (fetched, isinstance(fetched, _Executable), None) if isinstance(fetched, bytes) else (None, False, fetched)
+        if isinstance(fetched, bytes):
+            data = (fetched, isinstance(fetched, _Executable), None, False)
+        else:
+            data = (None, False, fetched, self._resumes)
         error = _capi.vine_graph_data_save(data, path)
         if error:
             raise OSError(error, os.strerror(error), path)

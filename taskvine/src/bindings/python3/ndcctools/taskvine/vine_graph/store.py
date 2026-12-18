@@ -36,7 +36,7 @@ import types
 
 import cloudpickle
 
-from .graph import URL, Command, File, Shared, _EachRef, _FileRef, _Ref, _plain, replace_symbols
+from .graph import URL, Command, Expand, File, Shared, _EachRef, _FileRef, _Ref, _kind, _plain, replace_symbols
 from . import library
 
 # What the key covers besides the task: the format of the key, and the Python and cloudpickle that serialize it.
@@ -284,7 +284,7 @@ class Keys:
             if kind is _EachRef:
                 return _Read("each", None, tuple(replace(each) for each in ref.refs))
             if kind is File:
-                return _Read("file", None, _file_key(ref.path, ref.name))
+                return _Read("file", None, self.file_key(task, ref))
             if kind is URL:
                 return self.url_key(ref)
             if kind is Shared:
@@ -305,17 +305,68 @@ class Keys:
                 try:
                     parts.append(self.value_key(value, replace))
                 except NotCacheable as error:
-                    problem = problem or error
+                    problem = problem or str(error)
         if problem is not None:
-            raise problem
+            raise NotCacheable(problem)
         return hashlib.sha256(repr(parts).encode("utf-8", "surrogatepass")).hexdigest()
 
     def value_key(self, value, replace):
         """Return what the key takes of an argument, whose symbols replace() stands in for."""
         return self.digest(replace_symbols((value,), replace, _plain))
 
+    def file_key(self, task, file):
+        return _file_key(file.path, file.name)
+
     def url_key(self, url):
         raise NotCacheable("it reads a URL, whose content may change")
+
+
+class Digests(Keys):
+    """Makes the digests by which C knows the nodes of a run again in a later one (vine_graph_task.digest). C adds what
+    the files and the other tasks hold that a task reads, so a digest only says where each of them is used. staged(value)
+    returns the _Staged copy of a function or argument that tasks share, which keeps its digest, or None."""
+
+    def __init__(self, library_files, staged):
+        super().__init__(library_files)
+        self._staged = staged
+        self._noticed = set()
+
+    def of(self, task):
+        """Return the digest of a task, or None for a task that runs again in every run, which is said once for each
+        function or command line."""
+        places = {parent.key: place for place, parent in enumerate(task._parents)}
+        try:
+            key = self.key(task, lambda parent: places[parent.key])
+        except (NotCacheable, OSError) as error:
+            func = task._func
+            name = func if type(func) is str else getattr(func, "__name__", None)
+            if name not in self._noticed:
+                self._noticed.add(name)
+                print(f"vine_graph: tasks of {name} run again in a later run: {error}", file=sys.stderr, flush=True)
+            return None
+        return hashlib.sha256(repr((key, _kind(task).__name__, tuple(task._chains or ()))).encode()).hexdigest()
+
+    def value_key(self, value, replace):
+        replaced = replace_symbols((value,), replace, _plain)[0]
+        staged = self._staged(value) if replaced is value else None
+        if staged is None:
+            return self.digest(replaced)
+        # Tasks run the staged copy, so a later change of the object does not matter.
+        if staged.digest is None:
+            try:
+                staged.digest = self.digest(value)
+            except NotCacheable as error:
+                staged.digest = error
+        if isinstance(staged.digest, NotCacheable):
+            raise NotCacheable(str(staged.digest))
+        return staged.digest
+
+    def file_key(self, task, file):
+        # A builder reads its files in this process, so C does not see them.
+        return super().file_key(task, file) if _kind(task) is Expand else (file.path, file.name)
+
+    def url_key(self, url):
+        return _Read("url", None, (url.url, url.name))
 
 
 # Values whose repr() tells all.

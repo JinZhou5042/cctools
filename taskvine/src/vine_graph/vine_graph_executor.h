@@ -85,6 +85,31 @@
  * VINE_GRAPH_RUNNER_BROKEN, followed by the name of the host, a newline, and the reason, says that no function can run
  * on this Worker, and fails the whole run instead of one node after the other.
  *
+ * Going on after a crash. With vine_graph_options.resume_path, the directory there keeps what a later run needs when the
+ * process of this one dies, however it dies. The later run is the same program, started again with the same directory,
+ * which submits its nodes as before. A node that an earlier run completed then completes at its submission, without a
+ * task, when its outputs are in the directory or nothing needed them anymore, and an output that is missing is computed
+ * again when something reads it. What such a node wrote is what the earlier run computed, also for a function that
+ * gives another result each time.
+ *
+ * The executor knows a node again by its digest, the files and nodes that it reads, and the names of its outputs. The
+ * frontend gives the digest with the node (vine_graph_task.digest). It is any string that is the same in every run as
+ * long as the node runs the same, and different otherwise. It covers the command, or the code of the function and its
+ * arguments, every input that is given as bytes, every file that the frontend wrote for the run, which is owned by the
+ * executor or lies in vine_graph_executor_get_directory(), and for a client node all that its step reads besides its
+ * inputs. It says where each input is used, as in "the second argument is the third input", but not what the input
+ * holds, since the executor takes care of that. A local file counts as the same while its path, size, and time of
+ * change are, a directory while those of its files are, and a URL while its address is. The name and the profile of a
+ * node do not count. Equal nodes, such as ten simulations without a seed, are told apart by the order in which they
+ * are submitted, so a frontend submits in the same order in every run as far as it can. Nodes that are submitted
+ * while the step of a client node is done name that node (vine_graph_task.step), which makes the order of steps
+ * irrelevant.
+ *
+ * A node without a digest runs in every run, and so does every node that reads one. The steps of client nodes are done
+ * again in every run, and their second submission completes at once when an earlier run completed it. When the program
+ * ended as it should, the frontend calls vine_graph_executor_finish() before vine_graph_executor_stop(), and the
+ * directory is emptied unless a node failed. In any other case it stays. Without that option, all of this has no effect.
+ *
  * Strings and structures. What a call is given is copied before it returns. What a call returns through a structure
  * belongs to the caller when a function is named that frees it, and is otherwise valid as said there. A frontend clears
  * a structure before it fills it, since zero is the default of every member, also of those that a later version adds at
@@ -186,6 +211,8 @@ struct vine_graph_task {
 	const char *const *adopt; /* for each output a local file that is the output already, so nothing runs, or NULL;
 				   * the files must stay until the executor is deleted */
 	const char *error;	  /* why the frontend could not prepare the node, which fails it as SUBMIT, or NULL */
+	const char *digest;	  /* what it runs, by which a later run knows it again, or NULL (see going on after a crash) */
+	uint64_t step;		  /* the client node in whose step it is submitted, before that node is submitted again, or 0 */
 };
 
 /* Why a node did not complete. The strings never change, and stay valid until the node is dropped that was asked
@@ -226,6 +253,8 @@ struct vine_graph_data {
 	int executable; /* whether the owner may execute a file that came as bytes */
 	char *path;	/* a local file or directory, only to be read, which stays until the node is dropped or the run ends, or
 			 * NULL */
+	int lasting;	/* whether a later run may read the path too, so vine_graph_data_save() copies the file and does not
+			 * link it */
 };
 
 /* The workers connected to an executor's Manager and their resources. Each core runs one node of one core at a time.
@@ -297,6 +326,8 @@ struct vine_graph_options {
 	const char *run_info_path;     /* directory of the logs of runs, or NULL for vine-run-info */
 	const char *run_info_template; /* the name of the directory of this run in it, or NULL for the time */
 	const char *staging_path;      /* directory for temporary files, or NULL for one in the directory of this run */
+	const char *resume_path;       /* directory that lets a later run go on from this one, which is made, or is empty, or
+					* comes from an earlier run, and which one run uses at a time, or NULL */
 	char error[1024];	       /* filled with why the open failed */
 };
 
@@ -329,6 +360,11 @@ int vine_graph_executor_set_library(struct vine_graph_executor *e, const char *f
  * connected and nodes can follow. Then it cancels what still runs, undeclares every file, and ends a Manager that
  * vine_graph_executor_open() made, with its directory. Other files of the frontend stay. */
 void vine_graph_executor_run(struct vine_graph_executor *e);
+
+/* Say that the program ended as it should, so no later run goes on from this one. When the run ends, its resume_path is
+ * emptied, unless a node failed other than by being cancelled or the run failed as a whole, so that a repaired program
+ * can go on from there. Without resume_path it does nothing. */
+void vine_graph_executor_finish(struct vine_graph_executor *e);
 
 /* End the run and every wait. It does not wait for vine_graph_executor_run() to return, which the frontend does before
  * it deletes a Manager of its own. Afterwards nodes still tell how they ended, and every other call fails. */
@@ -399,8 +435,9 @@ const char *vine_graph_executor_check_setting(const char *name, const char *valu
 #define VINE_GRAPH_FILE_URL 1	/* The path is a URL of http, https, ftp, file, or root (XRootD), which Workers fetch. */
 #define VINE_GRAPH_FILE_OWNED 2 /* The executor deletes the file once nothing needs it. */
 
-/* Return the id of a local file or URL that nodes may read, or zero for no path. The same path with the same flags has
- * the same id. A local file must stay readable while a node may run that reads it, since its loss fails the node. */
+/* Return the id of a local file or URL that nodes may read, or zero for no path. The same path with the same flags
+ * has the same id. A local file must stay readable while a node may run that reads it, since its loss fails the
+ * node. */
 uint64_t vine_graph_executor_add_file(struct vine_graph_executor *e, const char *path, int flags);
 
 /* Let go of a file that no node submitted later reads. It goes once no node that may still run reads it. Return one
@@ -500,8 +537,8 @@ uint64_t vine_graph_executor_drain(struct vine_graph_executor *e, int timeout_ms
 vine_graph_read_t vine_graph_executor_read(struct vine_graph_executor *e, uint64_t node, int output, int keep, int timeout_ms, struct vine_graph_data *d);
 
 /* Put what a read returned at a local path of the caller's choice, and return zero or an errno. Directories on the way
- * are made. A file is linked where that works and copied otherwise, and replaces a file that is there. A directory
- * takes a path that does not exist yet. */
+ * are made. A file is linked where that works and copied otherwise, as a lasting one is, and replaces a file that is
+ * there. A directory takes a path that does not exist yet. */
 int vine_graph_data_save(const struct vine_graph_data *saved, const char *path);
 
 /* Free what a read returned, and empty it. */

@@ -122,7 +122,7 @@ class _Local(_Runner):
 
     def _plan_gather(self, task, tasks):
         self._steps[task._node] = _Gather(task._node, tasks)
-        return capi.VINE_GRAPH_TASK_CLIENT, self._after(tasks)
+        return capi.VINE_GRAPH_TASK_CLIENT, self._after(tasks), None
 
     # Steps.
 

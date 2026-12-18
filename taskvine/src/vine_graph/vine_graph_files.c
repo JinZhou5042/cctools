@@ -117,12 +117,9 @@ char *vine_graph_command_text(const char *command, const char *const *outputs, i
 	return line;
 }
 
-/* Link a file to a new path, or copy it where links fail, such as across file systems. Return zero or an errno. */
-static int vine_graph_link_or_copy(const char *source, const char *target)
+/* Copy a file to a new path. Return zero or an errno. */
+static int vine_graph_copy_file(const char *source, const char *target)
 {
-	if (linkat(AT_FDCWD, source, AT_FDCWD, target, AT_SYMLINK_FOLLOW) == 0) {
-		return 0;
-	}
 	struct stat info;
 	if (stat(source, &info) != 0) {
 		return errno;
@@ -133,6 +130,12 @@ static int vine_graph_link_or_copy(const char *source, const char *target)
 	}
 	errno = 0;
 	return copy_file_to_file(source, target) < 0 ? (errno ? errno : EIO) : 0;
+}
+
+/* Link a file to a new path, or copy it where links fail, such as across file systems. Return zero or an errno. */
+static int vine_graph_link_or_copy(const char *source, const char *target)
+{
+	return linkat(AT_FDCWD, source, AT_FDCWD, target, AT_SYMLINK_FOLLOW) == 0 ? 0 : vine_graph_copy_file(source, target);
 }
 
 /* Copy a directory with its links to a new path, whose files are linked where that works. Return zero or an errno. */
@@ -217,8 +220,12 @@ int vine_graph_data_save(const struct vine_graph_data *saved, const char *path)
 	int error;
 	if (saved->bytes) {
 		error = vine_graph_write_file(saved, temporary);
+	} else if (directory) {
+		error = vine_graph_copy_directory(saved->path, temporary);
+	} else if (saved->lasting) {
+		error = vine_graph_copy_file(saved->path, temporary);
 	} else {
-		error = directory ? vine_graph_copy_directory(saved->path, temporary) : vine_graph_link_or_copy(saved->path, temporary);
+		error = vine_graph_link_or_copy(saved->path, temporary);
 	}
 	if (!error && rename(temporary, path) != 0) {
 		error = errno == ENOTEMPTY ? EEXIST : errno;

@@ -84,7 +84,7 @@ class _Staged:
     """A serialized object that tasks share by its identity. It holds the object, which keeps the id from being used
     again."""
 
-    __slots__ = ("value", "name", "path", "file", "data", "holders", "node", "idle")
+    __slots__ = ("value", "name", "path", "file", "data", "holders", "node", "idle", "digest")
 
     def __init__(self, value, name, path, file, data):
         self.value = value
@@ -95,6 +95,7 @@ class _Staged:
         self.holders = 0  # how often Tasks that exist pass it
         self.node = 0  # the latest node that passed it, of the Tasks that are gone
         self.idle = False  # it is in the queue of those that no Task held
+        self.digest = None  # its digest for a later run, or the NotCacheable that it raised, once a task needed it
 
 
 class _StoreWrite:
@@ -117,8 +118,10 @@ class _Workers(_Runner):
 
     def __init__(self, port=capi.VINE_GRAPH_DEFAULT_PORT, name=None, *, output_dir="./outputs", library_modules=(),
                  library_files=None, shared=None, params=None, ssl=None, staging_path=None,
-                 run_info_path="vine-run-info", run_info_template=None, store=None):
+                 run_info_path="vine-run-info", run_info_template=None, store=None, resume=None):
         super().__init__(output_dir, shared, store)
+        self._resumes = resume is not None
+        self._digests = _store_module.Digests(library_files, self._staged_copy) if self._resumes else None
         self.name = name  # the name of the Manager in the catalog, or None
         self._numbers = itertools.count(1)  # of staged objects, which names them in sandboxes
         self._claimed = False  # it is the one runner on Workers of the process, until it is closed
@@ -145,7 +148,7 @@ class _Workers(_Runner):
             self._claim_slot()
             if run_info_path and run_info_template:
                 _remove_files(os.path.join(run_info_path, run_info_template))
-            self._open(_options_of(port, name, ssl, staging_path, run_info_path, run_info_template))
+            self._open(_options_of(port, name, ssl, staging_path, run_info_path, run_info_template, resume))
             self._work_dir = capi.vine_graph_executor_get_directory(self._executor)
             self._share()
             for setting, value in params.items():
@@ -304,8 +307,11 @@ class _Workers(_Runner):
             flags |= capi.VINE_GRAPH_TASK_WANTED
         return command, flags, inputs, adopt, None
 
-    def _send(self, task, plan):
-        super()._send(task, plan)
+    def _digest(self, task):
+        return None if self._digests is None else self._digests.of(task)
+
+    def _send(self, task, plan, step=0):
+        super()._send(task, plan, step)
         if task._store is not None and task._store[1] is None and plan[4] is None:
             self._write_later(task)
 
@@ -479,6 +485,11 @@ class _Workers(_Runner):
             mounts.append((0, 0, staged.file, None, staged.name))
         return staged.name
 
+    def _staged_copy(self, value):
+        """Return the _Staged of an object that tasks share, or None."""
+        with self._staging:
+            return self._staged.get(id(value))
+
     def _find_staged(self, value, held, gone):
         """Return what was staged of an object and is still in use, and count held as one more that holds it."""
         self._sweep(gone)
@@ -559,7 +570,7 @@ class _Workers(_Runner):
     def _plan_gather(self, task, tasks):
         gather = Function(library.gather, *tasks)
         gather._flags |= _READ
-        return 0, self._stage_call(gather, task)
+        return 0, self._stage_call(gather, task), self._digest(gather)
 
     def _read_input(self, node, output):
         """Return an output that the step of a node reads, which C brought before it handed the step out."""
@@ -644,7 +655,7 @@ class _Workers(_Runner):
                 f"files only through library_files.")
 
 
-def _options_of(port, name, ssl, staging_path, run_info_path, run_info_template):
+def _options_of(port, name, ssl, staging_path, run_info_path, run_info_template, resume):
     """Return the vine_graph_options of an Executor."""
     if isinstance(port, int):
         low, high = port, port
@@ -663,6 +674,7 @@ def _options_of(port, name, ssl, staging_path, run_info_path, run_info_template)
     options.staging_path = None if staging_path is None else os.path.abspath(staging_path)
     options.run_info_path = None if run_info_path is None else os.fspath(run_info_path)
     options.run_info_template = run_info_template
+    options.resume_path = None if resume is None else os.path.abspath(os.path.expanduser(os.fspath(resume)))
     return options
 
 
