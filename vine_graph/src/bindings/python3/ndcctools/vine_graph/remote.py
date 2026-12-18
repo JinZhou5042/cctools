@@ -2,7 +2,7 @@
 # This software is distributed under the GNU General Public License.
 # See the file COPYING for details.
 
-"""The runner of an Executor on TaskVine Workers (_Workers). It owns a Manager, and gives the C executor the library that
+"""The runner of an Executor on TaskVine Workers (_Remote). It owns a Manager, and gives the C executor the library that
 runs Python tasks on Workers. What is left to do here is to turn tasks into command lines and files, to share the
 serialized objects that several tasks pass, and to run builders of Expands and write entries of the store."""
 
@@ -15,8 +15,8 @@ import types
 
 import cloudpickle
 
-from . import install, library, store as _store_module
-from .graph import (
+from . import digest as _digest_module, install, library
+from .task import (
     _LEAF_TYPE_SET, Command, Expand, File, Function, Shared, TaskError, URL, _COMPLETED, _EachRef, _FileRef, _READ,
     _RUNNING, _Ref, _Executable, _kind, _label, _plain,
 )
@@ -28,7 +28,7 @@ from .runner import (
 # The shell command line of a Python task that runs as a standard task, as a task of a Function with GPUs does
 # (library.run_standalone()). The shell does not exec Python, so a Python killed by signal N exits with 128 + N, which C
 # tells apart from an exit status.
-_STANDALONE_LINE = "python -c 'from ndcctools.taskvine.vine_graph import library; library.run_standalone()'"
+_STANDALONE_LINE = "python -c 'from ndcctools.vine_graph import library; library.run_standalone()'"
 
 
 # Bytes up to which a serialized function or argument travels inside the manifest of its task. Larger objects become
@@ -110,7 +110,7 @@ class _StoreWrite:
         self.names = _store_names(task)
 
 
-class _Workers(_Runner):
+class _Remote(_Runner):
     """The runner of an Executor on TaskVine Workers that connect to port, or to the Manager named name through the
     catalog. The library on each Worker imports library_modules, loads shared and, with edata-cache in params, the
     smallest function and argument objects of the first submission when it starts. Command tasks run as standard
@@ -121,7 +121,7 @@ class _Workers(_Runner):
                  run_info_path="vine-run-info", run_info_template=None, store=None, resume=None):
         super().__init__(output_dir, shared, store)
         self._resumes = resume is not None
-        self._digests = _store_module.Digests(library_files, self._staged_copy) if self._resumes else None
+        self._digests = _digest_module.Digests(library_files, self._staged_copy) if self._resumes else None
         self.name = name  # the name of the Manager in the catalog, or None
         self._numbers = itertools.count(1)  # of staged objects, which names them in sandboxes
         self._claimed = False  # it is the one runner on Workers of the process, until it is closed
@@ -176,7 +176,7 @@ class _Workers(_Runner):
         with _open_lock:
             for other in _open_runners:
                 # An Executor that a fork brought here belongs to the parent.
-                if isinstance(other, _Workers) and other is not self and other._claimed and \
+                if isinstance(other, _Remote) and other is not self and other._claimed and \
                         other._process == self._process:
                     where = "starting" if other.port is None else f"port {other.port}"
                     raise RuntimeError(f"Another Executor ({where}) is still open in this process; close it first. "
@@ -358,7 +358,7 @@ class _Workers(_Runner):
                          else stage(value, entries, held, inline, mounts) for value in args]
         manifest_kwargs = {argument: stage(value, entries, held, inline, mounts) for argument, value in kwargs.items()}
         # The library replaces the references in arguments that may hold them: references, and the copies the task
-        # stored of containers that held symbols. An argument stored as it was passed holds none (graph._plain).
+        # stored of containers that held symbols. An argument stored as it was passed holds none (task._plain).
         plain = _plain
 
         def holds_references(value):
@@ -686,8 +686,8 @@ def _fields(structure, *names):
 def _store_names(task):
     """Return the names in a store entry of the outputs of a task of cache=True, in their order: its result, the
     selections that its readers mount, and its declared files."""
-    return (_store_module.RESULT, *map(_store_module.Store.selection_name, task._chains or ()),
-            *(os.path.join(_store_module.FILES, path) for path in task._outputs or ()))
+    return (_digest_module.RESULT, *map(_digest_module.Store.selection_name, task._chains or ()),
+            *(os.path.join(_digest_module.FILES, path) for path in task._outputs or ()))
 
 
 def _writes_unread_file(task, readers):

@@ -36,7 +36,7 @@ import types
 
 import cloudpickle
 
-from .graph import URL, Command, Expand, File, Shared, _EachRef, _FileRef, _Ref, _kind, _plain, replace_symbols
+from .task import URL, Command, Expand, File, Shared, _EachRef, _FileRef, _Ref, _kind, _plain, replace_symbols
 from . import library
 
 # What the key covers besides the task: the format of the key, and the Python and cloudpickle that serialize it.

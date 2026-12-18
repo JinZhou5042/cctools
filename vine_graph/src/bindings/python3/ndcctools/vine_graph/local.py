@@ -19,14 +19,14 @@ import time
 
 import cloudpickle
 
-from . import graph as _graph_module, library, store as _store_module
-from .graph import Command, Expand, _COMPLETED, _RUNNING, _kind, _label
+from . import digest as _digest_module, library, task as _task_module
+from .task import Command, Expand, _COMPLETED, _RUNNING, _kind, _label
 from .runner import _Lock, _WORK, _Pickler, _Runner, _Watch, _check_task, _references, capi
 
 # Held while a local runner executes a task, so the local tasks of every Executor run one at a time. A local task
 # changes the working directory of its thread, which has a working directory of its own (_own_working_directory()).
 # Where a thread cannot have one, the task changes that of the process, and the lock is also held while a relative path
-# is resolved (graph._working_directory_lock).
+# is resolved (task._working_directory_lock).
 _LOCAL_TASKS = _Lock()
 
 
@@ -155,8 +155,8 @@ class _Local(_Runner):
                          if identity[0] == "output" else identity[1], _LOCAL_TASKS)
         elif step._store is not None and step._store[1] is not None:
             entry = step._store[1]
-            self._written[node] = _Written(os.path.join(entry, _store_module.RESULT), {
-                path: os.path.join(entry, _store_module.FILES, path) for path in step._outputs or ()}, True)
+            self._written[node] = _Written(os.path.join(entry, _digest_module.RESULT), {
+                path: os.path.join(entry, _digest_module.FILES, path) for path in step._outputs or ()}, True)
             self._end_step(node)
         else:
             self._run_task(node, step)
@@ -198,8 +198,8 @@ class _Local(_Runner):
         written = self._written[node] = _Written(result, {
             path: os.path.abspath(os.path.join(directory, path)) for path in task._outputs or ()})
         if task._store is not None:
-            items = [(_store_module.RESULT, result)]
-            items.extend((os.path.join(_store_module.FILES, path), local) for path, local in written.files.items())
+            items = [(_digest_module.RESULT, result)]
+            items.extend((os.path.join(_digest_module.FILES, path), local) for path, local in written.files.items())
             try:
                 self._store.write(task._store[0], items)
             except Exception as error:
@@ -345,4 +345,4 @@ def _own_working_directory():
             return
     except (OSError, AttributeError):
         pass
-    _graph_module._working_directory_lock = _LOCAL_TASKS
+    _task_module._working_directory_lock = _LOCAL_TASKS

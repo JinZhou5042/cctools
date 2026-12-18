@@ -15,7 +15,7 @@ cd "${CCTOOLS_SRC}"
 # taskvine tech-debt audit's "static analysis" item. Covers every C package
 # under CCTOOLS_PACKAGES instead of taskvine only. doc and poncho are
 # excluded: they aren't C.
-C_PACKAGES="dttools batch_job taskvine grow makeflow work_queue ftp_lite resource_monitor chirp deltadb"
+C_PACKAGES="dttools batch_job taskvine vine_graph grow makeflow work_queue ftp_lite resource_monitor chirp deltadb"
 
 # --- locate scan-build and the ccc-analyzer/c++-analyzer wrapper scripts it needs ---
 

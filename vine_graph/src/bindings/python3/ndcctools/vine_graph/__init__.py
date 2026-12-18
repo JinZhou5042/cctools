@@ -14,7 +14,7 @@ exists, and as_completed() yields whichever of several tasks finishes first. vg.
 results of many tasks one at a time, so a merge holds one of them in memory at a time. Results are read before the
 Executor closes:
 
-    import ndcctools.taskvine.vine_graph as vg
+    import ndcctools.vine_graph as vg
 
     total_task = vg.Function(sum, [vg.Function(abs, -1), vg.Function(abs, -2)])
 
@@ -25,7 +25,7 @@ Executor closes:
         print(again_task.result())
 """
 
-from .graph import URL, CancelledError, Command, Each, Expand, File, Function, Shared, Task, TaskError, TaskFile
+from .task import URL, CancelledError, Command, Each, Expand, File, Function, Shared, Task, TaskError, TaskFile
 
 __all__ = ["Task", "TaskFile", "File", "URL", "Command", "Function", "Expand", "Each", "Shared", "Executor",
            "TaskError", "CancelledError"]

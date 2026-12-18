@@ -3,7 +3,7 @@
 # See the file COPYING for details.
 
 """The public Executor, which makes the tasks it takes live (submit(tasks), run(tasks)) and tells how they ended. It works
-through one runner, _Workers (workers.py) on TaskVine Workers or _Local (local.py) in this process, whose C executor knows
+through one runner, _Remote (remote.py) on TaskVine Workers or _Local (local.py) in this process, whose C executor knows
 how far every task is."""
 
 import collections
@@ -14,8 +14,8 @@ import sys
 import time
 import weakref
 
-from . import library, store as _store_module
-from .graph import (
+from . import digest as _digest_module, library
+from .task import (
     CONTENT_LIMIT, CancelledError, Each, Task, TaskError, _CACHE, _CANCELLED, _FAILED, _LIVE, _NoSuchItem,
     _RUNNING, _Selection, _Symbol, TaskFile, _a, _label, _undeclared,
 )
@@ -24,7 +24,7 @@ from .runner import (
     COMMAND_ERROR_TAIL, _Lock, _Watch, _check_params, _collect, _load_result, _milliseconds, _read_file, _references,
     capi,
 )
-from .workers import _Workers
+from .remote import _Remote
 
 # What TaskError.reason says for each kind of failure that C tells apart.
 _REASONS = {
@@ -210,15 +210,15 @@ class Executor:
         self._lock = _Lock()  # held while tasks go live
         # node of a task whose failure an error named -> its Task, while it exists (_source_of())
         self._known = weakref.WeakValueDictionary()
-        store = None if store is None else _store_module.Store(store, library_files)
+        store = None if store is None else _digest_module.Store(store, library_files)
         if local:
             # A local runner has no Manager, so it takes only what it uses.
             self._runner = _Local(output_dir=output_dir, shared=shared, store=store)
         else:
-            self._runner = _Workers(port, name, output_dir=output_dir, library_modules=library_modules,
-                                    library_files=library_files, shared=shared, params=params, ssl=ssl,
-                                    staging_path=staging_path, run_info_path=run_info_path,
-                                    run_info_template=run_info_template, store=store, resume=resume)
+            self._runner = _Remote(port, name, output_dir=output_dir, library_modules=library_modules,
+                                   library_files=library_files, shared=shared, params=params, ssl=ssl,
+                                   staging_path=staging_path, run_info_path=run_info_path,
+                                   run_info_template=run_info_template, store=store, resume=resume)
 
     def __enter__(self):
         return self
@@ -548,7 +548,7 @@ def _missing_module_note(exception):
     if not isinstance(exception, ModuleNotFoundError) or not exception.name:
         return None
     name = exception.name.partition(".")[0]
-    origin = _store_module.own_module_file(name)
+    origin = _digest_module.own_module_file(name)
     if not origin:
         return None
     if os.path.basename(origin) == "__init__.py":

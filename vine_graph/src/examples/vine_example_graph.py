@@ -14,7 +14,7 @@ import os
 import tempfile
 from pathlib import Path
 
-import ndcctools.taskvine.vine_graph as vg
+import ndcctools.vine_graph as vg
 
 
 def load(path):
