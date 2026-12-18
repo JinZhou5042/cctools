@@ -128,7 +128,8 @@ struct vine_graph_call {
 	const char *message;		    // why a step failed, the name of a setting, or the function of the library
 	const char *setting;		    // the value of a setting
 	struct vine_graph_request *request; // what the caller waits for, or NULL
-	struct vine_graph_task task;	    // copy of what to submit
+	struct vine_graph_task task;	    // copy of what to submit, with absolute paths
+	struct vine_graph_source **sources; // for each input of the task the file that its path names, or NULL
 };
 
 /* What the executor knows of a node with a key while it keeps a journal. */
@@ -161,8 +162,7 @@ struct vine_graph_executor {
 	struct priority_queue *steps;		 // ids of client nodes whose step the frontend can do, lowest first
 	int ending;				 // steps that ended and that the run thread did not take in yet
 	pthread_cond_t stepped;			 // a step was queued or taken in, or the executor was stopped
-	struct itable *sources;			 // id -> owned vine_graph_source
-	struct hash_table *source_ids;		 // flags and path -> borrowed vine_graph_source, so one file is declared once
+	struct hash_table *sources;		 // path -> owned vine_graph_source, so one file is declared once
 	uint64_t last_source_id;		 // id given to the latest source
 	struct vine_graph_source *unneeded;	 // sources that left the tables, which the run thread undeclares
 	int library_taken;			 // the frontend gave a library already
@@ -286,7 +286,6 @@ int vine_graph_executor_settle(struct vine_graph_executor *e, struct vine_graph_
 struct vine_graph_own_failure *vine_graph_describe_failure(vine_graph_failure_t kind, const char *text);
 void vine_graph_own_failure_delete(struct vine_graph_own_failure *own);
 void vine_graph_executor_fail_run(struct vine_graph_executor *e, char *error);
-void vine_graph_executor_forget_source(struct vine_graph_executor *e, struct vine_graph_source *source);
 void vine_graph_executor_answer(struct vine_graph_executor *e, struct vine_graph_request *request, int result, struct vine_file *file);
 void vine_graph_executor_answer_output(struct vine_graph_executor *e, struct vine_graph_mount *output, int result);
 void vine_graph_executor_queue_step(struct vine_graph_executor *e, struct vine_graph_node *node);
@@ -297,6 +296,10 @@ void vine_graph_executor_process_fetches(struct vine_graph_executor *e);
 void vine_graph_executor_forget_fetch(struct vine_graph_executor *e, struct vine_graph_mount *output);
 void vine_graph_executor_remove_copy(struct vine_graph_executor *e, struct vine_file *file);
 void vine_graph_executor_refuse_reads(struct vine_graph_executor *e);
+
+/* vine_graph_files.c */
+
+int vine_graph_path_is_url(const char *path);
 
 /* vine_graph_recovery.c */
 

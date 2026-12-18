@@ -84,13 +84,12 @@ class _Staged:
     """A serialized object that tasks share by its identity. It holds the object, which keeps the id from being used
     again."""
 
-    __slots__ = ("value", "name", "path", "file", "data", "holders", "node", "idle", "digest")
+    __slots__ = ("value", "name", "path", "data", "holders", "node", "idle", "digest")
 
-    def __init__(self, value, name, path, file, data):
+    def __init__(self, value, name, path, data):
         self.value = value
         self.name = name  # its name in sandboxes, or None when it travels in manifests
-        self.path = path  # its local file, or None
-        self.file = file  # the C id of that file, or 0, as for an object that the library loads
+        self.path = path  # its local file, or None, as for an object that the library loads
         self.data = data  # its bytes when it travels in manifests, or None
         self.holders = 0  # how often Tasks that exist pass it
         self.node = 0  # the latest node that passed it, of the Tasks that are gone
@@ -208,9 +207,10 @@ class _Remote(_Runner):
         return [self._modules, library.SHARED if self._shared else None,
                 library.EDATA_CACHE if self._edata_path else None, library.runtime_identity()]
 
-    def _mount(self, path, name, flags=0):
-        """Return how C mounts a local file, or a URL, under a sandbox name."""
-        return (0, 0, _capi.vine_graph_executor_add_file(self._executor, path, flags), None, name)
+    @staticmethod
+    def _mount(path, name):
+        """Return how C mounts a local file under a sandbox name."""
+        return (0, 0, os.path.abspath(path), None, name)
 
     def _release(self):
         self._staged.clear()
@@ -245,7 +245,7 @@ class _Remote(_Runner):
         chosen = {}
         total = 0
         # Equal sizes keep the order of staging.
-        for staged in sorted((staged for staged in self._staged.values() if staged.file),
+        for staged in sorted((staged for staged in self._staged.values() if staged.path),
                              key=lambda staged: os.path.getsize(staged.path)):
             total += os.path.getsize(staged.path)
             if total > self._edata_cache:
@@ -253,8 +253,8 @@ class _Remote(_Runner):
             with open(staged.path, "rb") as stream:
                 chosen[staged.name] = stream.read()
             # Only the library's file holds the object from now on.
-            _capi.vine_graph_executor_drop_file(self._executor, staged.file)
-            staged.file = 0
+            _capi.vine_graph_executor_drop_file(self._executor, staged.path)
+            staged.path = None
         if chosen:
             self._edata_path = os.path.join(self._work_dir, library.EDATA_CACHE)
             install.save_objects(self._edata_path, chosen)
@@ -285,7 +285,7 @@ class _Remote(_Runner):
         flags = 0
         if kind is Command:
             command, results, files = self._command_line(task, "python3", selection_files=True)
-            inputs = [(parent._node, parent._chains[chain][0] if chain is not None else 0, 0, None, path)
+            inputs = [(parent._node, parent._chains[chain][0] if chain is not None else 0, None, None, path)
                       for path, parent, chain in results]
             inputs.extend(map(self._file_input, files))
         else:
@@ -320,19 +320,19 @@ class _Remote(_Runner):
         node = _capi.vine_graph_executor_new_node(self._executor)
         self._expect(node, step)
         self._submit_node(node, (None, None, None, capi.VINE_GRAPH_TASK_CLIENT | capi.VINE_GRAPH_TASK_HIDDEN, (),
-                                 [(task._node, output, 0, None, str(output)) for output in range(len(step.names))],
+                                 [(task._node, output, None, None, str(output)) for output in range(len(step.names))],
                                  None, None))
         _capi.vine_graph_executor_drop(self._executor, node)
 
     def _result_inputs(self, task):
         """Return what the step of an Expand reads: the whole results and the files of other tasks."""
-        inputs = [(parent._node, 0, 0, None, f"r{parent._node}") for parent in task._results or ()]
+        inputs = [(parent._node, 0, None, None, f"r{parent._node}") for parent in task._results or ()]
         parents = _references(task)
         for ref in task._reads or ():
             if type(ref) is _FileRef:
                 parent = parents[ref.key]
                 output = parent._outputs[ref.path].output
-                inputs.append((parent._node, output, 0, None, f"f{parent._node}-{output}"))
+                inputs.append((parent._node, output, None, None, f"f{parent._node}-{output}"))
         return inputs
 
     def _stage_call(self, task, holder):
@@ -385,11 +385,11 @@ class _Remote(_Runner):
                 chain = read_once[ref][0]
                 if chain is not None and parent._chains and chain in parent._chains:
                     selected[ref] = f"vine-graph-selection-{parent._node}"
-                    mounts.append((parent._node, parent._chains[chain][0], 0, None, selected[ref]))
+                    mounts.append((parent._node, parent._chains[chain][0], None, None, selected[ref]))
                     continue
                 selected[ref] = None
             inputs[ref] = path = f"vine-graph-result-{parent._node}"
-            mounts.append((parent._node, 0, 0, None, path))
+            mounts.append((parent._node, 0, None, None, path))
         chains = task._chains
         manifest = {
             "objects": inline,
@@ -409,7 +409,7 @@ class _Remote(_Runner):
         if options.retries:
             # The exceptions after which the library tells C that the task may be tried again.
             manifest["retry_on"] = options.retry_on
-        mounts.append((0, 0, 0, self._pickler.dumps(manifest), library.MANIFEST))
+        mounts.append((0, 0, None, self._pickler.dumps(manifest), library.MANIFEST))
         return mounts
 
     def _file_input(self, file):
@@ -417,8 +417,8 @@ class _Remote(_Runner):
         or None."""
         identity, path, source = file
         if source is not None:
-            return (source._node, source._outputs[identity[2]].output, 0, None, path)
-        return self._mount(identity[1], path, capi.VINE_GRAPH_FILE_URL if identity[0] == "url" else 0)
+            return (source._node, source._outputs[identity[2]].output, None, None, path)
+        return (0, 0, identity[1], None, path)
 
     def _standalone_inputs(self):
         """Return how C mounts the files that a Python task that runs as a standard task loads at start: what
@@ -466,10 +466,9 @@ class _Remote(_Runner):
                 target.discard()
                 raise
             if target.stream is not None:
-                file = _capi.vine_graph_executor_add_file(self._executor, target.path, capi.VINE_GRAPH_FILE_OWNED)
-                staged = _Staged(value, name, target.path, file, None)
+                staged = _Staged(value, name, target.path, None)
             elif isinstance(value, _SHARED_INLINE_TYPES):
-                staged = _Staged(value, None, None, 0, bytes(target.buffer))
+                staged = _Staged(value, None, None, bytes(target.buffer))
             else:
                 inline.append(bytes(target.buffer))
                 return len(inline) - 1
@@ -480,8 +479,8 @@ class _Remote(_Runner):
         if staged.name is None:
             inline.append(staged.data)
             return len(inline) - 1
-        if staged.file:
-            mounts.append((0, 0, staged.file, None, staged.name))
+        if staged.path:
+            mounts.append((0, 0, staged.path, None, staged.name))
         return staged.name
 
     def _staged_copy(self, value):
@@ -536,8 +535,8 @@ class _Remote(_Runner):
             return False
         if self._staged.get(id(staged.value)) is staged:
             del self._staged[id(staged.value)]
-            if staged.file:
-                _capi.vine_graph_executor_drop_file(self._executor, staged.file)
+            if staged.path:
+                _capi.vine_graph_executor_drop_file(self._executor, staged.path)
         gone.append(staged)
         return True
 

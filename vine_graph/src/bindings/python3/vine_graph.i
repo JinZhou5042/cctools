@@ -24,7 +24,7 @@
 %thread vine_graph_watch_next;
 
 /* A task is a tuple of its name, command, profile, flags, outputs, inputs, adopted files, error, and perhaps its digest and
- * step, as in struct vine_graph_task, with None for NULL. An input is a tuple of its members. The task points into the
+ * step, as in struct vine_graph_task, with None for NULL. An input is a tuple of its node, output, path, data, and task path. The task points into the
  * objects of the tuple, which the caller holds until the call returns. */
 %{
 static int vine_graph_string_of(PyObject *object, const char **string)
@@ -69,9 +69,9 @@ static struct vine_graph_input *vine_graph_inputs_of(PyObject *list, int *count)
 	}
 	for (int i = 0; i < *count; i++) {
 		PyObject *item = PyList_GET_ITEM(list, i);
-		unsigned long long node, file;
+		unsigned long long node;
 		Py_ssize_t length = 0;
-		if (!PyTuple_Check(item) || !PyArg_ParseTuple(item, "KiKz#z", &node, &inputs[i].output, &file, &inputs[i].data, &length, &inputs[i].task_path)) {
+		if (!PyTuple_Check(item) || !PyArg_ParseTuple(item, "Kizz#z", &node, &inputs[i].output, &inputs[i].path, &inputs[i].data, &length, &inputs[i].task_path)) {
 			if (!PyErr_Occurred()) {
 				PyErr_SetString(PyExc_TypeError, "an input is a tuple");
 			}
@@ -79,7 +79,6 @@ static struct vine_graph_input *vine_graph_inputs_of(PyObject *list, int *count)
 			return NULL;
 		}
 		inputs[i].node = node;
-		inputs[i].file = file;
 		inputs[i].length = (size_t)length;
 	}
 	return inputs;
@@ -185,12 +184,20 @@ static struct vine_graph_input *vine_graph_inputs_of(PyObject *list, int *count)
 
 /* Files are a list of tuples of a path and the given name or None. Their names in the sandbox come back as a list, and a
  * name that cannot be used raises ValueError. */
-%typemap(in) (struct vine_graph_file *files, int count)
+%typemap(in, numinputs=0) char **text (char *text = NULL)
+{
+	$1 = &text;
+}
+%typemap(freearg) char **text
+{
+	free(text$argnum);
+}
+%typemap(in) (struct vine_graph_input *inputs, int count)
 {
 	$2 = PyList_Check($input) ? (int)PyList_GET_SIZE($input) : 0;
 	$1 = calloc($2 + 1, sizeof(*$1));
 	for (int i = 0; $1 && i < $2; i++) {
-		if (!PyArg_ParseTuple(PyList_GET_ITEM($input, i), "sz", &$1[i].path, &$1[i].name)) {
+		if (!PyArg_ParseTuple(PyList_GET_ITEM($input, i), "sz", &$1[i].path, &$1[i].task_path)) {
 			SWIG_fail;
 		}
 	}
@@ -199,21 +206,18 @@ static struct vine_graph_input *vine_graph_inputs_of(PyObject *list, int *count)
 		SWIG_fail;
 	}
 }
-%typemap(freearg) (struct vine_graph_file *files, int count)
+%typemap(freearg) (struct vine_graph_input *inputs, int count)
 {
 	free($1);
 }
-%typemap(out) char *vine_graph_name_files
+%typemap(argout) (struct vine_graph_input *inputs, int count)
 {
-	if ($1) {
-		PyErr_SetString(PyExc_ValueError, $1);
-		free($1);
+	if (result != 0) {
+		PyErr_SetString(PyExc_ValueError, text5);
 		SWIG_fail;
 	}
+	Py_XDECREF($result);
 	$result = PyList_New(0);
-}
-%typemap(argout) (struct vine_graph_file *files, int count)
-{
 	for (int i = 0; $result && i < $2; i++) {
 		PyObject *name = PyUnicode_FromString($1[i].task_path);
 		if (!name || PyList_Append($result, name) != 0) {
@@ -239,5 +243,4 @@ static struct vine_graph_input *vine_graph_inputs_of(PyObject *list, int *count)
 /* The typemap of a task takes their place. */
 %ignore vine_graph_input;
 %ignore vine_graph_task;
-%ignore vine_graph_file;
 %include "vine_graph_executor.h"

@@ -795,7 +795,7 @@ class _Runner:
             if identity[0] == "output":
                 files.append((identity[2], None))
             else:
-                files.append((identity[1] if identity[0] == "input" else URL(identity[1]).basename, identity[2]))
+                files.append((identity[1], identity[2]))
         try:
             names = _capi.vine_graph_name_files(files, tuple(task._outputs or ()))
         except ValueError as error:

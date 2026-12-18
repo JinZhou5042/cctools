@@ -225,8 +225,7 @@ static struct vine_graph_executor *vine_graph_executor_make(struct vine_manager 
 	pthread_cond_init(&e->stepped, NULL);
 	e->steps = priority_queue_create(0);
 	e->calls_end = &e->calls;
-	e->sources = itable_create(0);
-	e->source_ids = hash_table_create(0, 0);
+	e->sources = hash_table_create(0, 0);
 	e->task_id_to_node = itable_create(0);
 	e->fit_nodes = itable_create(0);
 	e->profile_ids = hash_table_create(0, 0);
@@ -273,18 +272,16 @@ static void vine_graph_set_environment(const char *name, const char *value)
 	}
 }
 
-/* Make a directory with a name of its own in another one, which is made too. Return its owned path, or NULL. */
+/* Make a directory with a name of its own in another one, which is made too. Return its owned absolute path, or NULL. */
 static char *vine_graph_make_directory(const char *parent, const char *prefix)
 {
 	if (mkdir_recursive(parent, 0777) != 0 && errno != EEXIST) {
 		return NULL;
 	}
 	char *path = string_format("%s/%s-XXXXXX", parent, prefix);
-	if (!mkdtemp(path)) {
-		free(path);
-		return NULL;
-	}
-	return path;
+	char *full = mkdtemp(path) ? realpath(path, NULL) : NULL;
+	free(path);
+	return full;
 }
 
 /* Make a temporary key and certificate in a directory of their own. Return its owned path, or NULL. */
@@ -499,7 +496,8 @@ static void vine_graph_executor_clear(struct vine_graph_executor *e)
 		vine_manager_remove_library(e->manager, e->library_name);
 	}
 	struct vine_graph_source *source;
-	ITABLE_ITERATE(e->sources, file_id, source)
+	char *source_path;
+	HASH_TABLE_ITERATE(e->sources, source_path, source)
 	{
 		vine_graph_executor_undeclare_source(e, source);
 	}
@@ -507,8 +505,7 @@ static void vine_graph_executor_clear(struct vine_graph_executor *e)
 		e->unneeded = source->next;
 		vine_graph_executor_undeclare_source(e, source);
 	}
-	itable_delete(e->sources);
-	hash_table_delete(e->source_ids);
+	hash_table_delete(e->sources);
 	struct vine_graph_node *node;
 	uint64_t node_id;
 	ITABLE_ITERATE(e->graph->nodes, node_id, node)
@@ -746,18 +743,12 @@ const char *vine_graph_executor_check_setting(const char *name, const char *valu
 
 /* Return the owned text that tells a later run whether a file is the same one: the address of a URL, the path of a
  * local file with what changes when it does, and nothing for a file of this run, which the digest of a node covers. */
-static char *vine_graph_executor_stamp_source(struct vine_graph_executor *e, const struct vine_graph_source *source)
+static char *vine_graph_stamp_source(const struct vine_graph_source *source)
 {
-	if (source->flags & VINE_GRAPH_FILE_URL) {
+	if (source->url) {
 		return xxstrdup(source->path);
 	}
-	char *path = realpath(source->path, NULL);
-	char *own = realpath(e->work_directory, NULL);
-	size_t length = own ? strlen(own) : 0;
-	int ours = (source->flags & VINE_GRAPH_FILE_OWNED) || (path && own && !strncmp(path, own, length) && path[length] == '/');
-	free(path);
-	free(own);
-	if (ours) {
+	if (source->own) {
 		return xxstrdup("");
 	}
 	char *changes = vine_graph_journal_stamp(source->path);
@@ -774,9 +765,9 @@ static int vine_graph_executor_declare_source(struct vine_graph_executor *e, str
 		return 0;
 	}
 	if (e->journal && !source->stamp) {
-		source->stamp = vine_graph_executor_stamp_source(e, source);
+		source->stamp = vine_graph_stamp_source(source);
 	}
-	if (source->flags & VINE_GRAPH_FILE_URL) {
+	if (source->url) {
 		/* TaskVine finds the X509 proxy of an XRootD input itself (X509_USER_PROXY). */
 		if (strncmp(source->path, "root://", 7) == 0) {
 			source->file = vine_declare_xrootd(e->manager, source->path, NULL, NULL, VINE_CACHE_LEVEL_WORKFLOW, 0);
@@ -786,7 +777,7 @@ static int vine_graph_executor_declare_source(struct vine_graph_executor *e, str
 		return source->file ? 0 : -1;
 	}
 	char *link = NULL;
-	if (!(source->flags & VINE_GRAPH_FILE_OWNED)) {
+	if (!source->own) {
 		/* The file gets a cache name of its own from a link of its own, so late cache updates of a closed executor
 		 * never satisfy the declaration of the next. */
 		link = string_format("%s/input-%" PRIu64, e->directory, source->id);
@@ -813,11 +804,11 @@ static int vine_graph_executor_declare_source(struct vine_graph_executor *e, str
 	return 0;
 }
 
-/* Undeclare and free a source that left the tables, and delete its file when the executor owns it. */
+/* Undeclare and free a source that left the tables, and delete its file when it is one of the run. */
 static void vine_graph_executor_undeclare_source(struct vine_graph_executor *e, struct vine_graph_source *source)
 {
 	struct vine_file *file = source->file;
-	if (file && !(source->flags & (VINE_GRAPH_FILE_URL | VINE_GRAPH_FILE_OWNED))) {
+	if (file && !source->url && !source->own) {
 		unlink(vine_file_source(file)); // the link of its own
 	}
 	/* Declaring a path that the Manager knows already returns its file with one more reference. Whoever undeclares it
@@ -827,7 +818,7 @@ static void vine_graph_executor_undeclare_source(struct vine_graph_executor *e, 
 	} else {
 		vine_file_delete(file);
 	}
-	if (source->flags & VINE_GRAPH_FILE_OWNED) {
+	if (source->own) {
 		unlink(source->path);
 	}
 	free(source->path);
@@ -843,7 +834,7 @@ static void vine_graph_executor_release_source(struct vine_graph_executor *e, st
 	}
 	int unneeded = --source->readers == 0 && !source->held;
 	if (unneeded) {
-		vine_graph_executor_forget_source(e, source);
+		hash_table_remove(e->sources, source->path);
 	}
 	vine_graph_executor_unlock(e);
 	if (unneeded) {
@@ -1238,13 +1229,14 @@ static int vine_graph_executor_mount_outputs(struct vine_graph_executor *e, stru
 /* Mount the inputs of a submission on its node. Return NULL, or an owned message that says which one cannot be
  * mounted. Every file that the submission names is counted as read by the node whatever happens, as the calling thread
  * counted it. */
-static char *vine_graph_executor_mount_inputs(struct vine_graph_executor *e, struct vine_graph_node *node, const struct vine_graph_task *t)
+static char *vine_graph_executor_mount_inputs(struct vine_graph_executor *e, struct vine_graph_node *node, const struct vine_graph_call *call)
 {
+	const struct vine_graph_task *t = &call->task;
 	char *error = NULL;
 	for (int i = 0; i < t->input_count; i++) {
 		const struct vine_graph_input *input = &t->inputs[i];
 		const char *task_path = input->task_path ? input->task_path : "";
-		struct vine_graph_source *source = NULL;
+		struct vine_graph_source *source = call->sources[i];
 		struct vine_graph_node *parent = NULL;
 		struct vine_file *file = NULL;
 		int owned = 0;
@@ -1255,11 +1247,7 @@ static char *vine_graph_executor_mount_inputs(struct vine_graph_executor *e, str
 			if (!parent && !error) {
 				error = string_format("it reads node %" PRIu64 ", which is gone", input->node);
 			}
-		} else if (input->file) {
-			if (vine_graph_executor_lock(e)) {
-				source = itable_lookup(e->sources, input->file);
-				vine_graph_executor_unlock(e);
-			}
+		} else if (source) {
 			/* Nothing is declared without a Manager, and the frontend has its files anyway. */
 			if (e->manager && !error && vine_graph_executor_declare_source(e, source) != 0) {
 				error = string_format("its input %s could not be declared", source->path);
@@ -1455,8 +1443,9 @@ static void vine_graph_executor_finish_step(struct vine_graph_executor *e, struc
 }
 
 /* Link a submitted node, or close an open one, and start it. A node that cannot be linked fails. */
-static void vine_graph_executor_link_submission(struct vine_graph_executor *e, struct vine_graph_node *node, const struct vine_graph_task *t)
+static void vine_graph_executor_link_submission(struct vine_graph_executor *e, struct vine_graph_node *node, const struct vine_graph_call *call)
 {
+	const struct vine_graph_task *t = &call->task;
 	int again = node->state != VINE_GRAPH_NODE_NEW;
 	char *error = NULL;
 	int adopted = 0;
@@ -1483,7 +1472,7 @@ static void vine_graph_executor_link_submission(struct vine_graph_executor *e, s
 		}
 		free(command);
 	}
-	char *unmounted = vine_graph_executor_mount_inputs(e, node, t);
+	char *unmounted = vine_graph_executor_mount_inputs(e, node, call);
 	if (error) {
 		free(unmounted);
 	} else {
@@ -1581,20 +1570,16 @@ static void vine_graph_executor_end_hold(struct vine_graph_executor *e)
 
 /* Install the library of the run, whose files stay declared until the end. It shares its Worker, so each call holds the
  * cores and memory that it requests while it runs, commands run beside it, and an idle instance stays. */
-static void vine_graph_executor_install_library(struct vine_graph_executor *e, const char *function, const struct vine_graph_task *t)
+static void vine_graph_executor_install_library(struct vine_graph_executor *e, const struct vine_graph_call *call)
 {
+	const struct vine_graph_task *t = &call->task;
 	struct vine_task *task = vine_task_create(t->command);
 	int mounted = 1;
 	for (int i = 0; i < t->input_count; i++) {
 		const struct vine_graph_input *input = &t->inputs[i];
 		struct vine_file *file = NULL;
-		if (input->file) {
-			struct vine_graph_source *source = NULL;
-			if (vine_graph_executor_lock(e)) {
-				source = itable_lookup(e->sources, input->file);
-				vine_graph_executor_unlock(e);
-			}
-			file = vine_graph_executor_declare_source(e, source) == 0 ? source->file : NULL;
+		if (call->sources[i]) {
+			file = vine_graph_executor_declare_source(e, call->sources[i]) == 0 ? call->sources[i]->file : NULL;
 		} else {
 			file = vine_declare_buffer(e->manager, input->data, input->length, VINE_CACHE_LEVEL_WORKFLOW, 0);
 		}
@@ -1610,7 +1595,7 @@ static void vine_graph_executor_install_library(struct vine_graph_executor *e, c
 	vine_task_set_function_exec_mode_from_string(task, "fork");
 	vine_task_set_library_pool(task, 1);
 	e->library_name = xxstrdup(t->name);
-	e->function_name = xxstrdup(function);
+	e->function_name = xxstrdup(call->message);
 	vine_manager_install_library(e->manager, task, t->name);
 }
 
@@ -1653,10 +1638,10 @@ static int vine_graph_executor_handle_calls(struct vine_graph_executor *e)
 		}
 		switch (call->type) {
 		case VINE_GRAPH_CALL_LIBRARY:
-			vine_graph_executor_install_library(e, call->message, &call->task);
+			vine_graph_executor_install_library(e, call);
 			break;
 		case VINE_GRAPH_CALL_SUBMIT:
-			vine_graph_executor_link_submission(e, node, &call->task);
+			vine_graph_executor_link_submission(e, node, call);
 			break;
 		case VINE_GRAPH_CALL_CANCEL:
 			vine_graph_executor_cancel_node(e, node);

@@ -39,7 +39,7 @@
  * handler, and never ends the process. The child of a fork shares nothing with the run, so there every call does
  * nothing and returns failure at once.
  *
- * Ids. Nodes and files are numbers that the executor gives, starting from one. Zero means failure. They are valid only
+ * Ids. Nodes are numbers that the executor gives, starting from one. Zero means failure. They are valid only
  * for the executor that gave them, and they are never used again.
  *
  * Nodes. A frontend takes a number with vine_graph_executor_new_node() and then submits what the node runs. A node
@@ -100,9 +100,8 @@
  * The executor knows a node again by its digest, the files and nodes that it reads, and the names of its outputs. The
  * frontend gives the digest with the node (vine_graph_task.digest). It is any string that is the same in every run as
  * long as the node runs the same, and different otherwise. It covers the command, or the code of the function and its
- * arguments, every input that is given as bytes, every file that the frontend wrote for the run, which is owned by the
- * executor or lies in vine_graph_executor_get_directory(), and for a client node all that its step reads besides its
- * inputs. It says where each input is used, as in "the second argument is the third input", but not what the input
+ * arguments, every input that is given as bytes, every file in vine_graph_executor_get_directory(), and for a client
+ * node all that its step reads besides its inputs. It says where each input is used, as in "the second argument is the third input", but not what the input
  * holds, since the executor takes care of that. A local file counts as the same while its path, size, and time of
  * change are, a directory while those of its files are, and a URL while its address is. The name and the profile of a
  * node do not count. Equal nodes, such as ten simulations without a seed, are told apart by the order in which they
@@ -185,14 +184,17 @@ struct vine_graph_profile {
 	int retry;	    /* VINE_GRAPH_RETRY_* bits: which failures of the task itself the retries cover */
 };
 
-/* Something that a node reads: an output of another node, a file, or bytes. Exactly one of node, file, and data is
- * set. */
+/* Something that a node reads: an output of another node, bytes, or a file or directory of the frontend.
+ *
+ * A path that starts with a scheme is a URL of http, https, ftp, file, or root (XRootD), which Workers fetch. Any other
+ * one is local, and a relative one counts from the working directory at the submission. One path is one file for the whole
+ * run, which is sent to a Worker once, so it must neither change nor go while a node may run that reads it. */
 struct vine_graph_input {
 	uint64_t node;	       /* a node submitted before, or 0 */
 	int output;	       /* which of its outputs, counted from 0 */
-	uint64_t file;	       /* an id from vine_graph_executor_add_file(), or 0 */
 	const char *data;      /* bytes that go to the Worker with the task, or NULL */
 	size_t length;	       /* how many */
+	const char *path;      /* a file or URL, or beside a node or data only what vine_graph_name_files() names it after */
 	const char *task_path; /* the name in the sandbox, or NULL to only wait until the node completed */
 };
 
@@ -343,8 +345,8 @@ struct vine_graph_executor *vine_graph_executor_open(struct vine_graph_options *
 /* Return the port to which Workers connect, or 0 without a Manager or once the run ended. */
 int vine_graph_executor_get_port(struct vine_graph_executor *e);
 
-/* Return the directory of an open run where the frontend may put files that tasks read, which goes with the run, or
- * NULL. */
+/* Return the directory of an open run, where the frontend may put files that tasks read, or NULL. It goes with the run,
+ * and a file in it goes before that once it was dropped and no node needs it. */
 const char *vine_graph_executor_get_directory(struct vine_graph_executor *e);
 
 /* Create an executor on a Manager that the caller made and deletes. It keeps copies of outputs in directory, an
@@ -436,25 +438,12 @@ const char *vine_graph_executor_check_setting(const char *name, const char *valu
 /* Nodes */
 /*************************************************************/
 
-/* Flags of a file that the frontend provides. Zero is a local file that tasks read and nobody deletes. */
-#define VINE_GRAPH_FILE_URL 1	/* The path is a URL of http, https, ftp, file, or root (XRootD), which Workers fetch. */
-#define VINE_GRAPH_FILE_OWNED 2 /* The executor deletes the file once nothing needs it. */
-
-/* Return the id of a local file or URL that nodes may read, or zero for no path. A relative path counts from the working
- * directory at the time of this call. The same path with the same flags has the same id. A local file must stay readable
- * while a node may run that reads it, since its loss fails the node. */
-uint64_t vine_graph_executor_add_file(struct vine_graph_executor *e, const char *path, int flags);
-
-/* Let go of a file that no node submitted later reads. It goes once no node that may still run reads it. Return one
- * while some node does, and zero once none does. Adding the path again meanwhile takes the file back. */
-int vine_graph_executor_drop_file(struct vine_graph_executor *e, uint64_t file);
-
 /* Return the id of a new node, or zero. The run hears nothing of it before it is submitted. */
 uint64_t vine_graph_executor_new_node(struct vine_graph_executor *e);
 
 /* Submit a node. It runs once every node that it reads has completed. The whole submission is taken or none of it, and
  * nodes are linked in the order they were submitted. Submitting a node again does nothing, except for a client node.
- * Return zero, or -1 for an unknown node, an input that names no submitted node or file, or when there is no memory.
+ * Return zero, or -1 for an unknown node, an input that names no submitted node, file, or data, or when there is no memory.
  * Everything that turns out later to be wrong with a task fails its node as SUBMIT. */
 int vine_graph_executor_submit(struct vine_graph_executor *e, uint64_t node, const struct vine_graph_task *t);
 
@@ -470,6 +459,10 @@ int vine_graph_executor_cancel(struct vine_graph_executor *e, uint64_t node);
 
 /* Let go of a node: no later call names it. Return zero, or -1 for an unknown node. */
 int vine_graph_executor_drop(struct vine_graph_executor *e, uint64_t node);
+
+/* Let go of a file or URL that no node submitted later reads, which a long run with many of them needs. It goes once no
+ * node that may still run reads it. */
+void vine_graph_executor_drop_file(struct vine_graph_executor *e, const char *path);
 
 /*************************************************************/
 /* Steps of the frontend */
@@ -549,18 +542,14 @@ int vine_graph_data_save(const struct vine_graph_data *saved, const char *path);
 /* Free what a read returned, and empty it. */
 void vine_graph_data_free(struct vine_graph_data *d);
 
-/* A file that a node reads, for which a name in the sandbox is chosen. */
-struct vine_graph_file {
-	const char *path;    /* where it comes from, of which only the last part counts for the name */
-	const char *name;    /* the name that the user gave it, or NULL */
-	char task_path[256]; /* filled with the name to mount it under */
-};
-
-/* Choose the names of all the files that a node reads, which depend on no other node. A file keeps the name that it was
- * given, or else its own, so a tool finds an index next to its data. A name that several files have, that the runtime
- * uses, that the node writes, or that a command would take for an option becomes a numbered one. Return NULL, or the
- * owned end of a message that starts with the node, when a name that was given cannot be used. */
-char *vine_graph_name_files(struct vine_graph_file *files, int count, const char *const *outputs, int output_count);
+/* Choose the names of the files that a node reads, before its command is made from them and the node is submitted, which
+ * depend on no other node. Each input with a path and no task_path gets one. It is the last part of the path, so a tool
+ * finds an index next to its data, or a numbered name when that is missing, when several files have it, when the runtime
+ * uses it or the node writes it, or when a command would take it for an option. A task_path stays, as a name that the user
+ * chose. Return zero, with the memory of the names in text, or -1 when a task_path cannot be used, with the end of a
+ * sentence in text that starts with the node. The caller frees text, the names after the submission. Inputs with names of
+ * the frontend's own, which start with vine-graph-, are added afterwards. */
+int vine_graph_name_files(struct vine_graph_input *inputs, int count, const char *const *outputs, int output_count, char **text);
 
 /* Return the owned command line of a node that runs the command of a user, which is a shell script. Standard output
  * goes to the first output, cut to limit bytes unless that is zero, and a command that succeeds without writing the

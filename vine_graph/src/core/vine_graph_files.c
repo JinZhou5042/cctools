@@ -7,7 +7,7 @@ See the file COPYING for details.
 /* What every frontend needs for files and commands and that needs no executor: the names of the files a node reads, the
  * command line that reports what a user's command did, and a file of the caller's choice for an output. */
 
-#include "vine_graph_executor.h"
+#include "vine_graph_internal.h"
 
 #include "buffer.h"
 #include "copy_stream.h"
@@ -15,7 +15,9 @@ See the file COPYING for details.
 #include "mkdir_recursive.h"
 #include "stringtools.h"
 #include "unlink_recursive.h"
+#include "xxmalloc.h"
 
+#include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -27,11 +29,31 @@ See the file COPYING for details.
 #include <sys/stat.h>
 #include <unistd.h>
 
-/* Return the name of a file without its directory, which is empty for a path that ends with a slash. */
-static const char *vine_graph_base_name(const char *path)
+/* Return whether a path starts with a scheme, as in https://. */
+int vine_graph_path_is_url(const char *path)
 {
-	const char *slash = strrchr(path, '/');
-	return slash ? slash + 1 : path;
+	size_t length = 0;
+	while (isalnum((unsigned char)path[length]) || (length > 0 && strchr("+-.", path[length]) && path[length])) {
+		length++;
+	}
+	return length > 0 && !strncmp(path + length, "://", 3);
+}
+
+/* Return the owned last part of a path, or of a URL without its query, which is empty when that has no name. */
+static char *vine_graph_base_name(const char *path)
+{
+	int url = vine_graph_path_is_url(path);
+	const char *start = url ? strstr(path, "://") + 3 : path;
+	const char *end = start + (url ? strcspn(start, "?#") : strlen(start));
+	while (end > start && end[-1] == '/') {
+		end--;
+	}
+	const char *name = end;
+	while (name > start && name[-1] != '/') {
+		name--;
+	}
+	/* The host of a URL is no name. */
+	return string_format("%.*s", url && name == start ? 0 : (int)(end - name), name);
 }
 
 /* Return whether a name in a sandbox belongs to the library, the Worker, the resource monitor, or the frontend. */
@@ -52,45 +74,63 @@ static int vine_graph_name_clashes(const char *name, const char *const *outputs,
 	return 0;
 }
 
-char *vine_graph_name_files(struct vine_graph_file *files, int count, const char *const *outputs, int output_count)
+int vine_graph_name_files(struct vine_graph_input *inputs, int count, const char *const *outputs, int output_count, char **text)
 {
+	enum { LONGEST = 255 };
 	struct hash_table *uses = hash_table_create(0, 0); // name -> how many files would take it, and whether one was given it
+	char **bases = xxcalloc(count + 1, sizeof(*bases));
+	char(*names)[LONGEST + 1] = xxcalloc(count + 1, sizeof(*names));
 	char *error = NULL;
 	for (int i = 0; i < count && !error; i++) {
-		struct vine_graph_file *f = &files[i];
-		const char *name = f->name ? f->name : vine_graph_base_name(f->path);
-		uintptr_t use = (uintptr_t)hash_table_remove(uses, name);
-		if (f->name && (use & 1)) {
-			error = string_format("reads two files named '%s'", name);
-		} else if (f->name && vine_graph_name_clashes(name, outputs, output_count)) {
-			error = string_format("reads the file %s under the name '%s' of a file it writes", f->path, name);
-		} else if (f->name && (vine_graph_name_reserved(name) || strlen(name) >= sizeof(f->task_path))) {
-			error = string_format("cannot read the file %s under the name '%s', which is reserved or too long", f->path, name);
+		const char *given = inputs[i].task_path;
+		if (!given && !inputs[i].path) {
+			continue;
 		}
-		hash_table_insert(uses, name, (void *)(use + 2 + (f->name ? 1 - (use & 1) : 0)));
+		const char *path = inputs[i].path ? inputs[i].path : "";
+		const char *name = given ? given : (bases[i] = vine_graph_base_name(path));
+		uintptr_t use = (uintptr_t)hash_table_remove(uses, name);
+		if (given && (use & 1)) {
+			error = string_format("reads two files named '%s'", name);
+		} else if (given && vine_graph_name_clashes(name, outputs, output_count)) {
+			error = string_format("reads the file %s under the name '%s' of a file it writes", path, name);
+		} else if (given && (vine_graph_name_reserved(name) || strlen(name) > LONGEST)) {
+			error = string_format("cannot read the file %s under the name '%s', which is reserved or too long", path, name);
+		}
+		hash_table_insert(uses, name, (void *)(use + 2 + (given ? 1 - (use & 1) : 0)));
 	}
 	for (int i = 0; i < count && !error; i++) {
-		struct vine_graph_file *f = &files[i];
-		const char *name = f->name ? f->name : vine_graph_base_name(f->path);
+		const char *name = bases[i];
+		if (!name) {
+			continue;
+		}
+		inputs[i].task_path = names[i];
 		int shared = (uintptr_t)hash_table_lookup(uses, name) > 3;
-		if (f->name || (*name && !shared && *name != '-' && !vine_graph_name_reserved(name) && !vine_graph_name_clashes(name, outputs, output_count) && strlen(name) < sizeof(f->task_path))) {
-			strcpy(f->task_path, name);
+		if (*name && !shared && *name != '-' && !vine_graph_name_reserved(name) && !vine_graph_name_clashes(name, outputs, output_count) && strlen(name) <= LONGEST) {
+			strcpy(names[i], name);
 			continue;
 		}
 		/* The end of a name holds its extension, so the start goes when it is too long, up to a whole character of UTF-8. */
-		int used = snprintf(f->task_path, sizeof(f->task_path), "vine-graph-file-%d-", i + 1);
+		int used = snprintf(names[i], sizeof(names[i]), "vine-graph-file-%d-", i + 1);
 		size_t length = strlen(name);
-		size_t room = sizeof(f->task_path) - 1 - used;
+		size_t room = LONGEST - used;
 		if (length > room) {
 			name += length - room;
 			while ((*name & 0xc0) == 0x80) {
 				name++;
 			}
 		}
-		strcpy(f->task_path + used, name);
+		strcpy(names[i] + used, name);
 	}
+	for (int i = 0; i < count; i++) {
+		free(bases[i]);
+	}
+	free(bases);
 	hash_table_delete(uses);
-	return error;
+	if (error) {
+		free(names);
+	}
+	*text = error ? error : (char *)names;
+	return error ? -1 : 0;
 }
 
 char *vine_graph_command_text(const char *command, const char *const *outputs, int output_count, size_t limit)

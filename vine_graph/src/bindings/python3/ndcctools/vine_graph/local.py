@@ -118,7 +118,7 @@ class _Local(_Runner):
 
     def _after(self, tasks):
         """Return the inputs of a node that waits for tasks."""
-        return [(task._node, 0, 0, None, None) for task in tasks]
+        return [(task._node, 0, None, None, None) for task in tasks]
 
     def _plan_gather(self, task, tasks):
         self._steps[task._node] = _Gather(task._node, tasks)

@@ -21,7 +21,6 @@ See the file COPYING for details.
 
 #include "debug.h"
 #include "macros.h"
-#include "path.h"
 #include "progress_bar.h"
 #include "stringtools.h"
 #include "unlink_recursive.h"
@@ -108,13 +107,41 @@ static size_t vine_graph_string_size(const char *string)
 	return string ? strlen(string) + 1 : 0;
 }
 
-/* Count the files that a task names as read. Called with the lock held. */
-static void vine_graph_executor_hold_sources(struct vine_graph_executor *e, const struct vine_graph_task *t)
+/* Return whether an input is a file or URL of the frontend. */
+static int vine_graph_input_is_file(const struct vine_graph_input *input)
 {
-	for (int i = 0; i < t->input_count; i++) {
-		if (!t->inputs[i].node && t->inputs[i].file) {
-			struct vine_graph_source *source = itable_lookup(e->sources, t->inputs[i].file);
-			source->readers++;
+	return !input->node && !input->data && input->path;
+}
+
+static int vine_graph_path_is_relative(const char *path)
+{
+	return path[0] != '/' && !vine_graph_path_is_url(path);
+}
+
+/* Return the file with an absolute path or URL, which is added when it is new. Called with the lock held. */
+static struct vine_graph_source *vine_graph_executor_get_source(struct vine_graph_executor *e, const char *path)
+{
+	struct vine_graph_source *source = hash_table_lookup(e->sources, path);
+	if (!source) {
+		size_t length = e->work_directory ? strlen(e->work_directory) : 0;
+		source = xxcalloc(1, sizeof(*source));
+		source->id = ++e->last_source_id;
+		source->path = xxstrdup(path);
+		source->url = vine_graph_path_is_url(path);
+		source->own = length > 0 && !strncmp(path, e->work_directory, length) && path[length] == '/';
+		hash_table_insert(e->sources, path, source);
+	}
+	return source;
+}
+
+/* Add the files that the task of a call reads, and count it as their reader. Called with the lock held. */
+static void vine_graph_executor_hold_sources(struct vine_graph_executor *e, struct vine_graph_call *call)
+{
+	for (int i = 0; i < call->task.input_count; i++) {
+		if (vine_graph_input_is_file(&call->task.inputs[i])) {
+			call->sources[i] = vine_graph_executor_get_source(e, call->task.inputs[i].path);
+			call->sources[i]->readers++;
+			call->sources[i]->held = 1;
 		}
 	}
 }
@@ -151,25 +178,37 @@ static int vine_graph_executor_call(struct vine_graph_executor *e, vine_graph_ca
 	return known ? 0 : -1;
 }
 
-/* Copy a task with everything it points to, and a message or NULL, into one allocation. Return NULL when there is no
- * memory. */
+/* Copy a task with everything it points to, and a message or NULL, into one allocation. Paths of files become absolute,
+ * where a relative one counts from the working directory at this moment. Return NULL when there is no memory or no such
+ * directory. */
 static struct vine_graph_call *vine_graph_pack_task(const struct vine_graph_task *t, const char *message)
 {
-	size_t arrays = sizeof(*t->inputs) * t->input_count + 2 * sizeof(char *) * t->output_count;
+	size_t arrays = (sizeof(*t->inputs) + sizeof(struct vine_graph_source *)) * t->input_count + 2 * sizeof(char *) * t->output_count;
+	char *here = NULL;
 	size_t bytes = vine_graph_string_size(t->name) + vine_graph_string_size(t->command) + vine_graph_string_size(message) + vine_graph_string_size(t->digest);
 	for (int i = 0; i < t->input_count; i++) {
-		bytes += vine_graph_string_size(t->inputs[i].task_path) + (t->inputs[i].data ? t->inputs[i].length : 0);
+		const struct vine_graph_input *input = &t->inputs[i];
+		bytes += vine_graph_string_size(input->task_path) + (input->data ? input->length : 0);
+		if (vine_graph_input_is_file(input)) {
+			here = here || !vine_graph_path_is_relative(input->path) ? here : realpath(".", NULL);
+			if (!here && vine_graph_path_is_relative(input->path)) {
+				return NULL;
+			}
+			bytes += vine_graph_string_size(here) + vine_graph_string_size(input->path);
+		}
 	}
 	for (int i = 0; i < t->output_count; i++) {
 		bytes += vine_graph_string_size(t->outputs[i]) + vine_graph_string_size(t->adopt ? t->adopt[i] : NULL);
 	}
 	struct vine_graph_call *call = calloc(1, sizeof(*call) + arrays + bytes);
 	if (!call) {
+		free(here);
 		return NULL;
 	}
 	call->task = *t;
 	struct vine_graph_input *inputs = (struct vine_graph_input *)(call + 1);
-	const char **outputs = (const char **)(inputs + t->input_count);
+	call->sources = (struct vine_graph_source **)(inputs + t->input_count);
+	const char **outputs = (const char **)(call->sources + t->input_count);
 	const char **adopt = outputs + t->output_count;
 	char *space = (char *)(adopt + t->output_count);
 	call->message = vine_graph_pack(&space, message, vine_graph_string_size(message));
@@ -180,7 +219,13 @@ static struct vine_graph_call *vine_graph_pack_task(const struct vine_graph_task
 		inputs[i] = t->inputs[i];
 		inputs[i].task_path = vine_graph_pack(&space, t->inputs[i].task_path, vine_graph_string_size(t->inputs[i].task_path));
 		inputs[i].data = vine_graph_pack(&space, t->inputs[i].data, t->inputs[i].data ? t->inputs[i].length : 0);
+		inputs[i].path = NULL;
+		if (vine_graph_input_is_file(&t->inputs[i])) {
+			inputs[i].path = space;
+			space += sprintf(space, "%s%s%s", vine_graph_path_is_relative(t->inputs[i].path) ? here : "", vine_graph_path_is_relative(t->inputs[i].path) ? "/" : "", t->inputs[i].path) + 1;
+		}
 	}
+	free(here);
 	for (int i = 0; i < t->output_count; i++) {
 		outputs[i] = vine_graph_pack(&space, t->outputs[i], vine_graph_string_size(t->outputs[i]));
 		adopt[i] = t->adopt ? vine_graph_pack(&space, t->adopt[i], vine_graph_string_size(t->adopt[i])) : NULL;
@@ -430,8 +475,8 @@ uint64_t vine_graph_executor_new_node(struct vine_graph_executor *e)
 	return node_id;
 }
 
-/* Return zero when a submission can be accepted: its node is new or a client node, its parents are submitted, and its
- * files are known. Called with the lock held. */
+/* Return zero when a submission can be accepted: its node is new or a client node, its parents are submitted, and every
+ * input names something. Called with the lock held. */
 static int vine_graph_executor_check_submission(struct vine_graph_executor *e, const struct vine_graph_node *node, const struct vine_graph_task *t)
 {
 	if (!node) {
@@ -447,7 +492,7 @@ static int vine_graph_executor_check_submission(struct vine_graph_executor *e, c
 			if (input->task_path && (input->output < 0 || input->output >= parent->output_count)) {
 				return -1;
 			}
-		} else if (input->file ? !itable_lookup(e->sources, input->file) : !input->data) {
+		} else if (!input->data && !input->path) {
 			return -1;
 		}
 	}
@@ -505,7 +550,7 @@ int vine_graph_executor_submit(struct vine_graph_executor *e, uint64_t node_id, 
 	int known = node && node->submitted && !node->closing;
 	int result = known ? 0 : vine_graph_executor_check_submission(e, node, t);
 	if (!known && result == 0) {
-		vine_graph_executor_hold_sources(e, t);
+		vine_graph_executor_hold_sources(e, call);
 		if (!node->submitted) {
 			node->name = name;
 			node->own = own;
@@ -941,69 +986,25 @@ int vine_graph_executor_end_step(struct vine_graph_executor *e, uint64_t node_id
 	return vine_graph_executor_call(e, VINE_GRAPH_CALL_END, node_id, failure, exit_code, message);
 }
 
-uint64_t vine_graph_executor_add_file(struct vine_graph_executor *e, const char *path, int flags)
+void vine_graph_executor_drop_file(struct vine_graph_executor *e, const char *path)
 {
-	if (!path) {
-		return 0;
+	char *here = path && vine_graph_path_is_relative(path) ? realpath(".", NULL) : NULL;
+	if (!path || (!here && vine_graph_path_is_relative(path))) {
+		return;
 	}
-	/* A relative path counts from the directory of the caller at this moment. */
-	char *directory = (flags & VINE_GRAPH_FILE_URL) || path[0] == '/' ? NULL : path_getcwd();
-	char *full = directory ? string_format("%s/%s", directory, path) : xxstrdup(path);
-	free(directory);
-	char *key = string_format("%d:%s", flags, full);
-	struct vine_graph_source *made = calloc(1, sizeof(*made));
-	if (!made || !vine_graph_executor_enter(e)) {
-		free(made);
-		free(full);
-		free(key);
-		return 0;
-	}
-	struct vine_graph_source *source = hash_table_lookup(e->source_ids, key);
-	if (!source) {
-		source = made;
-		made = NULL;
-		source->id = ++e->last_source_id;
-		source->path = full;
-		full = NULL;
-		source->flags = flags;
-		itable_insert(e->sources, source->id, source);
-		hash_table_insert(e->source_ids, key, source);
-	}
-	source->held = 1;
-	uint64_t id = source->id;
-	vine_graph_executor_unlock(e);
-	free(made);
-	free(full);
-	free(key);
-	return id;
-}
-
-/* Take a source that nobody needs out of the tables. Called with the lock held. */
-void vine_graph_executor_forget_source(struct vine_graph_executor *e, struct vine_graph_source *source)
-{
-	char *key = string_format("%d:%s", source->flags, source->path);
-	hash_table_remove(e->source_ids, key);
-	itable_remove(e->sources, source->id);
-	free(key);
-}
-
-int vine_graph_executor_drop_file(struct vine_graph_executor *e, uint64_t file_id)
-{
-	if (!vine_graph_executor_enter(e)) {
-		return 0;
-	}
-	struct vine_graph_source *source = itable_lookup(e->sources, file_id);
-	int read = source && source->readers > 0;
-	if (source) {
+	char *full = here ? string_format("%s/%s", here, path) : xxstrdup(path);
+	if (vine_graph_executor_enter(e)) {
+		struct vine_graph_source *source = vine_graph_executor_get_source(e, full);
 		source->held = 0;
-		if (!read) {
-			vine_graph_executor_forget_source(e, source);
+		if (source->readers == 0) {
+			hash_table_remove(e->sources, full);
 			source->next = e->unneeded;
 			e->unneeded = source;
 		}
+		vine_graph_executor_unlock(e);
 	}
-	vine_graph_executor_unlock(e);
-	return read;
+	free(full);
+	free(here);
 }
 
 int vine_graph_executor_set_library(struct vine_graph_executor *e, const char *function, const struct vine_graph_task *library)
@@ -1019,11 +1020,11 @@ int vine_graph_executor_set_library(struct vine_graph_executor *e, const char *f
 	int known = e->manager && !e->library_taken;
 	for (int i = 0; known && i < library->input_count; i++) {
 		const struct vine_graph_input *input = &library->inputs[i];
-		known = !input->node && input->task_path && (input->file ? itable_lookup(e->sources, input->file) != NULL : input->data != NULL);
+		known = !input->node && input->task_path && (input->data || input->path);
 	}
 	if (known) {
 		e->library_taken = 1;
-		vine_graph_executor_hold_sources(e, library);
+		vine_graph_executor_hold_sources(e, call);
 		call->type = VINE_GRAPH_CALL_LIBRARY;
 		vine_graph_executor_append(e, call);
 		call = NULL;

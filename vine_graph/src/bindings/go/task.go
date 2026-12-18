@@ -17,7 +17,6 @@ import (
 	"fmt"
 	"iter"
 	"os"
-	"path/filepath"
 	"runtime"
 	"slices"
 	"strings"
@@ -51,117 +50,118 @@ type File string
 // Out is an argument of a command and names a file that the command writes besides its standard output.
 type Out string
 
-// input is something that a task reads, an output, a file, or bytes. A function learns Name and Value.
-type input struct {
-	Name   string // in the directory of the task
-	Value  bool   // whether the argument is the value in the file and not its path
-	task   *Task
-	output int
-	path   string
-	data   []byte
-}
-
 // source is an argument that a task reads from a file.
-type source interface{ input() *input }
-
-func (t *Task) input() *input { return &input{Value: true, task: t, path: t.outputs[0]} }
-func (o *Output) input() *input {
-	return &input{task: o.task, output: o.index, path: o.task.outputs[o.index]}
+type source interface {
+	// input says what the file is. The path gives it a name.
+	input() (from *Output, path string)
 }
-func (f File) input() *input { return &input{path: string(f)} }
 
-// String returns the name as a word of the shell.
-func (in *input) String() string { return quote(in.Name) }
+func (t *Task) input() (*Output, string)   { return &t.Output, t.outputs[0] }
+func (o *Output) input() (*Output, string) { return o, o.task.outputs[o.index] }
+func (f File) input() (*Output, string)    { return nil, string(f) }
+
+// inputs is what a task reads, as C takes it. What it points to is pinned until the submission.
+type inputs struct {
+	runtime.Pinner
+	list  []C.struct_vine_graph_input
+	from  []*Output
+	names *C.char
+}
+
+func (in *inputs) add(s source) {
+	from, path := s.input()
+	read := C.struct_vine_graph_input{path: text(&in.Pinner, path)}
+	if from != nil {
+		read.node, read.output = from.task.node, C.int(from.index)
+	}
+	in.list, in.from = append(in.list, read), append(in.from, from)
+}
+
+// name chooses the names of the files, which are neither those of the outputs nor equal.
+func (in *inputs) name(outputs []string) {
+	C.vine_graph_name_files(pin(&in.Pinner, in.list), C.int(len(in.list)), texts(&in.Pinner, outputs), C.int(len(outputs)), &in.names)
+}
+
+func (in *inputs) nameOf(i int) string { return C.GoString(in.list[i].task_path) }
+
+func (in *inputs) free() {
+	C.free(unsafe.Pointer(in.names))
+	in.Unpin()
+}
 
 func quote(s string) string { return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'" }
 
 // Call submits a call of a function that was given to Main. The arguments travel as JSON. A Task anywhere in them stands
 // for its value, and a File or an Output for the path of a copy of that file.
 func (ex *Executor) Call(function any, args ...any) *Task {
-	var inputs []*input
-	name := nameOf(function)
+	var in inputs
+	defer in.free()
+	c := call{Function: nameOf(function)}
 	mark := func(to *jsontext.Encoder, s source) error {
-		inputs = append(inputs, s.input())
-		return to.WriteValue(jsontext.Value(fmt.Sprintf(inputMark, len(inputs)-1)))
+		in.add(s)
+		_, isTask := s.(*Task)
+		c.Inputs = append(c.Inputs, input{Value: isTask})
+		return to.WriteValue(jsontext.Value(fmt.Sprintf(inputMark, len(in.list)-1)))
 	}
-	values, err := json.Marshal(args, json.WithMarshalers(json.MarshalToFunc(mark)))
-	if _, known := functions[name]; !known {
+	var err error
+	c.Args, err = json.Marshal(args, json.WithMarshalers(json.MarshalToFunc(mark)))
+	if _, known := functions[c.Function]; !known {
 		err = errors.New("the function was not given to vg.Main")
 	}
-	nameInputs(inputs, nil)
-	spec, _ := json.Marshal(call{name, values, inputs})
+	in.name(nil)
+	for i := range c.Inputs {
+		c.Inputs[i].Name = in.nameOf(i)
+	}
+	spec, _ := json.Marshal(c)
 	program, _ := os.Executable()
-	inputs = append(inputs, &input{Name: programFile, path: program}, &input{Name: callFile, data: spec})
-	return ex.submit(name, workerCommand, C.VINE_GRAPH_TASK_RUNNER, inputs, []string{resultFile}, err)
+	in.list = append(in.list,
+		C.struct_vine_graph_input{path: text(&in.Pinner, program), task_path: text(&in.Pinner, programFile)},
+		C.struct_vine_graph_input{data: text(&in.Pinner, string(spec)), length: C.size_t(len(spec)), task_path: text(&in.Pinner, callFile)})
+	return ex.submit(c.Function, workerCommand, C.VINE_GRAPH_TASK_RUNNER, &in, []string{resultFile}, err)
 }
 
 // Command submits a shell command, formatted as by fmt.Sprintf. A Task, an Output, and a File become the path of a copy
 // of that file, an Out becomes its name, and strings are quoted.
 func (ex *Executor) Command(format string, args ...any) *Task {
-	var inputs []*input
+	var in inputs
+	defer in.free()
 	outputs, words := []string{"stdout"}, slices.Clone(args)
 	for i, arg := range args {
 		switch a := arg.(type) {
 		case source:
-			in := a.input()
-			inputs, words[i] = append(inputs, in), in
+			in.add(a)
 		case Out:
 			outputs, words[i] = append(outputs, string(a)), quote(string(a))
 		case string:
 			words[i] = quote(a)
 		}
 	}
-	nameInputs(inputs, outputs)
-	var p runtime.Pinner
-	defer p.Unpin()
+	in.name(outputs)
+	read := 0
+	for i, arg := range args {
+		if _, ok := arg.(source); ok {
+			words[i] = quote(in.nameOf(read))
+			read++
+		}
+	}
 	command := fmt.Sprintf(format, words...)
-	script := C.vine_graph_command_text(text(&p, command), texts(&p, outputs), C.int(len(outputs)), 0)
+	script := C.vine_graph_command_text(text(&in.Pinner, command), texts(&in.Pinner, outputs), C.int(len(outputs)), 0)
 	defer C.free(unsafe.Pointer(script))
-	return ex.submit(command, C.GoString(script), 0, inputs, outputs, nil)
-}
-
-// nameInputs chooses a name for each input that is neither that of another nor taken.
-func nameInputs(inputs []*input, taken []string) {
-	var p runtime.Pinner
-	defer p.Unpin()
-	files := make([]C.struct_vine_graph_file, len(inputs))
-	for i, in := range inputs {
-		files[i].path = text(&p, in.path)
-	}
-	C.vine_graph_name_files(pin(&p, files), C.int(len(files)), texts(&p, taken), C.int(len(taken)))
-	for i, in := range inputs {
-		in.Name = C.GoString(&files[i].task_path[0])
-	}
+	return ex.submit(command, C.GoString(script), 0, &in, outputs, nil)
 }
 
 // submit hands a task to C, which fails it when err says that it could not be prepared.
-func (ex *Executor) submit(name, command string, flags C.int, inputs []*input, outputs []string, err error) *Task {
+func (ex *Executor) submit(name, command string, flags C.int, in *inputs, outputs []string, err error) *Task {
 	r, s := ex.run, ex.settings
 	t := &Task{ex: ex, node: C.vine_graph_executor_new_node(r.e), outputs: outputs}
 	t.Output = Output{task: t}
 	node := t.node
 	runtime.AddCleanup(t, func(r *run) { C.vine_graph_executor_drop(r.e, node) }, r)
 
-	var p runtime.Pinner
-	defer p.Unpin()
-	reads := make([]C.struct_vine_graph_input, len(inputs))
-	for i, in := range inputs {
-		reads[i].task_path = text(&p, in.Name)
-		switch {
-		case in.task != nil:
-			reads[i].node, reads[i].output = in.task.node, C.int(in.output)
-			if in.task.ex.run != r {
-				err = errors.New("it reads a task of another Executor")
-			}
-		case in.data != nil:
-			reads[i].data, reads[i].length = (*C.char)(unsafe.Pointer(pin(&p, in.data))), C.size_t(len(in.data))
-		default:
-			path, kind := in.path, C.int(C.VINE_GRAPH_FILE_URL)
-			if !strings.Contains(path, "://") {
-				path, _ = filepath.Abs(path)
-				kind = 0
-			}
-			reads[i].file = C.vine_graph_executor_add_file(r.e, text(&p, path), kind)
+	p := &in.Pinner
+	for _, from := range in.from {
+		if from != nil && from.task.ex.run != r {
+			err = errors.New("it reads a task of another Executor")
 		}
 	}
 	if s.Name != "" {
@@ -170,16 +170,16 @@ func (ex *Executor) submit(name, command string, flags C.int, inputs []*input, o
 	if s.Keep {
 		flags |= C.VINE_GRAPH_TASK_WANTED
 	}
-	task := C.struct_vine_graph_task{name: text(&p, name), command: text(&p, command), flags: flags,
-		output_count: C.int(len(outputs)), outputs: texts(&p, outputs), input_count: C.int(len(reads)), inputs: pin(&p, reads)}
+	task := C.struct_vine_graph_task{name: text(p, name), command: text(p, command), flags: flags,
+		output_count: C.int(len(outputs)), outputs: texts(p, outputs), input_count: C.int(len(in.list)), inputs: pin(p, in.list)}
 	task.profile = C.struct_vine_graph_profile{cores: C.int(s.Cores), memory: C.int64_t(s.Memory), gpus: C.int(s.GPUs),
 		time_limit: C.int64_t((s.TimeLimit + time.Second - 1) / time.Second), retries: C.int(s.Retries),
 		retry: C.VINE_GRAPH_RETRY_TIMEOUT | C.VINE_GRAPH_RETRY_RESOURCES | C.VINE_GRAPH_RETRY_COMMAND}
 	if err != nil {
-		task.error, task.input_count = text(&p, err.Error()), 0
+		task.error, task.input_count = text(p, err.Error()), 0
 	}
 	C.vine_graph_executor_submit(r.e, t.node, &task)
-	runtime.KeepAlive(inputs)
+	runtime.KeepAlive(in)
 	return t
 }
 
