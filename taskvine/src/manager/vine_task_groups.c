@@ -28,7 +28,8 @@ static int vine_task_groups_create_group(struct vine_manager *q, struct vine_tas
 // locate the group with the task which outputs the desired file, and add the new task
 static int vine_task_groups_add_to_group(struct vine_manager *q, struct vine_task *t, struct vine_mount *m)
 {
-	int id = m->file->recovery_task->group_id;
+	/* Without a recovery task, the group is not known and the task is scheduled alone. */
+	int id = m->file->recovery_task ? m->file->recovery_task->group_id : 0;
 
 	if (id) {
 		struct list *group = itable_lookup(q->task_group_table, id);

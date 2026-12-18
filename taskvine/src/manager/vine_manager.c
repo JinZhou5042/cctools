@@ -3504,13 +3504,18 @@ static void vine_manager_create_recovery_tasks(struct vine_manager *q, struct vi
 	LIST_ITERATE(t->output_mounts, m)
 	{
 		if (m->file->type == VINE_TEMP) {
+			m->file->original_producer_task_id = t->task_id;
+
+			if (!q->recovery_tasks_enabled) {
+				continue;
+			}
+
 			if (!recovery_task) {
 				recovery_task = vine_task_copy(t);
 				recovery_task->type = VINE_TASK_TYPE_RECOVERY;
 			}
 
 			m->file->recovery_task = vine_task_addref(recovery_task);
-			m->file->original_producer_task_id = t->task_id;
 		}
 	}
 
@@ -3609,6 +3614,30 @@ static int vine_manager_check_inputs_available(struct vine_manager *q, struct vi
 }
 
 /*
+Determine whether this task needs a temp file that was created and then lost, and has no recovery task.
+While the task that wrote the file is in the manager, it may still run again, so the file is not lost yet.
+*/
+
+static int vine_manager_check_inputs_lost(struct vine_manager *q, struct vine_task *t)
+{
+	struct vine_mount *m;
+
+	LIST_ITERATE(t->input_mounts, m)
+	{
+		struct vine_file *f = m->file;
+		if (f->type != VINE_TEMP || f->state != VINE_FILE_STATE_AVAILABLE || f->recovery_task || !f->original_producer_task_id) {
+			continue;
+		}
+		if (!vine_temp_exists_somewhere(q, f) && !itable_lookup(q->tasks, f->original_producer_task_id)) {
+			debug(D_VINE, "task %d needs temp file %s, which was lost", t->task_id, f->cached_name);
+			return 1;
+		}
+	}
+
+	return 0;
+}
+
+/*
 Determine whether there is a suitable library task for a function call task.
 */
 
@@ -3689,6 +3718,12 @@ static int send_one_task_with_cr(struct vine_manager *q, struct skip_list_cursor
 		}
 
 		if (!consider_task(q, t)) {
+			if (vine_manager_check_inputs_lost(q, t)) {
+				skip_list_remove_here(cur);
+				vine_task_set_result(t, VINE_RESULT_INPUT_MISSING);
+				change_task_state(q, t, VINE_TASK_RETRIEVED);
+				task_unready = 1;
+			}
 			continue;
 		}
 
@@ -4268,6 +4303,8 @@ struct vine_manager *vine_ssl_create(int port, const char *key, const char *cert
 	// peer transfers enabled by default
 	q->peer_transfers_enabled = 1;
 
+	q->recovery_tasks_enabled = 1;
+
 	q->task_groups_enabled = 0;
 
 	q->load_from_shared_fs_enabled = 0;
@@ -4378,6 +4415,20 @@ int vine_disable_peer_transfers(struct vine_manager *q)
 	debug(D_VINE, "Peer Transfers disabled");
 	fprintf(stderr, "warning: Peer Transfers disabled. Temporary files will be returned to the manager upon creation.");
 	q->peer_transfers_enabled = 0;
+	return 1;
+}
+
+int vine_enable_recovery_tasks(struct vine_manager *q)
+{
+	debug(D_VINE, "Recovery tasks enabled");
+	q->recovery_tasks_enabled = 1;
+	return 1;
+}
+
+int vine_disable_recovery_tasks(struct vine_manager *q)
+{
+	debug(D_VINE, "Recovery tasks disabled");
+	q->recovery_tasks_enabled = 0;
 	return 1;
 }
 
@@ -4944,7 +4995,7 @@ int vine_submit(struct vine_manager *q, struct vine_task *t)
 		struct vine_mount *m;
 		LIST_ITERATE(t->output_mounts, m)
 		{
-			if (m->file->recovery_task) {
+			if (m->file->original_producer_task_id) {
 				notice(D_VINE, "vine_submit: temp file %s was already written by task %d, call vine_temp_reset before another task writes it", m->file->cached_name, m->file->original_producer_task_id);
 				return 0;
 			}
