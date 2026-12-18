@@ -109,6 +109,7 @@ struct vine_graph_copy {
 	struct vine_file *source; // a reference to the output
 	struct vine_file *target; // the declared local file
 	char *path;		  // owned path of the target
+	int failures;		  // copy tasks of this output that failed before this one
 };
 
 /* One run of a graph on a Manager. */
@@ -2237,11 +2238,12 @@ static void vine_graph_executor_handle_node_task(struct vine_graph_executor *e, 
 	vine_graph_executor_handle_success(e, node, task, node->completed);
 }
 
-/* Submit a task that copies an output that the vault cannot take to a local file. */
-static void vine_graph_executor_start_copy(struct vine_graph_executor *e, struct vine_file *file)
+/* Submit a task that copies an output that the vault cannot take to a local file, after failures earlier ones failed. */
+static void vine_graph_executor_start_copy(struct vine_graph_executor *e, struct vine_file *file, int failures)
 {
 	struct vine_graph_copy *copy = xxcalloc(1, sizeof(*copy));
 	copy->source = vine_file_addref(file);
+	copy->failures = failures;
 	copy->path = string_format("%s/copy-%" PRIu64, e->directory, e->next_copy++);
 	copy->target = vine_declare_file(e->manager, copy->path, VINE_CACHE_LEVEL_TASK, 0);
 	struct vine_task *task = vine_task_create("cp -aH source target");
@@ -2252,10 +2254,12 @@ static void vine_graph_executor_start_copy(struct vine_graph_executor *e, struct
 	itable_insert(e->copy_tasks, (uint64_t)vine_submit(e->manager, task), copy);
 }
 
-/* Take the copy that a task made, if the frontend still waits for it. */
+/* Take the copy that a task made, if the frontend still waits for it. A copy that failed is tried again up to max_retries
+ * times. */
 static void vine_graph_executor_handle_copy(struct vine_graph_executor *e, struct vine_graph_copy *copy, struct vine_task *task)
 {
-	int success = vine_task_get_result(task) == VINE_RESULT_SUCCESS && vine_task_get_exit_code(task) == 0;
+	/* The Manager reports success even if it could not write the target, and then the target is not available. */
+	int success = vine_task_get_result(task) == VINE_RESULT_SUCCESS && vine_task_get_exit_code(task) == 0 && copy->target->state == VINE_FILE_STATE_AVAILABLE;
 	if (success && set_remove(e->fetch_pending, copy->source)) {
 		itable_insert(e->copies, (uint64_t)(uintptr_t)copy->source, xxstrdup(copy->path));
 		vine_graph_executor_report_fetched(e, copy->source);
@@ -2264,6 +2268,8 @@ static void vine_graph_executor_handle_copy(struct vine_graph_executor *e, struc
 		if (!vine_temp_exists_somewhere(e->manager, copy->source)) {
 			/* It was lost meanwhile. The next try runs its producer again. */
 			vine_graph_executor_fetch_ready(e, copy->source);
+		} else if (copy->failures < e->max_retries && set_lookup(e->fetch_pending, copy->source)) {
+			vine_graph_executor_start_copy(e, copy->source, copy->failures + 1);
 		} else if (set_remove(e->fetch_pending, copy->source)) {
 			list_push_tail(e->fetch_failed, (void *)(uintptr_t)vine_graph_find_output(e->graph, copy->source)->file_id);
 		}
@@ -2413,10 +2419,29 @@ int vine_graph_executor_unpin_file(struct vine_graph_executor *e, uint64_t file_
 	return 0;
 }
 
-/* Return non-zero when the program can read an output at the Manager. */
+/* Return non-zero when the program can read an output at the Manager. A copy that vanished from disk is forgotten. */
 static int vine_graph_executor_has_copy(struct vine_graph_executor *e, struct vine_file *file)
 {
-	return vine_graph_vault_contains(e->vault, file) || itable_lookup(e->copies, (uint64_t)(uintptr_t)file);
+	char *copy = itable_lookup(e->copies, (uint64_t)(uintptr_t)file);
+	if (copy) {
+		if (access(copy, F_OK) == 0) {
+			return 1;
+		}
+		free(itable_remove(e->copies, (uint64_t)(uintptr_t)file));
+	}
+	if (!vine_graph_vault_contains(e->vault, file)) {
+		return 0;
+	}
+	const char *path = vine_graph_vault_path(e->vault, file);
+	if (!path || access(path, F_OK) == 0) {
+		return 1;
+	}
+	debug(D_VINE, "the vault lost its copy of %s", vine_file_cached_name(file));
+	struct vine_graph_mount *mount = vine_graph_find_output(e->graph, file);
+	vine_graph_vault_remove(e->vault, file);
+	vine_graph_executor_uncount_local(mount);
+	vine_graph_executor_recount(e, mount->node);
+	return 0;
 }
 
 int vine_graph_executor_fetch_file(struct vine_graph_executor *e, uint64_t file_id)
@@ -2465,7 +2490,7 @@ static vine_graph_fetch_result_t vine_graph_executor_fetch_one(struct vine_graph
 		return VINE_GRAPH_FETCH_DONE;
 	}
 	if (vine_graph_find_output(e->graph, file)->unsendable && vine_temp_exists_somewhere(e->manager, file)) {
-		vine_graph_executor_start_copy(e, file);
+		vine_graph_executor_start_copy(e, file, 0);
 		return VINE_GRAPH_FETCH_DONE;
 	}
 	vine_graph_vault_answer_t result = vine_graph_vault_request(e->vault, file, 1);

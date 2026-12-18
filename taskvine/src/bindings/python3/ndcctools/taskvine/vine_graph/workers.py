@@ -1207,14 +1207,14 @@ class _Workers(_Runner):
         if status != 0:
             raise RuntimeError(message)
 
-    def _hold(self, held):
+    def _hold(self, held, pin=True):
         """Pin the data of a data key for reading and fetch it: a record for its result, or (record, sandbox path) for a
-        file it writes. The pin lasts while the record does."""
+        file it writes. The pin lasts while the record does. Data that is pinned already is only fetched again."""
         if type(held) is _Record:
             record = held
             file = record.result
             key = record.number
-            record.pin += 1
+            record.pin += pin
         else:
             record, path = held
             key = (record.number, path)
@@ -1224,7 +1224,7 @@ class _Workers(_Runner):
             with self._lock:
                 self._unsendable.discard(key)
         executor = self._executor
-        if _capi.vine_graph_executor_pin_file(executor, file) != 0:
+        if pin and _capi.vine_graph_executor_pin_file(executor, file) != 0:
             raise RuntimeError("failed to pin a result")
         if _capi.vine_graph_executor_fetch_file(executor, file) != 0:
             raise RuntimeError("failed to fetch a result")
@@ -1556,14 +1556,33 @@ class _Workers(_Runner):
         raise TaskError(f"task {record.label} completed, but its Worker cannot send its {output}, which is or holds a "
                         f"file that the Worker cannot read, a dangling link, or a FIFO, socket, or device", None, None, "result")
 
+    def _read(self, record, path, read, timeout=None):
+        """Return read(fetched) of a held output, and fetch it again if its copy at the Manager is gone, as after a task
+        wrote it again or after the disk lost it."""
+        deadline = None if timeout is None else time.monotonic() + timeout
+        key = record.number if path is None else (record.number, path)
+        while True:
+            fetched = self.fetched(record, path, None if deadline is None else max(deadline - time.monotonic(), 0))
+            try:
+                return read(fetched)
+            except Exception:
+                if isinstance(fetched, bytes) or os.path.exists(fetched):
+                    raise
+            with self._lock:
+                known = self._paths.get(key) == fetched
+                if known:
+                    del self._paths[key]
+            if known:
+                self._enqueue(functools.partial(self._hold, record if path is None else (record, path), False))
+
     def result(self, record, timeout=None):
         """Return the result of a completed task, fetched to the Manager once."""
-        return _load_result(record, self.fetched(record, None, timeout))
+        return self._read(record, None, functools.partial(_load_result, record), timeout)
 
     def file_bytes(self, record, path, limit):
         """Return the bytes of a file that a completed task wrote, or raise ValueError above limit bytes."""
-        fetched = self.fetched(record, path)
-        data = fetched if isinstance(fetched, bytes) else _read_file(fetched, path, limit)
+        data = self._read(record, path, lambda fetched: fetched if isinstance(fetched, bytes) else
+                          _read_file(fetched, path, limit))
         if len(data) > limit:
             raise ValueError(_too_large(path, limit))
         return data
@@ -1573,21 +1592,24 @@ class _Workers(_Runner):
         # The number of the record tells the file apart from those of the other tasks that the Executor runs.
         identity = ("fetched", record.number, path)
         local = os.path.join(self._output_directory(), self._file_task_path(identity, os.path.basename(path)))
-        if not os.path.exists(local):
-            fetched = self.fetched(record, path)
+
+        def take(fetched):
             if isinstance(fetched, bytes):
                 _place(fetched, local)
             elif os.path.isdir(fetched):
                 shutil.copytree(fetched, local, symlinks=True, copy_function=_link_or_copy)
             else:
                 _link_or_copy(fetched, local)
+
+        if not os.path.exists(local):
+            self._read(record, path, take)
         local = os.path.abspath(local)
         self._keep_paths.add(local)
         return local
 
     def save_file(self, record, path, destination):
         """Put a file that a completed task wrote at destination, a local path."""
-        _place(self.fetched(record, path), destination)
+        self._read(record, path, lambda fetched: _place(fetched, destination))
 
     def capacity(self):
         """Return (Workers, cores, MB of memory, GPUs) connected, which the background thread reads about once a
