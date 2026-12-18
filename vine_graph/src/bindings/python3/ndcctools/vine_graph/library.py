@@ -48,8 +48,6 @@ from pathlib import Path
 
 import cloudpickle
 
-from ndcctools.taskvine import utils as library_utils
-
 from .task import (
     COMMAND_RESULT_LIMIT, URL, File, Shared, _Attribute, _EachRef, _NoSuchItem, _Ref, _Symbol, replace_symbols,
 )
@@ -160,7 +158,9 @@ def _start_learning():
     """Let this library process learn objects from its tasks, when its runtime passes notes. The budget is a 32nd of
     the host's memory, at most 1 GB of files, because objects take more memory than their files."""
     global _learn_directory, _learn_budget
-    install = getattr(library_utils, "set_library_note_handler", None)
+    # Imported here and in _load_file(), because it loads the whole TaskVine Python API, which the program may not need.
+    from ndcctools.taskvine import utils
+    install = getattr(utils, "set_library_note_handler", None)
     if install is None:
         return
     try:
@@ -208,7 +208,9 @@ def _load_file(path, kind, loader):
             pass
         except OSError:
             return value
-        library_utils.note_library(name)
+        # The library process imported it already (_start_learning()).
+        from ndcctools.taskvine import utils
+        utils.note_library(name)
     return value
 
 
