@@ -82,11 +82,11 @@ int vine_graph_name_files(struct vine_graph_input *inputs, int count, const char
 	char(*names)[LONGEST + 1] = xxcalloc(count + 1, sizeof(*names));
 	char *error = NULL;
 	for (int i = 0; i < count && !error; i++) {
-		const char *given = inputs[i].task_path;
-		if (!given && !inputs[i].path) {
+		const char *given = vine_graph_given(inputs[i].task_path);
+		const char *path = inputs[i].path ? inputs[i].path : "";
+		if (!given && !*path) {
 			continue;
 		}
-		const char *path = inputs[i].path ? inputs[i].path : "";
 		const char *name = given ? given : (bases[i] = vine_graph_base_name(path));
 		uintptr_t use = (uintptr_t)hash_table_remove(uses, name);
 		if (given && (use & 1)) {
@@ -238,6 +238,25 @@ static int vine_graph_write_file(const struct vine_graph_data *d, const char *pa
 		error = errno;
 	}
 	return error;
+}
+
+/* Take the file that a read brought into memory. A directory, and a file that cannot be read, stays a path. */
+void vine_graph_data_load(struct vine_graph_data *d)
+{
+	struct stat info;
+	char *bytes = NULL;
+	size_t length = 0;
+	if (!d->path || stat(d->path, &info) != 0 || !S_ISREG(info.st_mode)) {
+		return;
+	}
+	if (copy_file_to_buffer(d->path, &bytes, &length) != info.st_size) {
+		free(bytes);
+		return;
+	}
+	vine_graph_data_free(d);
+	d->bytes = bytes;
+	d->length = length;
+	d->executable = (info.st_mode & 0100) != 0;
 }
 
 int vine_graph_data_save(const struct vine_graph_data *saved, const char *path)

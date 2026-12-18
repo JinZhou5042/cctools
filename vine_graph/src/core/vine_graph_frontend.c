@@ -105,13 +105,18 @@ static char *vine_graph_pack(char **space, const char *bytes, size_t length)
 
 static size_t vine_graph_string_size(const char *string)
 {
-	return string ? strlen(string) + 1 : 0;
+	return vine_graph_given(string) ? strlen(string) + 1 : 0;
+}
+
+static char *vine_graph_pack_string(char **space, const char *string)
+{
+	return vine_graph_pack(space, vine_graph_given(string), vine_graph_string_size(string));
 }
 
 /* Return whether an input is a file or URL of the frontend. */
 static int vine_graph_input_is_file(const struct vine_graph_input *input)
 {
-	return !input->node && !input->data && input->path;
+	return !input->node && !input->data && vine_graph_given(input->path);
 }
 
 static int vine_graph_path_is_relative(const char *path)
@@ -151,13 +156,12 @@ static void vine_graph_executor_hold_sources(struct vine_graph_executor *e, stru
  * for a node that is not submitted. */
 static int vine_graph_executor_call(struct vine_graph_executor *e, vine_graph_call_type_t type, uint64_t node_id, int value, int exit_code, const char *message)
 {
-	size_t length = vine_graph_string_size(message);
-	struct vine_graph_call *call = calloc(1, sizeof(*call) + length);
+	struct vine_graph_call *call = calloc(1, sizeof(*call) + vine_graph_string_size(message));
 	if (!call) {
 		return -1;
 	}
 	char *space = (char *)(call + 1);
-	call->message = vine_graph_pack(&space, message, length);
+	call->message = vine_graph_pack_string(&space, message);
 	call->type = type;
 	call->value = value;
 	call->exit_code = exit_code;
@@ -212,13 +216,13 @@ static struct vine_graph_call *vine_graph_pack_task(const struct vine_graph_task
 	const char **outputs = (const char **)(call->sources + t->input_count);
 	const char **adopt = outputs + t->output_count;
 	char *space = (char *)(adopt + t->output_count);
-	call->message = vine_graph_pack(&space, message, vine_graph_string_size(message));
-	call->task.name = vine_graph_pack(&space, t->name, vine_graph_string_size(t->name));
-	call->task.command = vine_graph_pack(&space, t->command, vine_graph_string_size(t->command));
-	call->task.digest = vine_graph_pack(&space, t->digest, vine_graph_string_size(t->digest));
+	call->message = vine_graph_pack_string(&space, message);
+	call->task.name = vine_graph_pack_string(&space, t->name);
+	call->task.command = vine_graph_pack_string(&space, t->command);
+	call->task.digest = vine_graph_pack_string(&space, t->digest);
 	for (int i = 0; i < t->input_count; i++) {
 		inputs[i] = t->inputs[i];
-		inputs[i].task_path = vine_graph_pack(&space, t->inputs[i].task_path, vine_graph_string_size(t->inputs[i].task_path));
+		inputs[i].task_path = vine_graph_pack_string(&space, t->inputs[i].task_path);
 		inputs[i].data = vine_graph_pack(&space, t->inputs[i].data, t->inputs[i].data ? t->inputs[i].length : 0);
 		inputs[i].path = NULL;
 		if (vine_graph_input_is_file(&t->inputs[i])) {
@@ -228,8 +232,8 @@ static struct vine_graph_call *vine_graph_pack_task(const struct vine_graph_task
 	}
 	free(here);
 	for (int i = 0; i < t->output_count; i++) {
-		outputs[i] = vine_graph_pack(&space, t->outputs[i], vine_graph_string_size(t->outputs[i]));
-		adopt[i] = t->adopt ? vine_graph_pack(&space, t->adopt[i], vine_graph_string_size(t->adopt[i])) : NULL;
+		outputs[i] = vine_graph_pack_string(&space, t->outputs[i]);
+		adopt[i] = t->adopt ? vine_graph_pack_string(&space, t->adopt[i]) : NULL;
 	}
 	call->task.inputs = inputs;
 	call->task.outputs = outputs;
@@ -545,9 +549,10 @@ int vine_graph_executor_submit(struct vine_graph_executor *e, uint64_t node_id, 
 		return -1;
 	}
 	struct vine_graph_call *call = vine_graph_pack_task(t, NULL);
-	char *name = t->name ? strdup(t->name) : NULL;
-	struct vine_graph_own_failure *own = t->error ? vine_graph_describe_failure(VINE_GRAPH_FAILURE_SUBMIT, t->error) : NULL;
-	if (!call || (t->name && !name) || (t->error && !own) || !vine_graph_executor_enter(e)) {
+	const char *error = vine_graph_given(t->error);
+	char *name = vine_graph_given(t->name) ? strdup(t->name) : NULL;
+	struct vine_graph_own_failure *own = error ? vine_graph_describe_failure(VINE_GRAPH_FAILURE_SUBMIT, error) : NULL;
+	if (!call || (call->task.name && !name) || (error && !own) || !vine_graph_executor_enter(e)) {
 		vine_graph_own_failure_delete(own);
 		free(name);
 		free(call);
@@ -558,7 +563,7 @@ int vine_graph_executor_submit(struct vine_graph_executor *e, uint64_t node_id, 
 	struct vine_graph_node *node = vine_graph_get_node(e->graph, node_id);
 	/* A second submission closes a client node, and says nothing new of any other. */
 	int known = node && node->submitted && !node->closing;
-	int result = known ? 0 : vine_graph_executor_check_submission(e, node, t);
+	int result = known ? 0 : vine_graph_executor_check_submission(e, node, &call->task);
 	if (!known && result == 0) {
 		vine_graph_executor_hold_sources(e, call);
 		if (!node->submitted) {
@@ -927,7 +932,7 @@ static vine_graph_wait_t vine_graph_executor_ask(struct vine_graph_executor *e, 
 	return result;
 }
 
-vine_graph_wait_t vine_graph_executor_read(struct vine_graph_executor *e, uint64_t node_id, int output, int keep, int timeout_ms, struct vine_graph_data *d)
+vine_graph_wait_t vine_graph_executor_read(struct vine_graph_executor *e, uint64_t node_id, int output, int flags, int timeout_ms, struct vine_graph_data *d)
 {
 	memset(d, 0, sizeof(*d));
 	struct vine_graph_call *call = calloc(1, sizeof(*call));
@@ -935,13 +940,16 @@ vine_graph_wait_t vine_graph_executor_read(struct vine_graph_executor *e, uint64
 	if (call && request) {
 		call->type = VINE_GRAPH_CALL_READ;
 		call->node_id = node_id;
-		call->value = keep;
+		call->value = flags & VINE_GRAPH_READ_KEEP;
 		request->output = output;
 	}
 	vine_graph_wait_t result = vine_graph_executor_ask(e, call, &request, timeout_ms);
 	if (request) {
 		*d = request->data;
 		free(request);
+	}
+	if (flags & VINE_GRAPH_READ_BYTES) {
+		vine_graph_data_load(d);
 	}
 	return result;
 }
@@ -1012,7 +1020,7 @@ int vine_graph_executor_end_step(struct vine_graph_executor *e, uint64_t node_id
 void vine_graph_executor_drop_file(struct vine_graph_executor *e, const char *path)
 {
 	char *here = path && vine_graph_path_is_relative(path) ? realpath(".", NULL) : NULL;
-	if (!path || (!here && vine_graph_path_is_relative(path))) {
+	if (!vine_graph_given(path) || (!here && vine_graph_path_is_relative(path))) {
 		return;
 	}
 	char *full = here ? string_format("%s/%s", here, path) : xxstrdup(path);
@@ -1032,17 +1040,17 @@ void vine_graph_executor_drop_file(struct vine_graph_executor *e, const char *pa
 
 int vine_graph_executor_set_library(struct vine_graph_executor *e, const char *function, const struct vine_graph_task *library)
 {
-	if (!function || !library || !library->name || !library->command || library->input_count < 0 || library->output_count) {
+	if (!library || library->input_count < 0 || library->output_count) {
 		return -1;
 	}
 	struct vine_graph_call *call = vine_graph_pack_task(library, function);
-	if (!call || !vine_graph_executor_enter(e)) {
+	if (!call || !call->message || !call->task.name || !call->task.command || !vine_graph_executor_enter(e)) {
 		free(call);
 		return -1;
 	}
 	int known = e->manager && !e->library_taken;
 	for (int i = 0; known && i < library->input_count; i++) {
-		const struct vine_graph_input *input = &library->inputs[i];
+		const struct vine_graph_input *input = &call->task.inputs[i];
 		known = !input->node && input->task_path && (input->data || input->path);
 	}
 	if (known) {
@@ -1057,28 +1065,27 @@ int vine_graph_executor_set_library(struct vine_graph_executor *e, const char *f
 	return known ? 0 : -1;
 }
 
-int vine_graph_executor_tune(struct vine_graph_executor *e, const char *name, const char *value)
+const char *vine_graph_executor_tune(struct vine_graph_executor *e, const char *name, const char *value)
 {
-	if (vine_graph_executor_check_setting(name, value)) {
-		return -1;
+	const char *problem = vine_graph_check_setting(name, value);
+	if (!e || problem) {
+		return problem;
 	}
-	size_t name_size = vine_graph_string_size(name);
-	size_t value_size = vine_graph_string_size(value);
-	struct vine_graph_call *call = calloc(1, sizeof(*call) + name_size + value_size);
+	struct vine_graph_call *call = calloc(1, sizeof(*call) + vine_graph_string_size(name) + vine_graph_string_size(value));
 	if (!call) {
-		return -1;
+		return "there is no memory for it";
 	}
 	char *space = (char *)(call + 1);
 	call->type = VINE_GRAPH_CALL_TUNE;
-	call->message = vine_graph_pack(&space, name, name_size);
-	call->setting = vine_graph_pack(&space, value, value_size);
+	call->message = vine_graph_pack_string(&space, name);
+	call->setting = vine_graph_pack_string(&space, value);
 	if (!vine_graph_executor_enter(e)) {
 		free(call);
-		return -1;
+		return "the run is over";
 	}
 	vine_graph_executor_append(e, call);
 	vine_graph_executor_unlock(e);
-	return 0;
+	return NULL;
 }
 
 int vine_graph_executor_get_port(struct vine_graph_executor *e)

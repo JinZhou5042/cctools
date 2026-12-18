@@ -350,11 +350,8 @@ static char *vine_graph_executor_open_journal(struct vine_graph_executor *e, con
 	return NULL;
 }
 
-struct vine_graph_executor *vine_graph_executor_open(struct vine_graph_options *o)
+static struct vine_graph_executor *vine_graph_executor_open_run(struct vine_graph_options *o)
 {
-	if (!o) {
-		return NULL;
-	}
 	if (o->low_port < 0 || o->high_port > 65535 || o->low_port > o->high_port) {
 		snprintf(o->error, sizeof(o->error), "%d to %d is no range of ports", o->low_port, o->high_port);
 		return NULL;
@@ -431,6 +428,21 @@ struct vine_graph_executor *vine_graph_executor_open(struct vine_graph_options *
 		free(ssl_directory);
 	}
 	return NULL;
+}
+
+struct vine_graph_executor *vine_graph_executor_open(struct vine_graph_options *options)
+{
+	if (!options) {
+		return NULL;
+	}
+	struct vine_graph_options o = *options;
+	const char **strings[] = {&o.name, &o.ssl_key, &o.ssl_cert, &o.run_info_path, &o.run_info_template, &o.staging_path, &o.resume_path};
+	for (size_t i = 0; i < sizeof(strings) / sizeof(strings[0]); i++) {
+		*strings[i] = vine_graph_given(*strings[i]);
+	}
+	struct vine_graph_executor *e = vine_graph_executor_open_run(&o);
+	memcpy(options->error, o.error, sizeof(o.error));
+	return e;
 }
 
 /* Stop only this run's tasks, before undeclaring their files. */
@@ -727,7 +739,8 @@ static const char *vine_graph_executor_apply(struct vine_graph_executor *e, cons
 	return NULL;
 }
 
-const char *vine_graph_executor_check_setting(const char *name, const char *value)
+/* Return NULL, or why a setting is not possible. */
+const char *vine_graph_check_setting(const char *name, const char *value)
 {
 	if (!name || !value) {
 		return "a setting needs a name and a value";
@@ -879,10 +892,15 @@ static int vine_graph_executor_intern_profile(struct vine_graph_executor *e, con
 {
 	struct vine_graph_profile p = *given;
 	p.cores = MAX(p.cores, 1);
+	/* The failures that retries cover say nothing without retries, and are all of them by default. */
+	p.retry = p.retries > 0 ? p.retry : 0;
+	if (p.retries > 0 && !p.retry) {
+		p.retry = VINE_GRAPH_RETRY_TIMEOUT | VINE_GRAPH_RETRY_RESOURCES | VINE_GRAPH_RETRY_COMMAND | VINE_GRAPH_RETRY_FUNCTION;
+	}
 	if (given->cores < 0 || p.memory < 0 || p.gpus < 0 || p.time_limit < 0 || p.retries < 0 || e->profile_count == INT_MAX - 1) {
 		return -1;
 	}
-	if (e->profile_count > 0 && p.cores == 1 && !p.memory && !p.gpus && !p.time_limit && !p.retries && !p.retry) {
+	if (e->profile_count > 0 && p.cores == 1 && !p.memory && !p.gpus && !p.time_limit && !p.retries) {
 		return 0;
 	}
 	char *key = string_format("%d:%" PRId64 ":%d:%" PRId64 ":%d:%d", p.cores, p.memory, p.gpus, p.time_limit, p.retries, p.retry);
@@ -1431,7 +1449,7 @@ static void vine_graph_executor_finish_step(struct vine_graph_executor *e, struc
 	} else if (failure == VINE_GRAPH_FAILURE_NONE) {
 		vine_graph_executor_complete_node(e, node, 0);
 	} else {
-		int retryable = exit_code == VINE_GRAPH_RETRY_STATUS && failure != VINE_GRAPH_FAILURE_COMMAND;
+		int retryable = exit_code == VINE_GRAPH_RETRY_STATUS && (profile->retry & VINE_GRAPH_RETRY_FUNCTION);
 		if (failure == VINE_GRAPH_FAILURE_COMMAND) {
 			node->exit_code = exit_code;
 			retryable = profile->retry & VINE_GRAPH_RETRY_COMMAND;

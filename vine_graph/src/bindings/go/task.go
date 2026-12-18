@@ -170,8 +170,7 @@ func (ex *Executor) submit(name, command string, flags C.int, in *inputs, output
 	task := C.struct_vine_graph_task{name: text(p, name), command: text(p, command), flags: flags,
 		output_count: C.int(len(outputs)), outputs: texts(p, outputs), input_count: C.int(len(in.list)), inputs: pin(p, in.list)}
 	task.profile = C.struct_vine_graph_profile{cores: C.int(s.Cores), memory: C.int64_t(s.Memory), gpus: C.int(s.GPUs),
-		time_limit: C.int64_t((s.TimeLimit + time.Second - 1) / time.Second), retries: C.int(s.Retries),
-		retry: C.VINE_GRAPH_RETRY_TIMEOUT | C.VINE_GRAPH_RETRY_RESOURCES | C.VINE_GRAPH_RETRY_COMMAND}
+		time_limit: C.int64_t((s.TimeLimit + time.Second - 1) / time.Second), retries: C.int(s.Retries)}
 	if err != nil {
 		task.error, task.input_count = text(p, err.Error()), 0
 	}
@@ -269,20 +268,19 @@ func (t *Task) Result[T any](ctx context.Context) (value T, err error) {
 
 // Read waits for an output and returns its bytes.
 func (o *Output) Read(ctx context.Context) (data []byte, err error) {
-	err = o.fetch(ctx, func(d *C.struct_vine_graph_data) (err error) {
-		if d.path != nil {
-			data, err = os.ReadFile(C.GoString(d.path))
-		} else {
-			data = C.GoBytes(unsafe.Pointer(d.bytes), C.int(d.length))
+	err = o.fetch(ctx, C.VINE_GRAPH_READ_BYTES, func(d *C.struct_vine_graph_data) error {
+		if d.bytes == nil {
+			return &os.PathError{Op: "read", Path: C.GoString(d.path), Err: syscall.EISDIR}
 		}
-		return err
+		data = []byte(unsafe.String((*byte)(unsafe.Pointer(d.bytes)), d.length))
+		return nil
 	})
 	return data, err
 }
 
 // Save waits for an output and puts the file or directory at a local path.
 func (o *Output) Save(ctx context.Context, path string) error {
-	return o.fetch(ctx, func(d *C.struct_vine_graph_data) error {
+	return o.fetch(ctx, 0, func(d *C.struct_vine_graph_data) error {
 		var p runtime.Pinner
 		defer p.Unpin()
 		if errno := C.vine_graph_data_save(d, text(&p, path)); errno != 0 {
@@ -293,12 +291,12 @@ func (o *Output) Save(ctx context.Context, path string) error {
 }
 
 // fetch waits until an output is at the Manager and uses it.
-func (o *Output) fetch(ctx context.Context, use func(*C.struct_vine_graph_data) error) error {
+func (o *Output) fetch(ctx context.Context, flags C.int, use func(*C.struct_vine_graph_data) error) error {
 	defer runtime.KeepAlive(o)
 	t := o.task
 	for {
 		var d C.struct_vine_graph_data
-		switch how := C.vine_graph_executor_read(t.ex.e, t.node, C.int(o.index), 1, slice, &d); how {
+		switch how := C.vine_graph_executor_read(t.ex.e, t.node, C.int(o.index), C.VINE_GRAPH_READ_KEEP|flags, slice, &d); how {
 		case C.VINE_GRAPH_WAIT_DONE:
 			defer C.vine_graph_data_free(&d)
 			return use(&d)

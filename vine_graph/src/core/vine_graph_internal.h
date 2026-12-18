@@ -280,6 +280,7 @@ void vine_graph_executor_set_state(struct vine_graph_executor *e, struct vine_gr
 void vine_graph_executor_submit_task(struct vine_graph_executor *e, struct vine_graph_node *node);
 void vine_graph_executor_submit_children(struct vine_graph_executor *e, struct vine_graph_node *node);
 struct vine_graph_saved *vine_graph_executor_get_saved(struct vine_graph_executor *e, const struct vine_graph_node *node);
+const char *vine_graph_check_setting(const char *name, const char *value);
 
 /* vine_graph_frontend.c */
 
@@ -303,6 +304,13 @@ void vine_graph_executor_refuse_reads(struct vine_graph_executor *e);
 /* vine_graph_files.c */
 
 int vine_graph_path_is_url(const char *path);
+void vine_graph_data_load(struct vine_graph_data *d);
+
+/* Return a string of the frontend, for which the empty one counts as none. */
+static inline const char *vine_graph_given(const char *string)
+{
+	return string && *string ? string : NULL;
+}
 
 /* vine_graph_recovery.c */
 

@@ -935,7 +935,7 @@ def _check_params(params):
     """Raise ValueError for a setting that an Executor would refuse."""
     for setting, value in params.items():
         if setting != EDATA_CACHE:
-            problem = capi.vine_graph_executor_check_setting(str(setting), str(value))
+            problem = capi.vine_graph_executor_tune(None, str(setting), str(value))
         elif type(value) is not int or value < 0:
             problem = "it takes a number of bytes, zero or more"
         else:
@@ -967,8 +967,8 @@ def _serialize_shared(shared):
 
 def _retry_bits(options):
     """Return the VINE_GRAPH_RETRY_* bits of the failures that the retries of options cover, each seen as the exception
-    that stands for it."""
-    bits = 0
+    that stands for it. The library itself tells which errors of functions they cover."""
+    bits = capi.VINE_GRAPH_RETRY_FUNCTION
     if options.retries_cover(TimeoutError):
         bits |= capi.VINE_GRAPH_RETRY_TIMEOUT
     if options.retries_cover(MemoryError):

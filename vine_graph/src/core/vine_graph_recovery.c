@@ -1100,6 +1100,7 @@ static void vine_graph_executor_handle_failure(struct vine_graph_executor *e, st
 		}
 		int status = vine_task_get_exit_code(task);
 		int retry_resources = profile->retry & VINE_GRAPH_RETRY_RESOURCES;
+		int retry_function = profile->retry & VINE_GRAPH_RETRY_FUNCTION;
 		if (node->runner) {
 			/* A function that runs as a standard task reports the exit status of the shell that started its
 			 * runner, so a signal reads as 128 + N, the status a shell gives a child that a signal killed. */
@@ -1108,7 +1109,7 @@ static void vine_graph_executor_handle_failure(struct vine_graph_executor *e, st
 			} else if (status > 128) {
 				vine_graph_executor_fail_own(e, node, VINE_GRAPH_FAILURE_SIGNAL, string_format("its function was killed by signal %d (%s):\n%s", status - 128, strsignal(status - 128), output), 0);
 			} else {
-				vine_graph_executor_fail_own(e, node, VINE_GRAPH_FAILURE_FUNCTION, string_format("its function failed:\n%s", output), status == VINE_GRAPH_RETRY_STATUS);
+				vine_graph_executor_fail_own(e, node, VINE_GRAPH_FAILURE_FUNCTION, string_format("its function failed:\n%s", output), retry_function && status == VINE_GRAPH_RETRY_STATUS);
 			}
 			return;
 		}
@@ -1129,7 +1130,7 @@ static void vine_graph_executor_handle_failure(struct vine_graph_executor *e, st
 		if (WIFSIGNALED(status)) {
 			vine_graph_executor_fail_own(e, node, VINE_GRAPH_FAILURE_SIGNAL, string_format("its function was killed by signal %d (%s):\n%s", WTERMSIG(status), strsignal(WTERMSIG(status)), output), 0);
 		} else {
-			vine_graph_executor_fail_own(e, node, VINE_GRAPH_FAILURE_FUNCTION, string_format("its function failed:\n%s", output), WIFEXITED(status) && WEXITSTATUS(status) == VINE_GRAPH_RETRY_STATUS);
+			vine_graph_executor_fail_own(e, node, VINE_GRAPH_FAILURE_FUNCTION, string_format("its function failed:\n%s", output), retry_function && WIFEXITED(status) && WEXITSTATUS(status) == VINE_GRAPH_RETRY_STATUS);
 		}
 		return;
 	}
