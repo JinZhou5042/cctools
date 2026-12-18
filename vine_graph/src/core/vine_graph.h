@@ -41,8 +41,7 @@ struct vine_graph_mount {
 					  // on an input that only orders the node after one without this output
 	struct vine_graph_source *source; // on an input, the file of the frontend, else NULL
 	struct vine_graph_node *node;	  // borrowed node that writes the file, or NULL on an input that no node writes
-	unsigned local : 1;		  // on an output, a vault copy exists and is counted in the node's local_outputs
-	unsigned unsendable : 1;	  // on an output, the vault cannot take it, as it takes no directory
+	unsigned state : 8;		  // on an output, a vine_graph_output_state_t, which only vine_graph_output.c changes
 	unsigned copying : 1;		  // on an output, a task copies it to the Manager for a read
 	unsigned after : 1;		  // on an input, it only orders the node after its producer: never sent to the task
 	unsigned owned : 1;		  // on an input, the node owns the declaration, which goes with it
@@ -123,7 +122,7 @@ struct vine_graph_node {
 	unsigned runner : 1;	    // its command runs a function of the frontend and reports as a call of the library does
 	unsigned open : 1;	    // a client node whose step or second submission is still to come, so it has no task
 	unsigned stepped : 1;	    // its step was handed to the frontend, or queued for it
-	unsigned off_cut : 1;	    // a large output was not queued for the vault when the node last completed, being off the cut
+	unsigned read_again : 1;    // a later run would read its outputs again, so their files outlive its release
 	unsigned sync_wait : 1;	    // completed under checkpoint-sync and not anchored yet, so its children still count it as a
 				    // parent that has not completed (remaining_parents) and none of them starts
 	unsigned release_waits : 1; // releasable while releases were held, and queued to be judged again when they resume
@@ -132,7 +131,7 @@ struct vine_graph_node {
 	int remaining_parents;	    // parents not completed yet
 	int depth;		    // longest path from a source, computed by vine_graph_link_node
 	int failures;		    // failed attempts, bounded by the executor's retry limit
-	int local_outputs;	    // outputs with a vault copy, so the anchor check costs O(1) instead of a pass over outputs
+	int stored_outputs;	    // outputs of which the vault has a copy
 	int durable_children;	    // executor's release check: every child before this index was durable when checked
 	int exposed;		    // outputs the executor counts as exposed: completed, neither anchored nor released
 	int readers;		    // submitted children that have not finished, before which large checkpoints wait
