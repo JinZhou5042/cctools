@@ -9,7 +9,6 @@ See the file COPYING for details.
 
 #include "vine_graph_internal.h"
 
-#include <ctype.h>
 #include <inttypes.h>
 #include <limits.h>
 #include <math.h>
@@ -721,7 +720,7 @@ void vine_graph_executor_process_vault(struct vine_graph_executor *e)
 		if (result == VINE_GRAPH_VAULT_STORED) {
 			vine_graph_executor_count_local(e, file);
 			if (set_remove(e->fetch_pending, file)) {
-				vine_graph_executor_answer_output(e, vine_graph_find_output(e->graph, file), VINE_GRAPH_READ_DONE);
+				vine_graph_executor_answer_output(e, vine_graph_find_output(e->graph, file), VINE_GRAPH_WAIT_DONE);
 			}
 			if (checkpoint) {
 				/* A copy anchors its node, which may let its ancestors be released, and the node too when a later run
@@ -830,15 +829,9 @@ void vine_graph_executor_note_failure(struct vine_graph_executor *e, const struc
 	}
 	e->failure_noticed = 1;
 	const char *text = source && source->own ? source->own->text : "";
-	size_t end = strlen(text);
-	while (end > 0 && isspace((unsigned char)text[end - 1])) {
-		end--;
-	}
-	size_t start = end;
-	while (start > 0 && text[start - 1] != '\n') {
-		start--;
-	}
-	debug(D_NOTICE | D_VINE, "%s failed%s%.*s (printed once, for a task that the program does not hold; its progress counts them all)", vine_graph_node_name(source), end > start ? ": " : "", (int)MIN(end - start, (size_t)VINE_GRAPH_ERROR_LOGGED), text + start);
+	const char *last = strrchr(text, '\n');
+	last = last ? last + 1 : text;
+	debug(D_NOTICE | D_VINE, "%s failed%s%.*s (printed once, for a task that the program does not hold; its progress counts them all)", vine_graph_node_name(source), *last ? ": " : "", VINE_GRAPH_ERROR_LOGGED, last);
 }
 
 /* Mark a node failed because of the node source_id, cancel its active task, and tell the frontend unless it
@@ -958,7 +951,7 @@ static void vine_graph_executor_fail_free(struct vine_graph_executor *e, struct 
 void vine_graph_executor_cancel_node(struct vine_graph_executor *e, struct vine_graph_node *node)
 {
 	if (node->state == VINE_GRAPH_NODE_WAITING || node->state == VINE_GRAPH_NODE_RUNNING) {
-		vine_graph_executor_fail_node(e, node, node->node_id, VINE_GRAPH_FAILURE_CANCELLED, "it was cancelled");
+		vine_graph_executor_fail_node(e, node, node->node_id, VINE_GRAPH_FAILURE_CANCELLED, VINE_GRAPH_CANCELLED_TEXT);
 	}
 }
 
@@ -1107,6 +1100,7 @@ static void vine_graph_executor_handle_failure(struct vine_graph_executor *e, st
 		}
 		int status = vine_task_get_exit_code(task);
 		int retry_resources = profile->retry & VINE_GRAPH_RETRY_RESOURCES;
+		int retry_function = profile->retry & VINE_GRAPH_RETRY_FUNCTION;
 		if (node->runner) {
 			/* A function that runs as a standard task reports the exit status of the shell that started its
 			 * runner, so a signal reads as 128 + N, the status a shell gives a child that a signal killed. */
@@ -1115,7 +1109,7 @@ static void vine_graph_executor_handle_failure(struct vine_graph_executor *e, st
 			} else if (status > 128) {
 				vine_graph_executor_fail_own(e, node, VINE_GRAPH_FAILURE_SIGNAL, string_format("its function was killed by signal %d (%s):\n%s", status - 128, strsignal(status - 128), output), 0);
 			} else {
-				vine_graph_executor_fail_own(e, node, VINE_GRAPH_FAILURE_FUNCTION, string_format("its function failed:\n%s", output), status == VINE_GRAPH_RETRY_STATUS);
+				vine_graph_executor_fail_own(e, node, VINE_GRAPH_FAILURE_FUNCTION, string_format("its function failed:\n%s", output), retry_function && status == VINE_GRAPH_RETRY_STATUS);
 			}
 			return;
 		}
@@ -1136,7 +1130,7 @@ static void vine_graph_executor_handle_failure(struct vine_graph_executor *e, st
 		if (WIFSIGNALED(status)) {
 			vine_graph_executor_fail_own(e, node, VINE_GRAPH_FAILURE_SIGNAL, string_format("its function was killed by signal %d (%s):\n%s", WTERMSIG(status), strsignal(WTERMSIG(status)), output), 0);
 		} else {
-			vine_graph_executor_fail_own(e, node, VINE_GRAPH_FAILURE_FUNCTION, string_format("its function failed:\n%s", output), WIFEXITED(status) && WEXITSTATUS(status) == VINE_GRAPH_RETRY_STATUS);
+			vine_graph_executor_fail_own(e, node, VINE_GRAPH_FAILURE_FUNCTION, string_format("its function failed:\n%s", output), retry_function && WIFEXITED(status) && WEXITSTATUS(status) == VINE_GRAPH_RETRY_STATUS);
 		}
 		return;
 	}

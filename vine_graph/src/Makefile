@@ -5,7 +5,7 @@ TARGETS=core bindings examples
 
 all: $(TARGETS)
 
-bindings: core
+bindings examples: core
 
 $(TARGETS): %:
 	$(MAKE) -C $@ $(MAKECMDGOALS)

@@ -25,8 +25,9 @@
  * executor. Only the run thread touches file and stamp. */
 struct vine_graph_source {
 	uint64_t id;			// dense id, starting from one
-	char *path;			// owned path or URL
-	int flags;			// VINE_GRAPH_FILE_* bits
+	char *path;			// owned absolute path or URL
+	int url;			// it is a URL
+	int own;			// it lies in the directory of the run and is deleted with the source
 	int held;			// the frontend has not let go of it
 	int64_t readers;		// submitted nodes that mount it and were not removed, once for each mount
 	struct vine_file *file;		// the declared file, or NULL before the first node that reads it is linked
@@ -99,7 +100,7 @@ struct vine_graph_node {
 	int output_count;		    // outputs that the submission named
 	char *name;			    // owned name for messages, or NULL
 	uint64_t failure_source_id;	    // the node whose own failure made this one fail, or 0
-	struct vine_graph_own_failure *own; // why the node failed, set only on a failure source
+	struct vine_graph_own_failure *own; // why the node failed or cannot send an output, set only on a failure source
 	struct vine_graph_waiter *waiters;  // watches that wait for the node to end
 
 	/* Of the run thread. */

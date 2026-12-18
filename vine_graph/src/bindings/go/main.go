@@ -39,7 +39,13 @@ var (
 type call struct {
 	Function string
 	Args     jsontext.Value
-	Inputs   []*input
+	Inputs   []input
+}
+
+// input is a file in the directory of the task.
+type input struct {
+	Name  string
+	Value bool // whether the argument is the value in the file and not its path
 }
 
 // retryStatus is VINE_GRAPH_RETRY_STATUS, by which an error of a function uses up a retry.

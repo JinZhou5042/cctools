@@ -763,6 +763,12 @@ const char *vine_graph_vault_path(struct vine_graph_vault *v, struct vine_file *
 	return c ? c->path : NULL;
 }
 
+int vine_graph_vault_lasts(struct vine_graph_vault *v, struct vine_file *f)
+{
+	struct copy *c = lookup_stored(v, f);
+	return c && c->path && (c->adopted || c->named);
+}
+
 /* A file that is written in part has not the size that its name says, so it is never used. */
 
 struct small_file {

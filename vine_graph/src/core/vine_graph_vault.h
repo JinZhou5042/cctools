@@ -87,6 +87,9 @@ int vine_graph_vault_contains(struct vine_graph_vault *v, struct vine_file *f);
 /* Return the path of a copy on disk, or NULL. vine_file_contents() gives a copy in memory. */
 const char *vine_graph_vault_path(struct vine_graph_vault *v, struct vine_file *f);
 
+/* Return true if that path stays when the vault is deleted, so whoever changes the file would change what others read. */
+int vine_graph_vault_lasts(struct vine_graph_vault *v, struct vine_file *f);
+
 /* Drop the copy of a file, or the request for it. Call this before the file is pruned, reset, or undeclared. */
 void vine_graph_vault_remove(struct vine_graph_vault *v, struct vine_file *f);
 

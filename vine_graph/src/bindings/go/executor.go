@@ -90,10 +90,7 @@ func Open(o Options) (*Executor, error) {
 	}
 	var p runtime.Pinner
 	defer p.Unpin()
-	options := C.struct_vine_graph_options{low_port: C.int(o.Port), high_port: C.int(max(o.Port, o.LastPort))}
-	if o.Name != "" {
-		options.name = text(&p, o.Name)
-	}
+	options := C.struct_vine_graph_options{low_port: C.int(o.Port), high_port: C.int(max(o.Port, o.LastPort)), name: text(&p, o.Name)}
 	if o.SSL {
 		options.ssl = 1
 	}
@@ -108,9 +105,8 @@ func Open(o Options) (*Executor, error) {
 	}()
 	ex := &Executor{run: r}
 	for name, value := range o.Tune {
-		if C.vine_graph_executor_tune(r.e, text(&p, name), text(&p, value)) != 0 {
+		if why := C.vine_graph_executor_tune(r.e, text(&p, name), text(&p, value)); why != nil {
 			ex.Close()
-			why := C.vine_graph_executor_check_setting(text(&p, name), text(&p, value))
 			return nil, fmt.Errorf("setting %s: %s", name, C.GoString(why))
 		}
 	}
@@ -139,17 +135,15 @@ func (ex *Executor) Progress() Progress {
 // With returns an Executor of the same run that submits tasks with these settings.
 func (ex *Executor) With(s Settings) *Executor { return &Executor{ex.run, s} }
 
-// err returns why no wait can succeed anymore, or nil.
-func (r *run) err(ctx context.Context) error {
+// err returns why a wait that ended so cannot go on, or nil.
+func (r *run) err(ctx context.Context, how C.vine_graph_wait_t) error {
+	if how != C.VINE_GRAPH_WAIT_STOPPED {
+		return ctx.Err()
+	}
 	if why := C.vine_graph_executor_get_error(r.e); why != nil {
 		return errors.New(C.GoString(why))
 	}
-	select {
-	case <-r.ended:
-		return ErrClosed
-	default:
-		return ctx.Err()
-	}
+	return ErrClosed
 }
 
 // pin returns the address of a slice for C, which may keep it until p is unpinned.

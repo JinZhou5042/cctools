@@ -43,7 +43,7 @@ from . import vine_graph_capi as capi  # noqa: E402
 from . import digest as _digest_module, library, task as _task_module  # noqa: E402
 from .task import (  # noqa: E402
     COMMAND_RESULT_LIMIT, URL, Command, File, Task, TaskError, _CACHE, _DEFAULT_OPTIONS, _Executable, _FileRef,
-    _LIVE, _NEW, _RUNNING, _Ref, _builder_runs, _inherit, _kind, _label, _live_label,
+    _Lasting, _LIVE, _NEW, _RUNNING, _Ref, _builder_runs, _inherit, _kind, _label, _live_label,
     selection_key,
 )
 
@@ -296,8 +296,8 @@ class _Watch:
         """Return the node of the next task that ended, or 0 when none did in one slice of waiting. A run that ended raises
         instead of waiting for what never comes."""
         with self._runner.waiting():
-            node = _capi.vine_graph_watch_next(self._watch, _milliseconds(deadline, longest))
-        if not node:
+            status, node = _capi.vine_graph_watch_next(self._watch, _milliseconds(deadline, longest))
+        if status == capi.VINE_GRAPH_WAIT_STOPPED:
             self._runner.check_running()
         return node
 
@@ -336,7 +336,6 @@ class _Runner:
     # The name of the thread that does the steps, and what it does first.
     _step_role = "vine-graph-steps"
     _set_up_steps = None
-    _resumes = False  # a later run may go on from this one, and read the files that fetch() returns
     _executor = None  # opaque C executor, until the runner is collected
     _released = True  # nothing is left to close
 
@@ -503,10 +502,11 @@ class _Runner:
         """Wait until every task that was submitted finished, and the store has the results that it keeps."""
         while True:
             with self.waiting():
-                left = _capi.vine_graph_executor_drain(self._executor, WAIT_SLICE)
-            if not left:
+                status = _capi.vine_graph_executor_drain(self._executor, WAIT_SLICE)
+            if status == capi.VINE_GRAPH_WAIT_DONE:
                 return
-            self.check_running()
+            if status == capi.VINE_GRAPH_WAIT_STOPPED:
+                self.check_running()
 
     # Submission, under the lock of the Executor.
 
@@ -587,7 +587,7 @@ class _Runner:
             self._expect(task._node, task)
         self._submit_node(task._node, (_live_label(task), command, self._profile(task._options), flags,
                                        self._outputs(task), inputs, adopt, error,
-                                       self._digest(task) if error is None else None, step))
+                                       self._digest(task) if error is None else None, step, COMMAND_RESULT_LIMIT))
         task._flags |= _LIVE
 
     def _submit_node(self, node, specification):
@@ -772,7 +772,7 @@ class _Runner:
         if isinstance(fetched, bytes):
             data = (fetched, isinstance(fetched, _Executable), None, False)
         else:
-            data = (None, False, fetched, self._resumes)
+            data = (None, False, fetched, isinstance(fetched, _Lasting))
         error = _capi.vine_graph_data_save(data, path)
         if error:
             raise OSError(error, os.strerror(error), path)
@@ -796,7 +796,7 @@ class _Runner:
             if identity[0] == "output":
                 files.append((identity[2], None))
             else:
-                files.append((identity[1] if identity[0] == "input" else URL(identity[1]).basename, identity[2]))
+                files.append((identity[1], identity[2]))
         try:
             names = _capi.vine_graph_name_files(files, tuple(task._outputs or ()))
         except ValueError as error:
@@ -804,16 +804,14 @@ class _Runner:
         return dict(zip(identities, names))
 
     def _command_line(self, task, python, selection_files=False):
-        """Return the shell command line of a Command task and what it mounts: (sandbox path of each result it reads,
+        """Return the shell script of a Command task and what it mounts: (sandbox path of each result it reads,
         Task, selection key of the producer's selection file or None for its whole result), and (file identity, sandbox path,
         Task that writes it or None) of each file.
         Placeholders take the shell-quoted path of a file in the sandbox, the text of a task result, which the shell
         reads into a variable first, without its trailing newlines, str() of a value selected from a result, as a
         Python task selects it, and str() of any other value. With selection_files, a selection that the producer writes
         to a file of its own is read from that file. A list or tuple
-        renders each element so, separated by spaces. The command's standard output goes to the result file, which
-        keeps at most COMMAND_RESULT_LIMIT bytes, and a command that exits with status zero fails when it did not write
-        a file it declared."""
+        renders each element so, separated by spaces."""
         kwargs = task._kwargs
         fields = kwargs  # every placeholder has a value, and every value a placeholder
         parents = _references(task) if task._parents else None
@@ -887,9 +885,7 @@ class _Runner:
                 values[name] = render(value)
         results = [(path, source, chain) for path, (source, chain) in results.items()]
         files = list(files.values())
-        line = _capi.vine_graph_command_text("\n".join([*prelude, task._func.format_map(values)]),
-                                             (library.RESULT, *(task._outputs or ())), COMMAND_RESULT_LIMIT)
-        return line, results, files
+        return "\n".join([*prelude, task._func.format_map(values)]), results, files
 
 
 def _load_result(task, fetched):
@@ -939,7 +935,7 @@ def _check_params(params):
     """Raise ValueError for a setting that an Executor would refuse."""
     for setting, value in params.items():
         if setting != EDATA_CACHE:
-            problem = capi.vine_graph_executor_check_setting(str(setting), str(value))
+            problem = capi.vine_graph_executor_tune(None, str(setting), str(value))
         elif type(value) is not int or value < 0:
             problem = "it takes a number of bytes, zero or more"
         else:
@@ -971,8 +967,8 @@ def _serialize_shared(shared):
 
 def _retry_bits(options):
     """Return the VINE_GRAPH_RETRY_* bits of the failures that the retries of options cover, each seen as the exception
-    that stands for it."""
-    bits = 0
+    that stands for it. The library itself tells which errors of functions they cover."""
+    bits = capi.VINE_GRAPH_RETRY_FUNCTION
     if options.retries_cover(TimeoutError):
         bits |= capi.VINE_GRAPH_RETRY_TIMEOUT
     if options.retries_cover(MemoryError):
@@ -1093,9 +1089,9 @@ def _serve_steps(runner_reference, executor, set_up):
     if set_up is not None:
         set_up()
     while True:
-        node, ended = _capi.vine_graph_executor_next_step(executor, 1000)
+        status, node, ended = _capi.vine_graph_executor_next_step(executor, 1000)
         runner = runner_reference()
-        if runner is None or runner._closed:
+        if runner is None or runner._closed or status == capi.VINE_GRAPH_WAIT_STOPPED:
             return
         if node:
             runner._step(node, ended)
