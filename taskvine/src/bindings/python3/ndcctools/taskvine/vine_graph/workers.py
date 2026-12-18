@@ -686,14 +686,19 @@ class _Workers(_Runner):
             if name is None and not isinstance(value, _SHARED_INLINE_TYPES):
                 inline.append(staged)
                 return len(inline) - 1
-            # A small function or class is keyed by its id, which never equals a sandbox name.
-            entry = (value, id(value) if name is None else name, staged)
             with self._lock:
-                self._edata[id(value)] = entry
-                if name is not None:
-                    self._edata_names[name] = (id(value), staged)
-                holders[entry[1]] = 1
+                # Another thread, such as that of expansions, may have staged the same object meanwhile.
+                entry = self._edata.get(id(value))
+                if entry is None:
+                    # A small function or class is keyed by its id, which never equals a sandbox name.
+                    entry = self._edata[id(value)] = (value, id(value) if name is None else name, staged)
+                    if name is not None:
+                        self._edata_names[name] = (id(value), staged)
+                    holders[entry[1]] = 0
+                holders[entry[1]] += 1
                 names.append(entry[1])
+            if name is not None and entry[1] != name:
+                os.unlink(staged)
         if isinstance(entry[1], str):
             edata.append((entry[1], entry[2]))
             return entry[1]
