@@ -102,7 +102,10 @@ int64_t copy_file_to_file(const char *input, const char *output)
 	int64_t total = copy_fd_to_fd(in, out);
 
 	close(in);
-	close(out);
+	/* A network file system may report a failed write only here. */
+	if (close(out) == -1) {
+		return -1;
+	}
 
 	return total;
 }

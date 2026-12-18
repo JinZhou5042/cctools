@@ -122,6 +122,7 @@ int copy_dir_real(const char *source, const char *target)
 		if (copy_direntry(s, t) == -1) {
 			free(s);
 			free(t);
+			rc = -1;
 			goto finish;
 		}
 		free(s);
