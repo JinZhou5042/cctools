@@ -7,27 +7,47 @@ among its arguments are the tasks it reads: the graph is this structure of refer
 is a description until an Executor (executor.py) takes it (Executor.submit() or Executor.run()), and from then on it is
 live."""
 
-import collections
-import collections.abc
-import copy
 import dataclasses
+import functools
+import io
 import itertools
+import math
+import operator
 import os
+import pickle
 import re
 import string
 import threading
+import types
+import typing
 import warnings
+
+import cloudpickle
 
 
 class _Symbol:
-    """Base of the objects that stand for data a task reads: task results, selections from them, and files. Task
-    arguments may contain symbols anywhere inside lists, tuples, sets, dictionary values, and dataclasses."""
+    """Base of the objects that stand for data a task reads: task results, selections from them, files, and shared
+    objects. The arguments of a task may hold symbols anywhere that pickle reaches."""
 
     __slots__ = ()
 
-    def _as_ref(self):
-        """Return the lightweight reference stored in task arguments in place of this symbol."""
+    def _wire(self):
+        """Return the tuple that stands for this symbol where its task runs, which starts with the kind of the data:
+        ("result", key of the task, selection steps), ("each", the tuples of its results), ("output", key of the task,
+        path), ("input", path, name), ("url", URL, name), or ("shared", name)."""
         raise NotImplementedError
+
+
+class _Named(_Symbol):
+    """A symbol that is equal to another one that names the same data."""
+
+    __slots__ = ()
+
+    def __eq__(self, other):
+        return isinstance(other, _Named) and other._wire() == self._wire()
+
+    def __hash__(self):
+        return hash(self._wire())
 
 
 # The lock that a local runner holds while a task changes the working directory of the process, which the executor
@@ -56,25 +76,15 @@ def reserved_name(name):
     return name in RESERVED_NAMES or name.startswith(RESERVED_PREFIXES)
 
 
-class _Input(_Symbol):
-    """Base of the inputs that a task reads under a name of its own in its sandbox, File and URL, which are equal when
-    their location and name are."""
+class _Input(_Named):
+    """Base of the inputs that a task reads under a name of its own in its sandbox, File and URL."""
 
     __slots__ = ()
 
-    def _as_ref(self):
-        return self
-
-    def __eq__(self, other):
-        return isinstance(other, type(self)) and other._location() == self._location() and other.name == self.name
-
-    def __hash__(self):
-        return hash((type(self), self._location(), self.name))
-
     def __repr__(self):
-        if self.name is None:
-            return f"{type(self).__name__}({self._location()!r})"
-        return f"{type(self).__name__}({self._location()!r}, name={self.name!r})"
+        _, location, name = self._wire()
+        return f"{type(self).__name__}({location!r})" if name is None else \
+            f"{type(self).__name__}({location!r}, name={name!r})"
 
 
 class File(_Input):
@@ -97,8 +107,8 @@ class File(_Input):
         self.path = _absolute(path)
         self.name = _input_name(name, "File")
 
-    def _location(self):
-        return self.path
+    def _wire(self):
+        return ("input", self.path, self.name)
 
 
 # The start of a URL: a scheme followed by ://.
@@ -142,17 +152,11 @@ class URL(_Input):
         self.url = url
         self.name = _input_name(name, "URL")
 
-    @property
-    def basename(self):
-        """The last part of the URL's path, without a query, which names the task's copy by default."""
-        path = self.url.split("://", 1)[1].split("?", 1)[0].split("#", 1)[0]
-        return path.rstrip("/").rsplit("/", 1)[-1] if "/" in path else ""
-
-    def _location(self):
-        return self.url
+    def _wire(self):
+        return ("url", self.url, self.name)
 
 
-class Shared(_Symbol):
+class Shared(_Named):
     """An object that the library on each Worker loads once, named by the shared argument of the Executor. A task that
     takes vg.Shared(name) as an argument receives that object. Every task gets its own copy, so changes a task makes
     to it stay within that task."""
@@ -164,14 +168,8 @@ class Shared(_Symbol):
             raise TypeError("a shared object is named by a non-empty string")
         self.name = name
 
-    def _as_ref(self):
-        return self
-
-    def __eq__(self, other):
-        return isinstance(other, Shared) and other.name == self.name
-
-    def __hash__(self):
-        return hash((Shared, self.name))
+    def _wire(self):
+        return ("shared", self.name)
 
     def __repr__(self):
         return f"Shared({self.name!r})"
@@ -241,26 +239,11 @@ class _Selection(_Selectable):
     def _then(self, step):
         return _Selection(self.source, self.steps + (step,))
 
-    def _as_ref(self):
-        ref = self.source._as_ref()
-        return _Ref(ref.key, ref.steps + self.steps)
+    def _wire(self):
+        return ("result", self.source.key, self.steps)
 
     def __repr__(self):
         return f"{self.source!r}{''.join(f'.attr({s.name!r})' if isinstance(s, _Attribute) else f'[{s!r}]' for s in self.steps)}"
-
-
-class _Ref(_Symbol):
-    """The result of the task with a key, followed by selection steps. References are what the stored arguments of a
-    task and its manifest hold in place of the tasks it reads, so they never carry a Task."""
-
-    __slots__ = ("key", "steps")
-
-    def __init__(self, key, steps=()):
-        self.key = key
-        self.steps = steps if type(steps) is tuple else tuple(steps)
-
-    def _as_ref(self):
-        return self
 
 
 class Each(_Symbol):
@@ -278,39 +261,17 @@ class Each(_Symbol):
                 raise TypeError(f"vg.Each takes tasks and selections from them, not {task!r}")
         self.tasks = tasks
 
+    def _wire(self):
+        return ("each", tuple(task._wire() for task in self.tasks))
+
     def __repr__(self):
         return f"vg.Each({', '.join(repr(task) for task in self.tasks)})"
 
 
-class _EachRef(_Symbol):
-    """What the stored arguments of a task hold in place of a vg.Each: the references of its results, in order."""
-
-    __slots__ = ("refs",)
-
-    def __init__(self, refs):
-        self.refs = refs
-
-    def _as_ref(self):
-        return self
-
-
-class _FileRef(_Symbol):
-    """The file that the task with a key writes at path in its sandbox."""
-
-    __slots__ = ("key", "path")
-
-    def __init__(self, key, path):
-        self.key = key
-        self.path = path
-
-    def _as_ref(self):
-        return self
-
-
-_LEAF_TYPES = (str, bytes, bytearray, memoryview, int, float, bool, complex, type(None))
-_LEAF_TYPE_SET = frozenset(_LEAF_TYPES)
-# The keyword arguments of every task that has none. Stored arguments are never changed.
-_NO_KWARGS = {}
+# Types of arguments that hold no symbol.
+_LEAF_TYPES = frozenset((str, bytes, bytearray, memoryview, int, float, bool, complex, type(None)))
+# The keyword arguments, and the files read, of every task that has none.
+_EMPTY = {}
 # Types of selection steps that selection_key() tells apart by type and value.
 _KEY_TYPES = (str, bytes, int, bool, type(None))
 
@@ -335,244 +296,93 @@ def selection_key(steps):
     return tuple(keys)
 
 
-# A visit number beyond every object that _scanner() visits.
-_NONE_PENDING = float("inf")
+def _symbol(wire):
+    """Stands in a packed argument for what reads a symbol. _Packed.load() puts its own function in its place."""
+    raise NotImplementedError
 
 
-def _children(value):
-    """Return the objects that a value holds, in which symbols may hide: the fields of a dataclass, the keys and values
-    of a mapping, the items of a list, tuple, set, or deque, and otherwise the attributes of an object."""
-    kind = type(value)
-    if kind is list or kind is tuple:
-        return value
-    if kind is dict:
-        return [item for pair in value.items() for item in pair]
-    if dataclasses.is_dataclass(value) and not isinstance(value, type):
-        # A field may be unset, such as one with init=False that the object never assigned.
-        return [getattr(value, f.name, None) for f in dataclasses.fields(value)]
-    if isinstance(value, collections.abc.Mapping):
-        return [item for pair in value.items() for item in pair]
-    if isinstance(value, (list, tuple)):
-        return value
-    if isinstance(value, (set, frozenset, collections.deque)):
-        return list(value)
-    try:
-        state = vars(value)
-    except TypeError:
-        state = None
-    children = list(state.values()) if state else []
-    for slot in getattr(type(value), "__slots__", ()):
-        if isinstance(slot, str) and hasattr(value, slot):
-            children.append(getattr(value, slot))
-    return children
+class _Packer(cloudpickle.Pickler):
+    """Serializes arguments with found(symbol), a tuple, in place of every symbol inside, so pickle does the search.
+    With share, the data of arrays is not copied but referred to by buffers."""
 
+    def __init__(self, found, share=True):
+        self.found = found
+        self.holds_symbols = False
+        self.pieces = []
+        self.buffers = []
+        super().__init__(types.SimpleNamespace(write=self.pieces.append), protocol=pickle.HIGHEST_PROTOCOL,
+                         buffer_callback=self.buffers.append if share else None)
 
-def _scanner(known=()):
-    """Return a function that tells whether a value holds a symbol anywhere inside, including inside custom objects.
-    It scans each object once and remembers the answer, and it does not scan objects whose id is in known, which hold
-    none.
-
-    Objects may refer to each other in cycles, such as a tree whose nodes refer to their parents. An object reached
-    again while it is being scanned holds a symbol exactly when that object does, which is not known yet. The scan
-    therefore finds the strongly connected components of the objects it reaches, as Tarjan's algorithm does, and the
-    objects of a component share one answer once its first object is done. A cycle without symbols is left as it is,
-    and one with symbols is copied with every symbol replaced. The scan keeps its own stack, so data nested deeper than
-    Python's recursion limit is scanned as well."""
-    holds = {}  # id -> whether the object holds a symbol, once that is known
-    # id -> visit number of each object whose answer is not known yet: one being scanned, or one that reaches an
-    # object being scanned and takes its answer
-    pending = {}
-    waiting = []  # ids of the objects in pending, in visit order
-    numbers = itertools.count()
-
-    def scan(value):
+    def reducer_override(self, value):
         if isinstance(value, _Symbol):
-            return True
-        if value is None or isinstance(value, _LEAF_TYPES):
-            return False
-        oid = id(value)
-        if oid in known:
-            return False
-        result = holds.get(oid)
-        if result is not None:
-            return result
-        # A frame is [visit number, mark in waiting, children, next child, result, low] of an object being scanned.
-        # The scan of a child is inlined, because arguments may hold many objects.
-        number = pending[oid] = next(numbers)
-        mark = len(waiting)
-        waiting.append(oid)
-        stack = [[number, mark, _children(value), 0, False, number]]
-        symbol, leaves = _Symbol, _LEAF_TYPES
-        while True:
-            frame = stack[-1]
-            children = frame[2]
-            index = frame[3]
-            count = len(children)
-            child = None
-            while index < count:
-                child = children[index]
-                index += 1
-                if isinstance(child, symbol):
-                    frame[4] = True
-                    continue
-                if child is None or isinstance(child, leaves):
-                    continue
-                oid = id(child)
-                if oid in known:
-                    continue
-                result = holds.get(oid)
-                if result is not None:
-                    if result:
-                        frame[4] = True
-                    continue
-                number = pending.get(oid)
-                if number is not None:
-                    if number < frame[5]:
-                        frame[5] = number
-                    continue
-                number = pending[oid] = next(numbers)
-                stack.append([number, len(waiting), _children(child), 0, False, number])
-                waiting.append(oid)
-                break
-            else:
-                child = None
-            frame[3] = index
-            if child is not None:
-                continue
-            # The scan of this object is done.
-            stack.pop()
-            number, mark, _, _, result, low = frame
-            if result or low == number:
-                # The objects visited since this one that are still pending are in its cycle, so they share its
-                # answer, which is now known: one of them leads to a symbol, or none does.
-                for other in waiting[mark:]:
-                    holds[other] = result
-                    del pending[other]
-                del waiting[mark:]
-                low = _NONE_PENDING
-            if not stack:
-                return result
-            parent = stack[-1]
-            if result:
-                parent[4] = True
-            elif low < parent[5]:
-                parent[5] = low
+            self.holds_symbols = True
+            return _symbol, (self.found(value),)
+        return super().reducer_override(value)
 
-    return scan
+    def packed(self):
+        """Return what was dumped."""
+        return _Packed(b"".join(self.pieces), self.buffers)
 
 
-def replace_symbols(value, replace, known=()):
-    """Return value with every symbol inside replaced by replace(symbol). Values without symbols are returned as they
-    are, at any depth, so arguments and the containers inside them keep their identity. Containers that hold symbols
-    are copied with their type, aliases, and cycles preserved. Objects whose id is in known hold no symbol and are not
-    scanned. Symbols may not be dictionary keys or hide inside other custom objects. Like the scan, the copy keeps its
-    own stack, so it reaches any depth."""
-    scan = _scanner(known)
-    if not scan(value):
+class _Loader(pickle.Unpickler):
+    """Loads a _Packed with read(tuple) in place of each symbol."""
+
+    def __init__(self, packed, read):
+        super().__init__(io.BytesIO(packed.data), buffers=packed.buffers)
+        self._read = read
+
+    def find_class(self, module, name):
+        return self._read if name == "_symbol" and module == __name__ else super().find_class(module, name)
+
+
+class _Packed:
+    """An argument that holds symbols, serialized when its task was made."""
+
+    __slots__ = ("data", "buffers")
+
+    def __init__(self, data, buffers):
+        self.data = data
+        self.buffers = buffers
+
+    def load(self, read):
+        """Return a copy of the argument with read(tuple) in place of each symbol."""
+        return _Loader(self, read).load()
+
+
+def _pack(value, found):
+    """Return an argument as a _Packed with found(symbol) in place of every symbol inside, or the argument itself when
+    it holds none."""
+    packer = _Packer(found)
+    try:
+        packer.dump(value)
+    except Exception:
+        if packer.holds_symbols:
+            raise
+        # The submission of the task says why it cannot be serialized, and the builder of an Expand takes it as it is.
         return value
-    memo = {}  # id of a copied container -> its copy
-    active_immutable = set()  # ids of tuples and frozensets being copied, which a cycle cannot pass through
+    return packer.packed() if packer.holds_symbols else value
 
-    def begin(x):
-        """Return a frame [source, copy or None for a tuple or frozenset, items, next item, add, keyed] for a container
-        that holds a symbol. A mutable copy is published in memo before its items, which keeps aliases and cycles.
-        add(item), or add(key, item) for a keyed frame, puts the copy of an item in place."""
-        oid = id(x)
-        if isinstance(x, list):
-            out = []
-            memo[oid] = out
-            return [x, out, x, 0, out.append, False]
-        if isinstance(x, (tuple, frozenset)):
-            if oid in active_immutable:
-                raise ValueError("cycles through tuples or frozensets that hold task results are not supported")
-            active_immutable.add(oid)
-            values = []
-            return [x, None, x if isinstance(x, tuple) else list(x), 0, values.append, False, values]
-        if isinstance(x, collections.abc.Mapping):
-            if any(scan(k) for k in x.keys()):
-                raise ValueError("a task result or file cannot be a dictionary key")
-            # copy+clear keeps dict subclasses and defaultdict factories.
-            try:
-                out = copy.copy(x)
-                out.clear()
-            except Exception:
-                out = {}
-            memo[oid] = out
-            return [x, out, list(x.items()), 0, out.__setitem__, True]
-        if isinstance(x, collections.deque):
-            out = collections.deque(maxlen=x.maxlen)
-            memo[oid] = out
-            return [x, out, list(x), 0, out.append, False]
-        if isinstance(x, set):
-            out = set()
-            memo[oid] = out
-            return [x, out, list(x), 0, out.add, False]
-        if dataclasses.is_dataclass(x) and not isinstance(x, type):
-            out = copy.copy(x)
-            memo[oid] = out
-            # A field may be unset, such as one with init=False that the object never assigned.
-            items = [(f.name, getattr(x, f.name)) for f in dataclasses.fields(x) if hasattr(x, f.name)]
-            return [x, out, items, 0, lambda name, item: object.__setattr__(out, name, item), True]
-        raise TypeError("a task result or file inside a custom object is not supported; use a dataclass or a list, "
-                        "tuple, set, or dictionary")
 
-    def end(frame):
-        """Return the copy of a frame whose items are all done."""
-        x, out = frame[0], frame[1]
-        if out is not None:
-            return out
-        values = frame[6]
-        active_immutable.discard(id(x))
-        if hasattr(x, "_fields"):
-            out = x.__class__(*values)
-        elif isinstance(x, tuple):
-            out = tuple(values)
-        else:
-            out = frozenset(values)
-        memo[id(x)] = out
-        return out
+def _resolve(task, read):
+    """Return the positional and the keyword arguments of a task with read(tuple) in place of each symbol. An object
+    passed as several arguments stays one object."""
+    loaded = {}  # id of a packed argument -> what it holds
 
-    symbol, leaves = _Symbol, _LEAF_TYPES
-    stack = [begin(value)]
-    keys = [None]  # for each frame on the stack, the key under which its parent puts its copy
-    while True:
-        frame = stack[-1]
-        items, index, add, keyed = frame[2], frame[3], frame[4], frame[5]
-        count = len(items)
-        child_frame = None
-        while index < count:
-            if keyed:
-                key, item = items[index]
-            else:
-                item = items[index]
-            index += 1
-            if isinstance(item, symbol):
-                item = replace(item)
-            elif item is not None and not isinstance(item, leaves) and scan(item):
-                copied = memo.get(id(item))
-                if copied is None:
-                    child_frame = begin(item)
-                    keys.append(key if keyed else None)
-                    break
-                item = copied
-            if keyed:
-                add(key, item)
-            else:
-                add(item)
-        frame[3] = index
-        if child_frame is not None:
-            stack.append(child_frame)
-            continue
-        stack.pop()
-        out = end(frame)
-        key = keys.pop()
-        if not stack:
-            return out
-        parent = stack[-1]
-        if parent[5]:
-            parent[4](key, out)
-        else:
-            parent[4](out)
+    def resolve(value):
+        if isinstance(value, _Symbol):
+            return read(value._wire())
+        if type(value) is not _Packed:
+            return value
+        if id(value) not in loaded:
+            loaded[id(value)] = value.load(read)
+        return loaded[id(value)]
+
+    return tuple(map(resolve, task._args)), {name: resolve(value) for name, value in task._kwargs.items()}
+
+
+def _references(task):
+    """Return {key: Task} of the tasks a task reads, by the keys that stand for them in its arguments."""
+    return {parent.key: parent for parent in task._parents}
 
 
 # Task states, the values of vine_graph_state_t. C holds the state of a live task.
@@ -592,7 +402,7 @@ CONTENT_LIMIT = 16 << 20
 
 
 class CancelledError(RuntimeError):
-    """Raised by result() of a task that was cancelled, and by reading its files. It is a RuntimeError, as before."""
+    """Raised by result() of a task that was cancelled, and by reading its files."""
 
 
 class TaskError(RuntimeError):
@@ -646,33 +456,18 @@ def _sandbox_name(name):
     return normalized
 
 
-class _Options:
-    """What a task requests of its Worker and how it is tried again: cores, memory in MB or None, GPUs, a time limit in
-    seconds or None, the retries after failures of the task itself, and retry_on, the tuple of exception classes those
-    failures must match. Equal options are one object (_intern_options()), which many tasks share, and the Executor
-    turns each into one profile of the C executor. A record is frozen, and unpickling one
-    interns it again."""
+class _Settings(typing.NamedTuple):
+    """What Task.set() gives a task, as its docstring explains it, checked. The time limit is in whole seconds, as
+    Workers count, and retry_on is a tuple of classes."""
 
-    __slots__ = ("cores", "memory", "gpus", "time_limit", "retries", "retry_on")
-
-    def __setattr__(self, name, value):
-        raise AttributeError("task options are frozen")
-
-    def _values(self):
-        return (self.cores, self.memory, self.gpus, self.time_limit, self.retries, self.retry_on)
-
-    def __reduce__(self):
-        return (_intern_options, self._values())
-
-    def __eq__(self, other):
-        return type(other) is _Options and self._values() == other._values()
-
-    def __hash__(self):
-        return hash(self._values())
-
-    def __repr__(self):
-        return (f"_Options(cores={self.cores}, memory={self.memory}, gpus={self.gpus}, time_limit={self.time_limit}, "
-                f"retries={self.retries}, retry_on={self.retry_on})")
+    cores: int = 1
+    memory: int | None = None
+    gpus: int = 0
+    time_limit: int | None = None
+    retries: int = 0
+    retry_on: tuple = (Exception,)
+    cache: bool = False
+    name: str | None = None
 
     def retries_cover(self, error_class):
         """Return whether a failure seen as an exception of error_class is retried, as an except clause of retry_on
@@ -680,29 +475,17 @@ class _Options:
         return self.retries > 0 and issubclass(error_class, self.retry_on)
 
 
-# The options as tuples of values -> the one _Options of these values. It holds one record per distinct value that a
-# program spells, not one per task.
-_OPTIONS = {}
+# The settings of a task that set() gave none.
+_DEFAULT_SETTINGS = _Settings()
 
 
-def _intern_options(cores, memory, gpus, time_limit=None, retries=0, retry_on=(Exception,)):
-    """Return the one _Options of these values."""
-    key = (cores, memory, gpus, time_limit, retries, retry_on)
-    options = _OPTIONS.get(key)
-    if options is None:
-        options = object.__new__(_Options)
-        for name, value in zip(_Options.__slots__, key):
-            object.__setattr__(options, name, value)
-        options = _OPTIONS.setdefault(key, options)
-    return options
+# What name= takes: a label of one word, as TaskVine categories are.
+_LABEL = re.compile(r"[A-Za-z0-9_.+-]{1,64}")
 
 
-# The options of a plain function: one core.
-_DEFAULT_OPTIONS = _intern_options(1, None, 0)
-
-
-def _options(cores, memory=None, gpus=0, time_limit=None, retries=0, retry_on=Exception):
-    """Check what a task requests and how it is tried again, and return its interned options."""
+def _checked(settings):
+    """Return settings as tasks keep them, or raise for a value that they do not take."""
+    cores, memory, gpus, time_limit, retries, retry_on, cache, name = settings
     if type(cores) is not int or cores < 1:
         raise ValueError("cores must be a positive integer")
     if memory is not None and (type(memory) is not int or memory < 1):
@@ -712,31 +495,17 @@ def _options(cores, memory=None, gpus=0, time_limit=None, retries=0, retry_on=Ex
     if time_limit is not None:
         if type(time_limit) not in (int, float) or not time_limit > 0 or time_limit == float("inf"):
             raise ValueError("time_limit is in seconds and must be a positive number")
-        # Workers count whole seconds.
-        time_limit = max(1, int(-(-time_limit // 1)))
+        time_limit = math.ceil(time_limit)
     if type(retries) is not int or not 0 <= retries <= 1000:
         raise ValueError("retries must be an integer from 0 to 1000")
     classes = retry_on if isinstance(retry_on, tuple) else (retry_on,)
     if not classes or not all(isinstance(c, type) and issubclass(c, BaseException) for c in classes):
         raise TypeError("retry_on takes an exception class or a tuple of them, as an except clause does")
-    return _intern_options(cores, memory, gpus, time_limit, retries, tuple(dict.fromkeys(classes)))
-
-
-def _check_cache(cache):
     if type(cache) is not bool:
         raise TypeError("cache must be True or False")
-    return cache
-
-
-# What name= takes: a label of one word, as TaskVine categories are.
-_LABEL = re.compile(r"[A-Za-z0-9_.+-]{1,64}")
-
-
-def _check_label(name):
-    """Return name, a label of tasks, or raise for one that is not 1 to 64 letters, digits, or _.+-."""
     if name is not None and (not isinstance(name, str) or not _LABEL.fullmatch(name)):
         raise ValueError("name must be 1 to 64 letters, digits, or _.+-")
-    return name
+    return settings._replace(time_limit=time_limit, retry_on=tuple(dict.fromkeys(classes)))
 
 
 def _fields_of(template, what):
@@ -779,7 +548,7 @@ def _output_names(outputs, kwargs):
     return tuple(names)
 
 
-class TaskFile(_Symbol):
+class TaskFile(_Named):
     """A file that a task writes in its sandbox, which other tasks read when it is passed to them. Asking for a file
     of a task before the task is submitted declares it, as task.set(outputs=...) does, and the task fails when it does
     not write it. Once the task completed, path, content, text, and save() read the file, whether or not a task reads
@@ -795,8 +564,8 @@ class TaskFile(_Symbol):
         self._path = None  # the local path that path returned
         self._content = None  # the bytes that content returned
 
-    def _as_ref(self):
-        return _FileRef(self.task.key, self.name)
+    def _wire(self):
+        return ("output", self.task.key, self.name)
 
     @property
     def exists(self):
@@ -838,22 +607,13 @@ class TaskFile(_Symbol):
             raise TypeError("save() takes a local path as a non-empty string or path-like object")
         destination = _absolute(path)
         task = self.task
-        if task._flags & _LIVE and task._executor._runner.closed:
-            # What was read before the Executor closed is what is left of the file.
-            if self._path is not None and os.path.lexists(self._path):
-                task._executor._runner.save(self._path, destination)
-                return destination
-            if self._content is not None:
-                task._executor._runner.save(self._content, destination)
-                return destination
-        task._live()._file(self, "save", destination)
+        # What was read before the Executor closed is what is left of the file then.
+        kept = self._path if self._path is not None and os.path.lexists(self._path) else self._content
+        if kept is not None and task._executor._runner.closed:
+            task._executor._runner.save(kept, destination)
+        else:
+            task._live()._file(self, "save", destination)
         return destination
-
-    def __eq__(self, other):
-        return isinstance(other, TaskFile) and other.task is self.task and other.name == self.name
-
-    def __hash__(self):
-        return hash((TaskFile, id(self.task), self.name))
 
     def __repr__(self):
         return f"{self.task!r}.file({self.name!r})"
@@ -871,51 +631,23 @@ class _Lasting(str):
 # next() of a count is one step of the interpreter, so tasks made in several threads take distinct keys without a lock.
 _keys = itertools.count(1)
 
-# id -> [object, tasks that hold it]: argument objects without symbols, each scanned once while a task holds it. An
-# object passed again is assumed unchanged, and the runner searches no such argument for references. A task that
-# registered one (_PLAIN) gives it back when it is collected, so the table holds only arguments of tasks that exist.
+# id -> [object, tasks that hold it]: argument objects without symbols, each searched once while a task holds it. An
+# object passed again is assumed unchanged. A task that registered one (_PLAIN) gives it back when it is collected, so
+# the table holds only arguments of tasks that exist.
 _plain = {}
-
-# The settings of a task, which Task.set() takes, in the order of their bits in Task._flags.
-_SETTINGS = ("cores", "memory", "retries", "name", "outputs", "gpus", "time_limit", "retry_on", "cache")
 
 # Bits of Task._flags.
 _READ = 1  # never warn that the task was not submitted: a task reads it, or it was made where no caller submits it
-_CACHE = 2  # the setting cache=True
-_PLAIN = 4  # the task registered arguments in _plain
-_LIVE = 8  # the task was submitted
-# Setting -> the bit of a setting that Task.set() was given, which a task that an Expand expands into keeps as it is.
-_GIVEN = {name: 16 << index for index, name in enumerate(_SETTINGS)}
-_GIVEN_OPTIONS = sum(_GIVEN[name] for name in _Options.__slots__)
+_PLAIN = 2  # the task registered arguments in _plain
+_LIVE = 4  # the task was submitted
 
-# Builders of Expands that run now. A task made meanwhile never warns that it was not submitted, since the Expand
-# submits the tasks that its builder returns.
-_building = 0
-_building_lock = threading.Lock()
+# on is True in a thread while it runs the builder of an Expand. A task made there never warns that it was not
+# submitted, since the Expand submits the tasks that its builder returns.
+_building = threading.local()
 
 
-def _builder_runs(change):
-    """Count a builder of an Expand that starts (1) or ends (-1)."""
-    global _building
-    with _building_lock:
-        _building += change
-
-
-def _restore(task, value):
-    """Return arguments of a task with their references replaced by the Tasks, selections, and files they stand for."""
-    parents = {parent.key: parent for parent in task._parents}
-
-    def restore(ref):
-        if type(ref) is _Ref:
-            parent = parents[ref.key]
-            return _Selection(parent, ref.steps) if ref.steps else parent
-        if type(ref) is _FileRef:
-            return parents[ref.key].file(ref.path)
-        if type(ref) is _EachRef:
-            return Each(*(restore(each) for each in ref.refs))
-        return ref
-
-    return replace_symbols(value, restore)
+def _setting(name, meaning):
+    return property(operator.attrgetter(f"_settings.{name}"), doc=meaning)
 
 
 class Task(_Selectable):
@@ -935,8 +667,8 @@ class Task(_Selectable):
     read by another task warns once (RuntimeWarning), as a coroutine that was never awaited does."""
 
     __slots__ = ("key", "_func", "_args", "_kwargs", "_parents", "_results", "_reads", "_shared", "_selections",
-                 "_outputs", "_options", "_name", "_flags", "_ref", "_executor", "_node", "_held", "_chains",
-                 "_children", "_store", "_value", "__weakref__")
+                 "_outputs", "_settings", "_given", "_flags", "_executor", "_node", "_held", "_chains", "_children",
+                 "_store", "_value", "__weakref__")
 
     def __init__(self, *args, **kwargs):
         raise TypeError("a task is made with vg.Function(func, *args, **kwargs), vg.Command(template, **fields), or "
@@ -983,37 +715,25 @@ class Task(_Selectable):
         function's own exception, CalledProcessError for a command's exit status, TimeoutError for "timeout", and
         MemoryError for "resources". A task whose Worker is lost runs again on another Worker without limit by default.
         With retries=k it fails with reason "workers" when its Worker is lost again after k more tries, so a task that
-        makes its Workers exit stops, and each attempt counts its lost Workers anew. cache=True keeps its results and files in the store of the Executor
-        (Executor(store=path)) for later tasks of the same function, arguments, and input files. name labels the task
-        in errors, notices, and repr.
+        makes its Workers exit stops, and each attempt counts its lost Workers anew. cache=True keeps its results and
+        files in the store of the Executor (Executor(store=path)) for later tasks of the same function, arguments, and
+        input files. name labels the task in errors, notices, and repr.
 
         A task that an Expand expands into takes the settings of the Expand that it was not given itself."""
         if self._flags & _LIVE:
             raise RuntimeError(f"{self!r} was submitted, so its settings are fixed; call set() before the task is "
                                f"submitted")
-        given = 0
         for name in settings:
-            bit = _GIVEN.get(name)
-            if bit is None:
-                raise TypeError(f"set() takes no setting named {name!r}; the settings of a task are "
-                                f"{', '.join(_SETTINGS)}")
-            given |= bit
+            if name not in _Settings._fields and name != "outputs":
+                raise TypeError(f"set() takes no setting named {name!r}; the settings of a task are outputs, "
+                                f"{', '.join(_Settings._fields)}")
+        given = {name: value for name, value in settings.items() if name != "outputs"}
         # Everything is checked before anything changes.
-        options = self._options
-        if given & _GIVEN_OPTIONS:
-            get = settings.get
-            options = _options(get("cores", options.cores), get("memory", options.memory), get("gpus", options.gpus),
-                               get("time_limit", options.time_limit), get("retries", options.retries),
-                               get("retry_on", options.retry_on))
-        name = _check_label(settings["name"]) if "name" in settings else self._name
-        flags = self._flags | given
-        if "cache" in settings:
-            flags = flags | _CACHE if _check_cache(settings["cache"]) else flags & ~_CACHE
+        checked = _checked(self._settings._replace(**given))
         if "outputs" in settings:
             self._declare(settings["outputs"])
-        self._options = options
-        self._name = name
-        self._flags = flags
+        self._settings = checked
+        self._given = tuple({*self._given, *given})
         return self
 
     def _declare(self, outputs):
@@ -1028,64 +748,40 @@ class Task(_Selectable):
             if name not in files:
                 files[name] = TaskFile(self, name)
 
-    @property
-    def cores(self):
-        """The cores the task uses."""
-        return self._options.cores
-
-    @property
-    def memory(self):
-        """The MB of memory the task requests, or None."""
-        return self._options.memory
-
-    @property
-    def gpus(self):
-        """The GPUs the task requests."""
-        return self._options.gpus
-
-    @property
-    def time_limit(self):
-        """Seconds the task may run, or None."""
-        return self._options.time_limit
-
-    @property
-    def retries(self):
-        """New attempts after failures of the task itself, and after lost Workers when it is not 0."""
-        return self._options.retries
-
-    @property
-    def retry_on(self):
-        """The exception classes that failures must match to be retried."""
-        return self._options.retry_on
+    cores = _setting("cores", "The cores the task uses.")
+    memory = _setting("memory", "The MB of memory the task requests, or None.")
+    gpus = _setting("gpus", "The GPUs the task requests.")
+    time_limit = _setting("time_limit", "Seconds the task may run, or None.")
+    retries = _setting("retries", "New attempts after failures of the task itself, and after lost Workers when it is not 0.")
+    retry_on = _setting("retry_on", "The exception classes that failures must match to be retried.")
+    cache = _setting("cache", "Whether the result is kept in the store of the Executor.")
+    name = _setting("name", "The label of the task, or None.")
 
     @property
     def outputs(self):
         """The files the task declared, by set(outputs=...) or file(), as relative paths in its sandbox. A file asked
         for after the task was submitted is not among them."""
-        files = self._outputs
-        if not files:
-            return ()
-        return _written(self) if self._flags & _LIVE else tuple(files)
-
-    @property
-    def cache(self):
-        """Whether the result is kept in the store of the Executor."""
-        return bool(self._flags & _CACHE)
-
-    @property
-    def name(self):
-        """The label of the task, or None."""
-        return self._name
+        live = self._flags & _LIVE
+        return tuple(name for name, file in (self._outputs or {}).items() if not live or file.output is not None)
 
     @property
     def args(self):
         """The positional arguments, with the Tasks, selections, and files they hold."""
-        return _restore(self, self._args) if self._parents else self._args
+        return _resolve(self, functools.partial(self._symbol, _references(self)))[0]
 
     @property
     def kwargs(self):
         """The keyword arguments, with the Tasks, selections, and files they hold."""
-        return dict(_restore(self, self._kwargs) if self._parents else self._kwargs)
+        return _resolve(self, functools.partial(self._symbol, _references(self)))[1]
+
+    def _symbol(self, parents, wire):
+        """Return the symbol that a tuple in the arguments stands for. parents is _references() of the task."""
+        kind, what, *steps = wire
+        if kind == "each":
+            return Each(*(self._symbol(parents, each) for each in what))
+        if kind == "result":
+            return _Selection(parents[what], *steps) if steps[0] else parents[what]
+        return Shared(what) if kind == "shared" else self._reads[wire]
 
     def result(self, timeout=None):
         """Return the result of the task: what its function returned, the text its command wrote to standard output,
@@ -1144,8 +840,8 @@ class Task(_Selectable):
             raise RuntimeError(f"{self!r} has not been submitted; give it to Executor.submit() or Executor.run()")
         return self._executor
 
-    def _as_ref(self):
-        return _Ref(self.key)
+    def _wire(self):
+        return ("result", self.key, ())
 
     def __repr__(self):
         return _label(self)
@@ -1163,25 +859,15 @@ def _release_plain(task):
                 plain.pop(id(value), None)
 
 
-def _whole(parent):
-    """Return the reference that arguments store for the whole result of a task, one object for every reader, made
-    for the first."""
-    ref = parent._ref = _Ref(parent.key)
-    parent._flags |= _READ
-    return ref
-
-
 def _make(task, func, args, kwargs):
     """Fill a new task that runs func, a function, a builder, or a command line, with args and kwargs, which belong to
     the task from now on, and return its flags. The caller sets them last, so a task whose construction raised has
     none (Task.__del__())."""
     task.key = next(_keys)
     task._func = func
-    task._options = _DEFAULT_OPTIONS
-    task._name = None
+    task._settings = _DEFAULT_SETTINGS
+    task._given = ()  # names of the settings that set() gave it, which a task of an Expand keeps
     task._outputs = None  # {sandbox path: TaskFile} of the files it declared, or None
-    # The reference that the arguments of its readers store for its whole result, made for the first of them.
-    task._ref = None
     task._executor = None  # the Executor that took the task
     task._node = 0  # its node in the C executor, which numbers the tasks of an Executor, from shortly before it is live
     task._held = None  # what it passes that the runner shares between tasks (_Staged), or None
@@ -1191,140 +877,98 @@ def _make(task, func, args, kwargs):
     task._children = None  # the Tasks that an Expand expanded into
     task._store = None  # (key, directory of its entry or None) of a task of cache=True that has a key in the store
     task._value = _UNREAD  # the result, once the Executor returned it
-    # Arguments of leaf types, the common case of calls made in bulk, hold no symbol and need no scan. Tasks without
-    # keyword arguments share one empty dictionary.
-    leaf = _LEAF_TYPE_SET
-    for value in args:
-        if type(value) not in leaf:
-            break
-    else:
-        for value in kwargs.values():
-            if type(value) not in leaf:
-                break
-        else:
-            task._args = args  # arguments, with every symbol replaced by its reference
-            task._kwargs = kwargs if kwargs else _NO_KWARGS
-            task._parents = ()  # Tasks whose results or files it reads, in first-use order
-            task._results = None  # Tasks whose results it reads, in first-use order, or None
-            task._reads = None  # Files and _FileRefs it reads, or None
-            task._shared = None  # names of shared objects it reads, or None
-            # {key: (selection_key(steps), steps)} of each task result it reads at exactly one place, through a
-            # selection, or None. Such a task needs only the selected value, which its producer may write to a file.
-            task._selections = None
-            return _READ if _building else 0
-    flags = _read_arguments(task, args, kwargs)
-    return flags | _READ if _building else flags
-
-
-def _read_arguments(task, args, kwargs):
-    """Store the arguments of a task with every symbol replaced by its reference, and what it reads. Return _PLAIN when
-    the task registered an argument in _plain, and 0 otherwise."""
-    leaf, tasks = _LEAF_TYPE_SET, _TASK_TYPES
-    for value in args:
-        kind = type(value)
-        if kind not in leaf and kind not in tasks:
-            break
-    else:
-        for value in kwargs.values():
-            kind = type(value)
-            if kind not in leaf and kind not in tasks:
-                break
-        else:
-            # Values and whole results of tasks, the common case of a task in a graph, need no scan either.
-            parents = {}
-            stored = list(args)
-            for index, value in enumerate(stored):
-                if type(value) not in leaf:
-                    parents[value] = None
-                    stored[index] = value._ref or _whole(value)
-            for name, value in kwargs.items():
-                if type(value) not in leaf:
-                    parents[value] = None
-                    kwargs[name] = value._ref or _whole(value)
-            task._args = tuple(stored)
-            task._kwargs = kwargs if kwargs else _NO_KWARGS
-            task._parents = task._results = tuple(parents)
-            task._reads = task._shared = task._selections = None
-            return 0
+    task._args = args  # arguments, those that hold symbols inside as _Packed
+    task._kwargs = kwargs or _EMPTY
+    flags = _READ if getattr(_building, "on", False) else 0
     parents = {}  # Task -> None, as an ordered set
-    results = {}  # Tasks whose result it reads -> None, as an ordered set
-    reads = {}  # identity of each file read -> its File or _FileRef
-    shared = {}  # names of shared objects -> None, as an ordered set
-    places = {}  # Task of each result read -> steps of the first place it is read at
-    repeated = set()  # Tasks whose result is read at more than one place
+    for value in (*args, *kwargs.values()):
+        if type(value) in _LEAF_TYPES:
+            continue
+        if not isinstance(value, Task):
+            return flags | _read_arguments(task)
+        parents[value] = None
+        value._flags |= _READ
+    # Values and whole results of tasks, the common case of a task in a graph, need no search.
+    task._parents = task._results = tuple(parents)  # Tasks it reads, and those whose results it reads, in first-use order
+    task._reads = _EMPTY  # {tuple: symbol} of the Files, URLs, and TaskFiles it reads
+    task._shared = ()  # names of shared objects it reads
+    # {key: (selection_key(steps), steps)} of each task result it reads at exactly one place, through a selection, or
+    # None. Such a task needs only the selected value, which its producer may write to a file.
+    task._selections = None
+    return flags
 
-    def read_result(parent, steps):
-        # Replacement visits a container once however often the arguments hold it, and a symbol at each place, as
-        # the library does when it runs the task, so repeated holds the results read at more than one place.
-        if parent in places:
-            repeated.add(parent)
+
+class _Reads:
+    """What the arguments of a task read."""
+
+    def __init__(self, task):
+        self.task = task
+        self.parents = {}  # Tasks -> None, as an ordered set
+        self.symbols = {}  # tuple -> symbol of the Files, URLs, and TaskFiles
+        self.shared = {}  # names of shared objects -> None, as an ordered set
+        self.places = {}  # Task of each result read -> steps of the last place it is read at
+        self.repeated = set()  # Tasks whose result is read at more than one place
+
+    def found(self, symbol):
+        """Note a symbol in the arguments, and return the tuple that stands for it."""
+        if isinstance(symbol, Each):
+            if not isinstance(self.task, Function):
+                raise TypeError(f"only a Function reads vg.Each, which {type(self.task).__name__} does not take")
+            return ("each", tuple(map(self.found, symbol.tasks)))
+        wire = symbol._wire()
+        if wire[0] == "shared":
+            self.shared[symbol.name] = None
+            return wire
+        if wire[0] == "result":
+            parent = symbol.source if isinstance(symbol, _Selection) else symbol
+            if parent in self.places:
+                self.repeated.add(parent)
+            self.places[parent] = wire[2]
         else:
-            parents.setdefault(parent, None)
-            results[parent] = None
-            places[parent] = steps
-
-    def replace(symbol):
-        kind = type(symbol)
-        if kind in tasks or isinstance(symbol, Task):
-            read_result(symbol, ())
-            return symbol._ref or _whole(symbol)
-        if kind is Shared:
-            shared.setdefault(symbol.name, None)
-            return symbol
-        if kind is File or kind is URL:
-            reads.setdefault(symbol, symbol)
-            return symbol
-        if kind is TaskFile:
+            self.symbols[wire] = symbol
+            if wire[0] != "output":
+                return wire
             parent = symbol.task
             if parent._flags & _LIVE and symbol.output is None:
                 raise ValueError(_undeclared(parent, symbol.name))
-            parent._flags |= _READ
-            parents.setdefault(parent, None)
-            identity = (parent.key, symbol.name)
-            ref = reads.get(identity)
-            if ref is None:
-                ref = reads[identity] = _FileRef(parent.key, symbol.name)
-            return ref
-        if kind is _Selection and isinstance(symbol.source, Task):
-            parent = symbol.source
-            parent._flags |= _READ
-            read_result(parent, symbol.steps)
-            return _Ref(parent.key, symbol.steps)
-        if kind is Each:
-            if not isinstance(task, Function):
-                raise TypeError(f"only a Function reads vg.Each, which {type(task).__name__} does not take")
-            return _EachRef(tuple(replace(each) for each in symbol.tasks))
-        raise TypeError(f"{symbol!r} cannot be a task argument")
+        self.parents[parent] = None
+        parent._flags |= _READ
+        return wire
 
-    # Replacing all arguments at once keeps an object passed as several arguments one object.
-    originals = (*args, *kwargs.values())
-    plain = _plain
-    args, kwargs = replace_symbols((args, kwargs), replace, plain)
-    # replace() refers to itself and to the task, which would otherwise live until Python looks for cycles.
-    replace = None
-    task._args = args
-    task._kwargs = kwargs if kwargs else _NO_KWARGS
-    flags = 0
-    # An argument that replacement kept as it is holds no symbol, so later tasks that pass it skip the scan.
-    for original, stored in zip(originals, (*args, *kwargs.values())):
-        if stored is original and original is not None and not isinstance(original, (*_LEAF_TYPES, _Symbol)):
-            plain.setdefault(id(original), [original, 0])[1] += 1
-            flags = _PLAIN
-    task._parents = tuple(parents)
+
+def _read_arguments(task):
+    """Find what the arguments of a task read, and pack those that hold symbols inside. Return _PLAIN when the task
+    registered an argument in _plain, and 0 otherwise."""
+    reads = _Reads(task)
+    packed = {}  # id of an argument -> how the task stores it
+
+    def store(value):
+        if type(value) in _LEAF_TYPES or id(value) in _plain:
+            return value
+        if isinstance(value, _Symbol):
+            reads.found(value)
+            return value
+        if id(value) not in packed:
+            packed[id(value)] = _pack(value, reads.found)
+        return packed[id(value)]
+
+    task._args = tuple(map(store, task._args))
+    if task._kwargs:
+        task._kwargs = {name: store(value) for name, value in task._kwargs.items()}
+    task._parents = tuple(reads.parents)
     # Most tasks read the result of every task they read, and keep one tuple for both.
-    task._results = (task._parents if len(results) == len(parents) else tuple(results)) if results else None
-    task._reads = tuple(reads.values()) if reads else None
-    task._shared = tuple(shared) if shared else None
-    selections = {parent.key: (selection_key(steps), steps) for parent, steps in places.items()
-                  if steps and parent not in repeated}
-    task._selections = selections if selections else None
-    if reads:
-        try:
-            _check_input_names(task, ())
-        except BaseException:
-            if flags:
-                _release_plain(task)
-            raise
+    task._results = task._parents if len(reads.places) == len(reads.parents) else tuple(reads.places)
+    task._reads = reads.symbols or _EMPTY
+    task._shared = tuple(reads.shared)
+    task._selections = {parent.key: (selection_key(steps), steps) for parent, steps in reads.places.items()
+                        if steps and parent not in reads.repeated} or None
+    _check_input_names(task, ())
+    flags = 0
+    # Later tasks that pass the same object skip the search.
+    for value in (*task._args, *task._kwargs.values()):
+        if type(value) not in _LEAF_TYPES and not isinstance(value, (_Symbol, _Packed)):
+            _plain.setdefault(id(value), [value, 0])[1] += 1
+            flags = _PLAIN
     return flags
 
 
@@ -1380,7 +1024,7 @@ class Command(Task):
             raise TypeError(f"Command({template!r}): {'; '.join(problems)}")
         for name, value in fields.items():
             kind = type(value)
-            if kind in _LEAF_TYPE_SET:
+            if kind in _LEAF_TYPES:
                 continue
             if isinstance(value, (set, frozenset)):
                 raise TypeError(f"the value of {{{name}}} is a set, which has no order; pass sorted(...)")
@@ -1442,33 +1086,10 @@ class Expand(Task):
         raise TypeError("an Expand writes no files of its own; ask the tasks that its builder returns for their files")
 
 
-# The classes of tasks, which type() tells apart without a walk of base classes.
-_TASK_TYPES = frozenset((Function, Command, Expand))
-
-
-def _kind(task):
-    """Return which of Function, Command, and Expand a task is."""
-    kind = type(task)
-    if kind in _TASK_TYPES:
-        return kind
-    return Command if isinstance(task, Command) else Expand if isinstance(task, Expand) else Function
-
-
-def _inherit(task, options, name, cache):
-    """Give a task that an Expand expands into the settings of the Expand, options, name, and cache, that Task.set()
-    did not give it."""
-    flags = task._flags
-    given = flags & _GIVEN_OPTIONS
-    if not given:
-        task._options = options
-    elif given != _GIVEN_OPTIONS:
-        own = task._options
-        task._options = _intern_options(*[getattr(own if flags & _GIVEN[setting] else options, setting)
-                                          for setting in _Options.__slots__])
-    if not flags & _GIVEN["name"]:
-        task._name = name
-    if cache and not flags & _GIVEN["cache"]:
-        task._flags = flags | _CACHE
+def _inherit(task, expand):
+    """Give a task that an Expand expands into the settings of the Expand that set() did not give it."""
+    own = task._settings
+    task._settings = expand._settings._replace(**{name: getattr(own, name) for name in task._given})
 
 
 def _undeclared(task, name):
@@ -1479,43 +1100,23 @@ def _undeclared(task, name):
 
 
 def _label(task):
-    """Return how messages name a task: its number and the name of its function, or the start of its command, or its
-    key for a task not submitted yet."""
-    # A task that is still being made has no flags.
-    return _live_label(task) if getattr(task, "_flags", 0) & _LIVE else f"Task({task.key}, {_name_of(task)}, not submitted)"
-
-
-def _live_label(task):
-    """Return how messages name a task that has a node."""
-    return f"Task({task._node}, {_name_of(task)})"
-
-
-def _name_of(task):
-    """Return the label of a task, or the name of its function or the first word of its command."""
-    func, name = task._func, task._name
+    """Return how messages name a task: its number, or its key as long as it has none, and its name, or that of its
+    function, or the first word of its command."""
+    func, name = task._func, task._settings.name
     if name is None:
-        if type(func) is str:
-            words = func.split()
-            name = words[0] if words else "command"
-        else:
-            name = getattr(func, "__name__", None) or type(func).__name__
-    return name
-
-
-def _written(task):
-    """Return the sandbox paths of the files that a task declared before it was submitted."""
-    return tuple(name for name, file in task._outputs.items() if file.output is not None) if task._outputs else ()
+        name = func.split()[0] if type(func) is str else getattr(func, "__name__", None) or type(func).__name__
+    return f"Task({task._node}, {name})" if task._node else f"Task({task.key}, {name}, not submitted)"
 
 
 def _check_command_value(name, value):
     """Raise for a value of a placeholder that a command cannot read."""
-    if type(value) in _LEAF_TYPE_SET:
+    if type(value) in _LEAF_TYPES:
         return
     if isinstance(value, Shared):
         raise TypeError(f"the value of {{{name}}} is a shared object, which only Python tasks take")
     if isinstance(value, Each):
         raise TypeError(f"the value of {{{name}}} is a vg.Each, which only a Function takes; pass the tasks")
-    if not isinstance(value, _Symbol) and _scanner()(value):
+    if not isinstance(value, _Symbol) and _pack(value, lambda symbol: ()) is not value:
         raise TypeError(f"the value of {{{name}}} holds tasks or files inside, which a command cannot read; pass each "
                         f"as a value of its own")
 
@@ -1524,19 +1125,12 @@ def _check_input_names(task, outputs):
     """Raise ValueError for a File that a task reads under a name that the task also gives another File it reads, or
     a file it writes."""
     named = {}
-    for ref in task._reads:
-        if (type(ref) is not File and type(ref) is not URL) or ref.name is None:
+    for symbol in task._reads.values():
+        name = symbol.name
+        if name is None or isinstance(symbol, TaskFile):
             continue
-        other = named.setdefault(ref.name, ref)
-        if other is not ref:
-            raise ValueError(f"{_label(task)} reads two files named {ref.name!r}: {other!r} and {ref!r}")
-        if _clashes_with_output(ref.name, outputs):
-            raise ValueError(f"{_label(task)} reads {ref!r} under the name of a file it writes")
-
-
-def _clashes_with_output(name, outputs):
-    """Return whether a sandbox name is one of outputs or a directory of one."""
-    for output in outputs:
-        if output == name or output.startswith(name + "/"):
-            return True
-    return False
+        other = named.setdefault(name, symbol)
+        if other is not symbol:
+            raise ValueError(f"{_label(task)} reads two files named {name!r}: {other!r} and {symbol!r}")
+        if any(output == name or output.startswith(name + "/") for output in outputs):
+            raise ValueError(f"{_label(task)} reads {symbol!r} under the name of a file it writes")

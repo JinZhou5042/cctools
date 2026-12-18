@@ -5,26 +5,24 @@
 """The TaskVine library that runs Python tasks on Workers, and the formats both sides share.
 
 This module is what a Worker's library process runs: prepare() when it starts, and run_node(), the library's only
-function, which every Python task calls without arguments. The Executor installs the library (install.py) and
-reads what tasks write with the functions here, so the manifest, result, selection, and failure formats live in one
-place.
+function, which every Python task calls without arguments. The Executor installs the library (remote.py) and reads what
+tasks write with the functions here, so the manifest, result, selection, and failure formats live in one place.
 
 The task sandbox holds a manifest at MANIFEST with the function and the arguments of the task, small ones serialized
-inside it, larger ones as staged files named by sandbox path, and references to results and files as they are, and the
-sandbox paths of the results and files the task reads. run_node() returns the function's result, which the TaskVine
-library writes to RESULT as {"Result", "Success", "Reason"}. A function that raises prints its traceback and its
-exception serialized (failure_report()), and ends the task process with a non-zero status, because the library
-otherwise reports exceptions with status zero. Local execution calls run_task() too, so both run a function alike.
+inside it, larger ones as staged files named by sandbox path, and tuples for the data that it reads (_Symbol._wire()),
+and the sandbox paths of that data. run_node() returns the function's result, which the TaskVine library writes to
+RESULT as {"Result", "Success", "Reason"}. A function that raises prints its traceback and its exception serialized
+(failure_report()), and ends the task process with a non-zero status, because the library otherwise reports exceptions
+with status zero. Local runs and builders of Expands use reader() too, so all of them give a function its arguments
+alike.
 
 A task that reads a result at exactly one place, through a selection such as node[k], needs only the selected value.
 The manifest of the task that produces the result may list selections, which run_node() writes each to a file of its
 own with save_selection(), and a task that reads one of them mounts only that file instead of the whole result.
 
-The library prepares itself once when it starts, in its own process: it imports the modules it was given, then loads
-the shared objects from one file, SHARED, which maps each name to the object serialized on its own, and the cached
-edata from another, EDATA_CACHE, which maps sandbox names of staged objects to their serialized bytes. Every task it
-forks inherits all of them, so tasks neither import those modules nor load those objects again, and a task reads a
-cached object instead of the file that its manifest names.
+The library prepares itself once when it starts, in its own process: it imports the modules it was given, then loads the
+shared objects from a file, SHARED, which maps each name to the object serialized on its own. Every task it forks
+inherits all of them, so tasks neither import those modules nor load those objects again.
 
 The library also learns objects from its tasks: a staged object, result, or selection whose load took a task at least
 LEARN_SECONDS is linked into the library sandbox and reported to the library (ndcctools.taskvine.utils.note_library()),
@@ -33,7 +31,6 @@ instead of loading the file each (_learn()).
 """
 
 import base64
-import collections
 import gc
 import hashlib
 import importlib
@@ -48,11 +45,7 @@ from pathlib import Path
 
 import cloudpickle
 
-from ndcctools.taskvine import utils as library_utils
-
-from .task import (
-    COMMAND_RESULT_LIMIT, URL, File, Shared, _Attribute, _EachRef, _NoSuchItem, _Ref, _Symbol, replace_symbols,
-)
+from .task import COMMAND_RESULT_LIMIT, _Attribute, _NoSuchItem, _Packed
 
 # Sandbox path of the manifest that describes the task.
 MANIFEST = "vine-graph-node.pkl"
@@ -60,8 +53,6 @@ MANIFEST = "vine-graph-node.pkl"
 RESULT = "outfile"
 # Library sandbox path of the shared objects.
 SHARED = "vine-graph-shared.pkl"
-# Library sandbox path of the cached edata.
-EDATA_CACHE = "vine-graph-edata-cache.pkl"
 # Sandbox path of what a Python task that runs as a standard task prepares itself from, as the library does when it
 # starts (run_standalone()).
 STANDALONE = "vine-graph-standalone.pkl"
@@ -74,8 +65,6 @@ _retry_on = None
 
 # The shared objects of this library process, by name, which forked tasks inherit.
 _shared = {}
-# The cached edata of this library process, by the sandbox name of its staged file, which forked tasks inherit.
-_edata = {}
 
 # Seconds that loading a file takes a task before the task reports the file to its library.
 LEARN_SECONDS = 0.01
@@ -116,26 +105,25 @@ START_FAILURE_MARK = "vine-graph-library-could-not-start "
 _start_failure = None
 
 
-def prepare(module_names, shared_path, edata_path=None, manager_identity=None, standalone=False):
+def prepare(module_names, shared_path, manager_identity=None, standalone=False):
     """Prepare this library process when it starts (_prepare()). A failure, such as a module that this Worker cannot
     import, is kept for the tasks to report instead of ending the process, because TaskVine would start the library
     again and again without telling the Manager why it failed. A standalone task (run_standalone()) prepares itself so
     for its one task."""
     global _start_failure
     try:
-        _prepare(module_names, shared_path, edata_path, manager_identity, standalone)
+        _prepare(module_names, shared_path, manager_identity, standalone)
     except Exception as error:
-        _start_failure = f"{START_FAILURE_MARK}{socket.gethostname()}\n{format_user_traceback(error, __file__)}"
+        _start_failure = f"{START_FAILURE_MARK}{socket.gethostname()}\n{format_user_traceback(error)}"
         # The library's own output keeps the failure too, for a Manager that watches library logs.
         sys.stdout.write(_start_failure)
         sys.stdout.flush()
 
 
-def _prepare(module_names, shared_path, edata_path, manager_identity, standalone=False):
-    """Check that this Worker can run the Manager's tasks, import the modules, then load the shared objects and the
-    cached edata, which may need them. Freezing what was loaded keeps the garbage collector from touching that memory,
-    so forked tasks share it instead of copying it. A standalone task forks nothing, so it skips that, the rehearsal,
-    and learning."""
+def _prepare(module_names, shared_path, manager_identity, standalone):
+    """Check that this Worker can run the Manager's tasks, import the modules, then load the shared objects, which may
+    need them. Freezing what was loaded keeps the garbage collector from touching that memory, so forked tasks share it
+    instead of copying it. A standalone task forks nothing, so it skips that, the rehearsal, and learning."""
     if manager_identity is not None:
         identity = runtime_identity()
         mismatched = [f"{key} {identity.get(key)} on this Worker but {value} on the Manager"
@@ -144,11 +132,8 @@ def _prepare(module_names, shared_path, edata_path, manager_identity, standalone
             raise RuntimeError("this Worker's environment does not match the Manager's: " + "; ".join(mismatched))
     for name in module_names:
         importlib.import_module(name)
-    for path, objects in ((shared_path, _shared), (edata_path, _edata)):
-        if path:
-            with open(path, "rb") as stream:
-                blobs = cloudpickle.load(stream)
-            objects.update((name, cloudpickle.loads(blob)) for name, blob in blobs.items())
+    if shared_path:
+        _shared.update((name, cloudpickle.loads(blob)) for name, blob in _load_pickle(shared_path).items())
     if standalone:
         return
     rehearse()
@@ -160,7 +145,9 @@ def _start_learning():
     """Let this library process learn objects from its tasks, when its runtime passes notes. The budget is a 32nd of
     the host's memory, at most 1 GB of files, because objects take more memory than their files."""
     global _learn_directory, _learn_budget
-    install = getattr(library_utils, "set_library_note_handler", None)
+    # Imported here and in _load_file(), because it loads the whole TaskVine Python API, which the program may not need.
+    from ndcctools.taskvine import utils
+    install = getattr(utils, "set_library_note_handler", None)
     if install is None:
         return
     try:
@@ -208,7 +195,9 @@ def _load_file(path, kind, loader):
             pass
         except OSError:
             return value
-        library_utils.note_library(name)
+        # The library process imported it already (_start_learning()).
+        from ndcctools.taskvine import utils
+        utils.note_library(name)
     return value
 
 
@@ -279,28 +268,22 @@ REHEARSALS = 4
 
 
 def rehearse():
-    """Run a small task in a scratch sandbox a few times. A forked task that runs code for the first time pays for
-    work that the library process could do once for all of them: the first check of a type against an abstract base
-    class, such as the Mapping check that finds references in arguments, walks every subclass of that class, and the
-    interpreter specializes code by writing to it, which makes the kernel copy the page in each task. Done here, the
-    answers and the specialized code are inherited by every task. A failure only leaves the work to the tasks. Return
-    whether the task ran."""
+    """Run a small task in a scratch sandbox a few times. A forked task that runs code for the first time pays for work
+    that the library process could do once for all of them: the interpreter specializes code by writing to it, which
+    makes the kernel copy the page in each task. Done here, the specialized code is inherited by every task. A failure
+    only leaves the work to the tasks. Return whether the task ran."""
     cwd = os.getcwd()
     sandbox = None
     try:
-        # Arguments may hold other containers, which the task below does not.
-        replace_symbols(([], set(), frozenset(), collections.deque()), lambda symbol: symbol)
         sandbox = tempfile.mkdtemp(prefix="vine-graph-rehearsal-", dir=cwd)
         os.chdir(sandbox)
         # A function defined outside any module is serialized by value, as functions of a user's script are.
         namespace = {}
         exec("def increment(value, step=1):\n    return value + step\n", namespace)
         save_result("result", 0)
-        manifest = {"objects": [cloudpickle.dumps(namespace["increment"]), cloudpickle.dumps(_Ref("parent")),
-                                cloudpickle.dumps(1)],
-                    "callable": 0, "args": [1], "kwargs": {"step": 2}, "scan": ((0,), ()),
-                    "inputs": {"parent": "result"},
-                    "selected": {}, "selections": [], "files": {}}
+        manifest = {"objects": [cloudpickle.dumps(namespace["increment"]), cloudpickle.dumps(1)], "callable": 0,
+                    "args": [("result", 1, ())], "kwargs": {"step": 1}, "inputs": {1: "result"}, "texts": [],
+                    "selected": {}, "selections": [], "files": {}, "outputs": ()}
         with open(MANIFEST, "wb") as stream:
             cloudpickle.dump(manifest, stream)
         for _ in range(REHEARSALS):
@@ -330,6 +313,15 @@ def load_text_result(path):
     """Read the result of a command task: the text it wrote to standard output, at most COMMAND_RESULT_LIMIT bytes."""
     with open(path, "rb") as stream:
         return stream.read(COMMAND_RESULT_LIMIT).decode("utf-8", "replace")
+
+
+def print_value():
+    """Write str() of what a command reads, which the arguments of the process tell: a file, whether it holds a pickled
+    result, the text of a command, or a selection, and the steps that select from it, serialized and encoded in base64.
+    A selection that the result lacks raises in the command, as in a Python task."""
+    path, kind, steps = sys.argv[1:]
+    value = {"result": load_result, "text": load_text_result, "selection": load_selection}[kind](path)
+    sys.stdout.write(str(_select(value, cloudpickle.loads(base64.b64decode(steps)))))
 
 
 def save_selection(path, result, steps):
@@ -382,16 +374,6 @@ def _portable_error(error):
         return RuntimeError("".join(traceback.format_exception_only(error)).strip())
 
 
-def file_identity(ref):
-    """Return the key under which a manifest lists the path of a File, with the name it was given, or of a task's output
-    file."""
-    if isinstance(ref, File):
-        return ("input", ref.path, ref.name)
-    if isinstance(ref, URL):
-        return ("url", ref.url, ref.name)
-    return ("output", ref.key, ref.path)
-
-
 def _select(value, steps):
     """Apply selection steps to a value: an attribute step reads the attribute, and an item step reads value[step],
     or, for an object that does not support items, such as a plain class instance or a dataclass, the attribute named
@@ -412,104 +394,88 @@ def _select(value, steps):
     return value
 
 
-# What run_task() finds for a result it did not load yet.
+# What reader() finds for a result it did not load yet.
 _MISSING = object()
 
 
 class _Each:
-    """What a function receives for a vg.Each: an iterable that loads each result only when the iteration reaches it
-    or an index asks for it, with load(ref), and keeps none, so the function's own references decide how long a result
+    """What a function receives for a vg.Each: an iterable that loads each result only when the iteration reaches it or
+    an index asks for it, with load(tuple), and keeps none, so the function's own references decide how long a result
     lives. Asking twice loads twice."""
 
-    __slots__ = ("_refs", "_load")
+    __slots__ = ("_results", "_load")
 
-    def __init__(self, refs, load):
-        self._refs = refs
+    def __init__(self, results, load):
+        self._results = results
         self._load = load
 
     def __len__(self):
-        return len(self._refs)
+        return len(self._results)
 
     def __iter__(self):
         load = self._load
-        for ref in self._refs:
-            yield load(ref)
+        for result in self._results:
+            yield load(result)
 
     def __getitem__(self, index):
         """Load the result at index (an int, negative counting from the end) each time it is asked for. A slice gives
         a vg.Each of those results, loaded as before."""
         if isinstance(index, slice):
-            return _Each(self._refs[index], self._load)
-        return self._load(self._refs[index])
+            return _Each(self._results[index], self._load)
+        return self._load(self._results[index])
 
     def __repr__(self):
-        return f"<vg.Each of {len(self._refs)} results>"
+        return f"<vg.Each of {len(self._results)} results>"
 
 
-def run_task(func, args, kwargs, load_task_result, file_path, load_shared_object, read_once=(), load_selected=None,
-             scan=None):
-    """Call func after replacing each reference in its arguments: a task result with load_task_result(key of the
-    task), a file with file_path(file_identity(file)), and a shared object with load_shared_object(name). Other
-    arguments reach func unchanged. A result or shared object read twice is one object. A task in read_once is read at
-    exactly one place, through a selection, and load_selected(task, steps) returns the selected value, by default
-    selected from load_task_result(task), so the whole result does not stay in memory while func runs. scan, the
-    positions and keywords of the arguments that may hold references, limits the search to them, and None searches
-    every argument. A vg.Each becomes an iterable that loads its results one at a time and keeps none of them."""
-    results = {}
-    shared = {}
-    if load_selected is None:
-        def load_selected(task, steps):
-            return _select(load_task_result(task), steps)
+def reader(load_task_result, file_path, load_shared_object, selected):
+    """Return the function that returns what a tuple in the arguments of a task stands for (_Symbol._wire()): a task
+    result from load_task_result(key of the task), with the selection steps applied, a file from file_path(tuple), a
+    shared object from load_shared_object(name), and for a vg.Each an iterable that loads its results one at a time and
+    keeps none of them. A result or shared object read twice is one object. selected holds the keys of the tasks read at
+    exactly one place, through a selection, with the file that holds the selected value (save_selection()), or None to
+    select from the whole result, which does not stay in memory while the function runs."""
+    objects = {}  # key of a task, or tuple of a shared object -> the object
 
-    def load(ref, keep):
-        task = ref.key
+    def load(wire, keep=False):
+        _, task, steps = wire
         try:
-            if task in read_once:
-                return load_selected(task, ref.steps)
-            value = results.get(task, _MISSING)
+            if selected.get(task) is not None:
+                return _load_file(selected[task], "s", load_selection)
+            value = objects.get(task, _MISSING)
             if value is _MISSING:
                 value = load_task_result(task)
-                if keep:
-                    results[task] = value
-            return _select(value, ref.steps)
+                if keep and task not in selected:
+                    objects[task] = value
+            return _select(value, steps)
         except _NoSuchItem as error:
             # The Executor names the task whose result has no such item.
             error.task = task
             raise
 
-    def load_each(ref):
-        return load(ref, False)
+    def read(wire):
+        kind = wire[0]
+        if kind == "result":
+            return load(wire, True)
+        if kind == "each":
+            return _Each(wire[1], load)
+        if kind != "shared":
+            return file_path(wire)
+        if wire not in objects:
+            objects[wire] = load_shared_object(wire[1])
+        return objects[wire]
 
-    def replace(ref):
-        if isinstance(ref, Shared):
-            if ref.name not in shared:
-                shared[ref.name] = load_shared_object(ref.name)
-            return shared[ref.name]
-        if isinstance(ref, _Ref):
-            return load(ref, True)
-        if isinstance(ref, _EachRef):
-            return _Each(ref.refs, load_each)
-        return file_path(file_identity(ref))
-
-    # Replacing all arguments at once keeps an object passed as several arguments one object. An object that holds no
-    # reference stays as it is, also inside an argument that is searched.
-    if scan is None:
-        args, kwargs = replace_symbols((tuple(args), dict(kwargs)), replace)
-    elif scan[0] or scan[1]:
-        positions, names = scan
-        found, named = replace_symbols((tuple(args[index] for index in positions), {name: kwargs[name] for name in names}),
-                                       replace)
-        args = list(args)
-        for index, value in zip(positions, found):
-            args[index] = value
-        kwargs = {**kwargs, **named}
-    return func(*args, **kwargs)
+    return read
 
 
-def format_user_traceback(error, *runner_files):
+# The files of the code that calls task functions, whose frames a traceback for users leaves out.
+_RUNNER_FILES = tuple(str(Path(__file__).with_name(name)) for name in ("library.py", "task.py", "local.py", "runner.py"))
+
+
+def format_user_traceback(error):
     """Return the traceback of an exception without the frames of the runner files that called the task function."""
     frames = error.__traceback__
-    while frames is not None and frames.tb_frame.f_code.co_filename in runner_files:
+    while frames is not None and frames.tb_frame.f_code.co_filename in _RUNNER_FILES:
         frames = frames.tb_next
     return "".join(traceback.format_exception(type(error), error, frames))
 
@@ -520,9 +486,9 @@ FAILURE_MARK = "\nvine-graph-exception "
 FAILURE_LIMIT = 65536
 
 
-def failure_report(error, *runner_files):
+def failure_report(error):
     """Return the traceback of an exception that a task raised, followed by the exception serialized on one line."""
-    report = format_user_traceback(error, *runner_files)
+    report = format_user_traceback(error)
     try:
         data = cloudpickle.dumps(error)
     except Exception:
@@ -560,7 +526,7 @@ def run_node():
     except BaseException as error:
         # The status tells C whether the task may be tried again. Only an exception of a class of retry_on, matched as
         # an except clause matches it, says so, so a function that exits with that status itself does not.
-        _exit(failure_report(error, __file__), RETRY_STATUS if _retry_on and isinstance(error, _retry_on) else 1)
+        _exit(failure_report(error), RETRY_STATUS if _retry_on and isinstance(error, _retry_on) else 1)
 
 
 def _exit(report, status):
@@ -578,10 +544,10 @@ def run_standalone():
     failure exits as run_node() exits."""
     try:
         with open(STANDALONE, "rb") as stream:
-            module_names, shared_path, edata_path, identity = cloudpickle.load(stream)
+            module_names, shared_path, identity = cloudpickle.load(stream)
     except BaseException as error:
-        _exit(failure_report(error, __file__), 1)
-    prepare(module_names, shared_path, edata_path, identity, standalone=True)
+        _exit(failure_report(error), 1)
+    prepare(module_names, shared_path, identity, standalone=True)
     try:
         from threadpoolctl import threadpool_limits
         threadpool_limits(limits=max(1, int(os.environ.get("CORES", "1"))))
@@ -591,71 +557,60 @@ def run_standalone():
     try:
         save_result(RESULT, output)
     except BaseException as error:
-        _exit(failure_report(RuntimeError(f"its result cannot be serialized: {error}"), __file__), 1)
+        _exit(failure_report(RuntimeError(f"its result cannot be serialized: {error}")), 1)
     _exit("", 0)
 
 
 def _run_node():
     global _retry_on
-    with open(MANIFEST, "rb") as stream:
-        manifest = cloudpickle.load(stream)
+    manifest = _load_pickle(MANIFEST)
     _retry_on = manifest.get("retry_on")
-    objects = {}
-
-    def load(entry):
-        # An entry is the index of an object serialized inside the manifest, the sandbox path of a staged file, which
-        # the library may hold already, a tuple of the key of the task whose whole result the argument is, or another
-        # reference to data the task reads, which the manifest holds as it is.
-        if type(entry) is tuple:
-            return _Ref(*entry)
-        if isinstance(entry, _Symbol):
-            return entry
-        if entry not in objects:
-            if isinstance(entry, int):
-                # A number, None, or string is held as it is (remote._LITERAL_TYPES), and any other object as bytes.
-                value = manifest["objects"][entry]
-                objects[entry] = cloudpickle.loads(value) if type(value) is bytes else value
-            elif entry in _edata:
-                objects[entry] = _edata[entry]
-            else:
-                objects[entry] = _load_file(entry, "e", _load_pickle)
-        return objects[entry]
-
-    texts = manifest.get("texts", ())
-
-    def load_task_result(task):
-        # The result of a command task is the text of its standard output.
-        if texts and task in texts:
-            return load_text_result(manifest["inputs"][task])
-        return _load_file(manifest["inputs"][task], "r", load_result)
-
-    def load_selected(task, steps):
-        # A result read only through a selection is either a file of its own or selected from the whole result.
-        path = manifest["selected"][task]
-        if path is None:
-            return _select(load_task_result(task), steps)
-        return _load_file(path, "s", load_selection)
-
-    function = load(manifest["callable"])
-    args = tuple(load(task_path) for task_path in manifest["args"])
-    kwargs = {name: load(task_path) for name, task_path in manifest["kwargs"].items()}
-    # A function may change its working directory, so it receives the paths of its files in the sandbox as absolute
-    # paths, as a local Executor gives them, and the selections and the result are written to the sandbox afterwards.
     sandbox = os.getcwd()
-    files = manifest["files"]
     try:
-        output = run_task(function, args, kwargs, load_task_result,
-                          lambda identity: os.path.join(sandbox, files[identity]), _shared.__getitem__,
-                          manifest["selected"], load_selected, manifest.get("scan"))
+        output = _call(manifest, sandbox)
     finally:
+        # The function may have changed the working directory.
         os.chdir(sandbox)
-    del function, args, kwargs
-    objects.clear()
     # A declared file that the function did not write fails the task as the function's own error, as in a local
     # Executor, instead of an attempt that TaskVine retries.
-    for path in manifest.get("outputs", ()):
-        if not os.path.lexists(os.path.join(sandbox, path)):
+    for path in manifest["outputs"]:
+        if not os.path.lexists(path):
             raise FileNotFoundError(f"the function did not write its output {path!r}")
     for steps, path in manifest["selections"]:
         save_selection(path, output, steps)
     return output
+
+
+def _call(manifest, sandbox):
+    """Load the function and the arguments of a manifest, which go when this returns, and call the function."""
+    inputs, files = manifest["inputs"], manifest["files"]
+
+    def load_task_result(task):
+        # The result of a command task is the text of its standard output.
+        if task in manifest["texts"]:
+            return load_text_result(inputs[task])
+        return _load_file(inputs[task], "r", load_result)
+
+    # A function may change its working directory, so it receives absolute paths, as in a local Executor.
+    read = reader(load_task_result, lambda wire: os.path.join(sandbox, files[wire]), _shared.__getitem__,
+                  manifest["selected"])
+    objects = {}
+
+    def load(entry):
+        # An entry is a tuple for data that the task reads, the sandbox path of a staged file, which the library may
+        # hold already, or the index of an object in the manifest. That holds a number, None, or a string as it is
+        # (remote._LITERAL_TYPES), and any other object as bytes.
+        if type(entry) is tuple:
+            return read(entry)
+        if entry not in objects:
+            if type(entry) is str:
+                value = _load_file(entry, "e", _load_pickle)
+            else:
+                value = manifest["objects"][entry]
+                if type(value) is bytes:
+                    value = cloudpickle.loads(value)
+            objects[entry] = value.load(read) if type(value) is _Packed else value
+        return objects[entry]
+
+    return load(manifest["callable"])(*map(load, manifest["args"]),
+                                      **{name: load(entry) for name, entry in manifest["kwargs"].items()})

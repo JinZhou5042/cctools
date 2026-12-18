@@ -12,24 +12,18 @@ import os
 import sys
 import time
 import types
+import uuid
 
 import cloudpickle
 
-from . import digest as _digest_module, install, library
-from .task import (
-    _LEAF_TYPE_SET, Command, Expand, File, Function, Shared, TaskError, URL, _COMPLETED, _EachRef, _FileRef, _READ,
-    _RUNNING, _Ref, _Executable, _Lasting, _kind, _label, _plain,
-)
-from .runner import (
-    EDATA_CACHE, _capi, _check_task, _load_result, _Lock, _NO_CONTEXT, _open_lock, _open_runners,
-    _references, _Runner, _written_size, capi,
-)
+from . import digest as _digest_module, library
+from .task import Command, Expand, Function, TaskError, _COMPLETED, _Executable, _Lasting, _READ, _RUNNING, _Symbol, _label
+from .runner import _capi, _check_task, _load_result, _Lock, _open_lock, _open_runners, _Runner, _store_names, capi
 
 # The shell command line of a Python task that runs as a standard task, as a task of a Function with GPUs does
 # (library.run_standalone()). The shell does not exec Python, so a Python killed by signal N exits with 128 + N, which C
 # tells apart from an exit status.
 _STANDALONE_LINE = "python -c 'from ndcctools.vine_graph import library; library.run_standalone()'"
-
 
 # Bytes up to which a serialized function or argument travels inside the manifest of its task. Larger objects become
 # staged files, which every task that passes the same object shares. A file takes at least one 4 KiB page on disk, so a
@@ -40,44 +34,9 @@ INLINE_LIMIT = 4096
 # object is serialized for each task, so a mutable argument changed between runs reaches later tasks.
 _SHARED_INLINE_TYPES = (types.FunctionType, type)
 
-# Arguments that stand for data the task reads, which the manifest holds as they are. A reference to a whole result, the
-# most common argument, is held as a tuple of the key of its task, which the pickler writes without a reducer.
-_REFERENCE_TYPES = (_Ref, _EachRef, _FileRef, File, URL, Shared)
-
 # Immutable values that the manifest holds as they are: numbers, None, and strings. Bytes are serialized, so the library
 # tells an object it loads from a value it takes as it is.
 _LITERAL_TYPES = frozenset((int, float, bool, complex, type(None), str))
-
-
-class _Serialized:
-    """A pickle target that keeps the first limit bytes in memory and moves everything to a file at path only when the
-    pickle grows past them."""
-
-    def __init__(self, path, limit):
-        self.path = path
-        self.limit = limit
-        self.buffer = bytearray()
-        self.stream = None
-
-    def write(self, data):
-        if self.stream is None:
-            size = _written_size(data)
-            if len(self.buffer) + size <= self.limit:
-                self.buffer += data
-                return size
-            self.stream = open(self.path, "wb")
-            self.stream.write(self.buffer)
-            self.buffer = None
-        return self.stream.write(data)
-
-    def close(self):
-        if self.stream is not None:
-            self.stream.close()
-
-    def discard(self):
-        if self.stream is not None:
-            self.stream.close()
-            os.unlink(self.path)
 
 
 class _Staged:
@@ -89,7 +48,7 @@ class _Staged:
     def __init__(self, value, name, path, data):
         self.value = value
         self.name = name  # its name in sandboxes, or None when it travels in manifests
-        self.path = path  # its local file, or None, as for an object that the library loads
+        self.path = path  # its local file, or None
         self.data = data  # its bytes when it travels in manifests, or None
         self.holders = 0  # how often Tasks that exist pass it
         self.node = 0  # the latest node that passed it, of the Tasks that are gone
@@ -97,23 +56,10 @@ class _Staged:
         self.digest = None  # its digest for a later run, or the NotCacheable that it raised, once a task needed it
 
 
-class _StoreWrite:
-    """The step that writes the entry of a task of cache=True, once its outputs are at the Manager."""
-
-    __slots__ = ("key", "label", "node", "names")
-
-    def __init__(self, task):
-        self.key = task._store[0]
-        self.label = _label(task)
-        self.node = task._node
-        self.names = _store_names(task)
-
-
 class _Remote(_Runner):
     """The runner of an Executor on TaskVine Workers that connect to port, or to the Manager named name through the
-    catalog. The library on each Worker imports library_modules, loads shared and, with edata-cache in params, the
-    smallest function and argument objects of the first submission when it starts. Command tasks run as standard
-    TaskVine tasks. The other arguments are those of the Executor."""
+    catalog. The library on each Worker imports library_modules and loads shared when it starts. Command tasks run as
+    standard TaskVine tasks. The other arguments are those of the Executor."""
 
     def __init__(self, port=capi.VINE_GRAPH_DEFAULT_PORT, name=None, *, output_dir="./outputs", library_modules=(),
                  library_files=None, shared=None, params=None, ssl=None, staging_path=None,
@@ -124,13 +70,9 @@ class _Remote(_Runner):
         self._numbers = itertools.count(1)  # of staged objects, which names them in sandboxes
         self._claimed = False  # it is the one runner on Workers of the process, until it is closed
         self._work_dir = None  # what the runner writes for itself, which goes with the run
-        params = dict(params or {})
-        # Until the first submission decides the cached edata, the library waits to be installed.
-        self._edata_cache = params.pop(EDATA_CACHE, 0)
-        self._edata_path = None  # the file of the cached edata
         # What the library and a Python task that runs as a standard task load: modules, {local path: sandbox name}
-        self._modules = [install.module_name(module) for module in library_modules]
-        self._files = dict(library_files or {})
+        self._modules = [_module_name(module) for module in library_modules]
+        self._files = {os.path.abspath(path): name for path, name in (library_files or {}).items()}
         for local in self._files:
             if not os.path.exists(local):
                 raise FileNotFoundError(f"Local file {local} not found")
@@ -148,13 +90,11 @@ class _Remote(_Runner):
                 _remove_files(os.path.join(run_info_path, run_info_template))
             self._open(_options_of(port, name, ssl, staging_path, run_info_path, run_info_template, resume))
             self._work_dir = capi.vine_graph_executor_get_directory(self._executor)
-            self._share()
-            for setting, value in params.items():
+            for setting, value in (params or {}).items():
                 capi.vine_graph_executor_tune(self._executor, setting, str(value))
-            if not self._edata_cache:
-                self._install_library()
+            self._install_library()
         except BaseException:
-            self._close(True)
+            self.close(True)
             raise
 
     def _close_executor_on(self, port):
@@ -163,10 +103,10 @@ class _Remote(_Runner):
         with _open_lock:
             others = [other for other in _open_runners if other is not self and other._process == self._process]
         for other in others:
-            if not other._closed and other.port is not None and other.port == port:
+            if not other.closed and other.port is not None and other.port == port:
                 print(f"vine_graph: closing the open Executor on port {port}", file=sys.stderr)
                 other._closed_for_port = port
-            if other._closed or other._closed_for_port is not None:
+            if other.closed or other._closed_for_port is not None:
                 other.close()
 
     def _claim_slot(self):
@@ -181,36 +121,35 @@ class _Remote(_Runner):
                                        "One Executor runs any number of tasks at once.")
             self._claimed = True
 
-    def _share(self):
-        """Add the shared objects to the files of the library."""
+    def _install_library(self):
+        """Give C the library, which calls library.prepare() when it starts on a Worker and library.run_node() for each
+        task."""
         if self._shared:
             path = os.path.join(self._work_dir, library.SHARED)
-            install.save_objects(path, self._shared)
+            with open(path, "wb") as stream:
+                cloudpickle.dump(self._shared, stream)
             self._files[path] = library.SHARED
             # Workers load the shared objects from the library's file, so this process keeps only their names.
             self._shared = dict.fromkeys(self._shared)
+        # Loading poncho takes time, which a program without an Executor on Workers does not need.
+        from ndcctools.poncho import package_serverize
 
-    def _install_library(self):
-        """Give C the library, which loads the cached edata, if any, when it starts on a Worker."""
-        files = self._files
-        if self._edata_path:
-            files[self._edata_path] = library.EDATA_CACHE
-        library_name = install.unique_name()
-        generated = install.generate(self._work_dir, library_name, self._context())
-        inputs = [self._mount(path, name) for path, name in (*generated.items(), *files.items())]
+        # An Executor never reaches a library of an earlier one that Workers have not removed yet.
+        name = f"vine-graph-{uuid.uuid4().hex}"
+        code, info = (os.path.join(self._work_dir, file) for file in ("library_code.py", "library_info.clpk"))
+        package_serverize.generate_library(
+            library_cache_path=self._work_dir, library_code_path=code, library_env_path=None, library_info_path=info,
+            functions=[library.run_node], library_name=name, need_pack=False, exec_mode="fork",
+            library_context_info=[library.prepare, self._context(), {}])
+        files = {code: "library_code.py", info: "library_info.clpk", **self._files}
         if _capi.vine_graph_executor_set_library(self._executor, library.run_node.__name__, (
-                library_name, install.COMMAND, None, 0, (), inputs, None, None)) != 0:
+                name, "python library_code.py", None, 0, (), _mounts(files), None,
+                None)) != 0:
             raise RuntimeError("could not install the library that runs Python tasks")
 
     def _context(self):
         """Return the arguments of library.prepare()."""
-        return [self._modules, library.SHARED if self._shared else None,
-                library.EDATA_CACHE if self._edata_path else None, library.runtime_identity()]
-
-    @staticmethod
-    def _mount(path, name):
-        """Return how C mounts a local file under a sandbox name."""
-        return (0, 0, os.path.abspath(path), None, name)
+        return [self._modules, library.SHARED if self._shared else None, library.runtime_identity()]
 
     def _release(self):
         self._staged.clear()
@@ -225,47 +164,12 @@ class _Remote(_Runner):
 
     # Submission.
 
-    def submit(self, owner, order, readers):
-        if not self._edata_cache or not order:
-            super().submit(owner, order, readers)
-            return
-        # The objects of the first submission decide what the library loads, so all of it is staged first.
-        plans = [(task, self._plan_or_fail(task, readers[task])) for task in order
-                 if self._take(owner, task, readers[task])]
-        cached = self._cache_edata()
-        self._install_library()
-        self._edata_cache = 0
-        # The library holds the cached objects, so tasks neither mount nor fetch their files.
-        self._send_all([(task, (command, flags, [mount for mount in inputs or () if mount[4] not in cached], adopt, error))
-                        for task, (command, flags, inputs, adopt, error) in plans], True)
-
-    def _cache_edata(self):
-        """Write the smallest staged objects that fit in edata-cache bytes to the file the library loads, and return their
-        sandbox names."""
-        chosen = {}
-        total = 0
-        # Equal sizes keep the order of staging.
-        for staged in sorted((staged for staged in self._staged.values() if staged.path),
-                             key=lambda staged: os.path.getsize(staged.path)):
-            total += os.path.getsize(staged.path)
-            if total > self._edata_cache:
-                break
-            with open(staged.path, "rb") as stream:
-                chosen[staged.name] = stream.read()
-            # Only the library's file holds the object from now on.
-            _capi.vine_graph_executor_drop_file(self._executor, staged.path)
-            staged.path = None
-        if chosen:
-            self._edata_path = os.path.join(self._work_dir, library.EDATA_CACHE)
-            install.save_objects(self._edata_path, chosen)
-        return chosen
-
     def _chains(self, task, readers):
         """Return the distinct selections of a task's result that readers, the tasks submitted with it that read it, read
         at exactly one place. The task writes each to a file of its own, which those readers mount instead of the whole
         result. A reader submitted later mounts such a file when it reads the same selection, and the whole result
         otherwise."""
-        if not readers or _kind(task) is not Function:
+        if not readers or not isinstance(task, Function):
             return None
         chains = {}
         for reader in readers:
@@ -277,21 +181,23 @@ class _Remote(_Runner):
 
     def _plan(self, task, readers):
         _check_task(task, self._shared)
-        kind = _kind(task)
-        if kind is Expand:
-            # Its builder runs here once C brought what it reads.
-            return None, capi.VINE_GRAPH_TASK_CLIENT, self._result_inputs(task), None, None
+        if isinstance(task, Expand):
+            # Its builder runs here once C brought what it reads, and finds local files where they are.
+            reads = [(parent._node, 0) for parent in task._results]
+            reads.extend((file.task._node, file.output) for wire, file in task._reads.items() if wire[0] == "output")
+            return None, capi.VINE_GRAPH_TASK_CLIENT, _step_inputs(reads), None, None
+        names = self._file_names(task)
+        inputs = [(file.task._node, file.output, None, None, names[wire]) if wire[0] == "output" else
+                  (0, 0, wire[1], None, names[wire]) for wire, file in task._reads.items()]
         self._look_up(task)
         flags = 0
-        if kind is Command:
-            command, results, files = self._command_line(task, "python3", selection_files=True)
-            inputs = [(parent._node, parent._chains[chain][0] if chain is not None else 0, None, None, path)
-                      for path, parent, chain in results]
-            inputs.extend(map(self._file_input, files))
+        if isinstance(task, Command):
+            command, results = self._command_line(task, "python3", names)
+            inputs.extend((source._node, output, None, None, path) for path, (source, output) in results.items())
         else:
             command = None
-            inputs = self._stage_call(task, task)
-            if task._options.gpus:
+            inputs.extend(self._stage_call(task, task, names))
+            if task.gpus:
                 # A Python task with GPUs runs as a standard task, which loads what the library loads when it starts, from
                 # files of the same names.
                 command = _STANDALONE_LINE
@@ -306,182 +212,116 @@ class _Remote(_Runner):
             flags |= capi.VINE_GRAPH_TASK_WANTED
         return command, flags, inputs, adopt, None
 
-    def _digest(self, task):
-        return None if self._digests is None else self._digests.of(task)
-
     def _send(self, task, plan, step=0):
         super()._send(task, plan, step)
         if task._store is not None and task._store[1] is None and plan[4] is None:
-            self._write_later(task)
+            # It missed the store, and the step of another node writes its results there.
+            node = _capi.vine_graph_executor_new_node(self._executor)
+            self._expect(node, task)
+            self._submit_node(node, (None, None, None, capi.VINE_GRAPH_TASK_CLIENT | capi.VINE_GRAPH_TASK_HIDDEN, (),
+                                     _step_inputs((task._node, output) for output in range(len(_store_names(task)))),
+                                     None, None))
+            _capi.vine_graph_executor_drop(self._executor, node)
 
-    def _write_later(self, task):
-        """Submit the step that writes the results of a task that missed the store there."""
-        step = _StoreWrite(task)
-        node = _capi.vine_graph_executor_new_node(self._executor)
-        self._expect(node, step)
-        self._submit_node(node, (None, None, None, capi.VINE_GRAPH_TASK_CLIENT | capi.VINE_GRAPH_TASK_HIDDEN, (),
-                                 [(task._node, output, None, None, str(output)) for output in range(len(step.names))],
-                                 None, None))
-        _capi.vine_graph_executor_drop(self._executor, node)
-
-    def _result_inputs(self, task):
-        """Return what the step of an Expand reads: the whole results and the files of other tasks."""
-        inputs = [(parent._node, 0, None, None, f"r{parent._node}") for parent in task._results or ()]
-        parents = _references(task)
-        for ref in task._reads or ():
-            if type(ref) is _FileRef:
-                parent = parents[ref.key]
-                output = parent._outputs[ref.path].output
-                inputs.append((parent._node, output, None, None, f"f{parent._node}-{output}"))
-        return inputs
-
-    def _stage_call(self, task, holder):
-        """Stage the function, arguments, and manifest of a call, which the Task holder keeps, and return what it mounts."""
-        func, args, kwargs = task._func, task._args, task._kwargs
+    def _stage_call(self, task, holder, names):
+        """Stage the function, arguments, and manifest of a call, which the Task holder keeps, and return what it mounts
+        besides its files, which names names (_file_names())."""
         held = holder._held = []
-        files = {}
         mounts = []
-        if task._reads:
-            parents = _references(task)
-            identities = {library.file_identity(ref): ref for ref in task._reads}
-            sandbox_names = self._file_names(task, identities)
-            for identity, ref in identities.items():
-                files[identity] = path = sandbox_names[identity]
-                source = parents[ref.key] if type(ref) is _FileRef else None
-                mounts.append(self._file_input((identity, path, source)))
-        inline = []
-        entries = {}  # id of an object -> its manifest entry
-        stage = self._manifest_entry
-        # A reference to a whole result, the most common argument, is held without a call of _manifest_entry().
-        manifest_args = [(value.key,) if type(value) is _Ref and not value.steps
-                         else stage(value, entries, held, inline, mounts) for value in args]
-        manifest_kwargs = {argument: stage(value, entries, held, inline, mounts) for argument, value in kwargs.items()}
-        # The library replaces the references in arguments that may hold them: references, and the copies the task
-        # stored of containers that held symbols. An argument stored as it was passed holds none (task._plain).
-        plain = _plain
+        objects = []
+        entries = {}  # id of an object -> its entry in the manifest, so one passed as several arguments is staged once
 
-        def holds_references(value):
-            kind = type(value)
-            if kind in _LEAF_TYPE_SET:
-                return False
-            if kind in _REFERENCE_TYPES:
-                return True
-            entry = plain.get(id(value))
-            return entry is None or entry[0] is not value
+        def entry(value):
+            """Return how the manifest refers to the function or an argument (library._call())."""
+            if isinstance(value, _Symbol):
+                return value._wire()
+            known = entries.get(id(value))
+            if known is not None:
+                return known
+            data = value
+            if type(value) not in _LITERAL_TYPES or (type(value) is str and len(value) > INLINE_LIMIT):
+                staged = self._stage(value, held)
+                data = staged.data
+                if data is None:
+                    mounts.append((0, 0, staged.path, None, staged.name))
+                    entries[id(value)] = staged.name
+                    return staged.name
+            objects.append(data)
+            entries[id(value)] = len(objects) - 1
+            return len(objects) - 1
 
-        scan = (tuple(index for index, value in enumerate(args) if holds_references(value)),
-                tuple(argument for argument, value in kwargs.items() if holds_references(value)))
+        args = [entry(value) for value in task._args]
+        kwargs = {name: entry(value) for name, value in task._kwargs.items()}
         # A result that the task reads at exactly one place, through a selection, is selected, and the task mounts the
         # producer's file of that selection when the producer writes one, instead of the whole result.
-        selected = {}
-        read_once = task._selections
-        texts = []  # keys of the Command tasks whose results the task reads, which are text
+        selected = dict.fromkeys(task._selections or ())
         inputs = {}
-        for parent in task._results or ():
-            ref = parent.key
-            if _kind(parent) is Command:
-                texts.append(ref)
-            if read_once and ref in read_once:
-                chain = read_once[ref][0]
-                if chain is not None and parent._chains and chain in parent._chains:
-                    selected[ref] = f"vine-graph-selection-{parent._node}"
-                    mounts.append((parent._node, parent._chains[chain][0], None, None, selected[ref]))
-                    continue
-                selected[ref] = None
-            inputs[ref] = path = f"vine-graph-result-{parent._node}"
-            mounts.append((parent._node, 0, None, None, path))
-        chains = task._chains
+        for parent in task._results:
+            output = self._selected_output(task, parent)
+            path = f"vine-graph-{'result' if output is None else 'selection'}-{parent._node}"
+            mounts.append((parent._node, output or 0, None, None, path))
+            (inputs if output is None else selected)[parent.key] = path
         manifest = {
-            "objects": inline,
-            "callable": stage(func, entries, held, inline, mounts),
-            "args": manifest_args,
-            "kwargs": manifest_kwargs,
-            "scan": scan,
+            "objects": objects,
+            "callable": entry(task._func),
+            "args": args,
+            "kwargs": kwargs,
             "inputs": inputs,
             "selected": selected,
-            "selections": [(steps, path) for _, steps, path in chains.values()] if chains else [],
-            "files": files,
-            "texts": texts,
+            "selections": [(steps, path) for _, steps, path in (task._chains or {}).values()],
+            "files": names,
+            # The tasks whose results are text.
+            "texts": [parent.key for parent in task._results if isinstance(parent, Command)],
             # The files that the function writes, which the library checks for after the call.
             "outputs": tuple(task._outputs or ()),
         }
-        options = task._options
-        if options.retries:
+        if task._settings.retries:
             # The exceptions after which the library tells C that the task may be tried again.
-            manifest["retry_on"] = options.retry_on
-        mounts.append((0, 0, None, self._pickler.dumps(manifest), library.MANIFEST))
+            manifest["retry_on"] = task._settings.retry_on
+        mounts.append((0, 0, None, cloudpickle.dumps(manifest), library.MANIFEST))
         return mounts
-
-    def _file_input(self, file):
-        """Return how C mounts a file that a task reads, given by its identity, sandbox path, and the Task that writes it,
-        or None."""
-        identity, path, source = file
-        if source is not None:
-            return (source._node, source._outputs[identity[2]].output, None, None, path)
-        return (0, 0, identity[1], None, path)
 
     def _standalone_inputs(self):
         """Return how C mounts the files that a Python task that runs as a standard task loads at start: what
-        library.run_standalone() prepares from, the shared objects, the cached edata, and the library files under their
-        library names."""
+        library.run_standalone() prepares from, the shared objects, and the library files under their library names."""
         if self._standalone is None:
             context = os.path.join(self._work_dir, library.STANDALONE)
             with open(context, "wb") as stream:
                 cloudpickle.dump(self._context(), stream)
-            self._standalone = [self._mount(path, name)
-                                for path, name in ((context, library.STANDALONE), *self._files.items())]
+            self._standalone = _mounts({context: library.STANDALONE, **self._files})
         return self._standalone
 
-    def _manifest_entry(self, value, entries, held, inline, mounts):
-        """Return how the manifest of a task refers to its function or an argument value. entries maps the id of each
-        object the task passes to its entry, so an object passed as several arguments is staged once."""
-        kind = type(value)
-        if kind is _Ref and not value.steps:
-            return (value.key,)
-        if kind in _REFERENCE_TYPES:
-            return value
-        if kind in _LITERAL_TYPES and (kind is not str or len(value) <= INLINE_LIMIT):
-            inline.append(value)
-            return len(inline) - 1
-        entry = entries.get(id(value))
-        if entry is None:
-            entry = entries[id(value)] = self._stage_argument(value, held, inline, mounts)
-        return entry
-
-    def _stage_argument(self, value, held, inline, mounts):
-        """Return how the manifest refers to the function or an argument of a task: the index of its bytes in inline
-        when it is small, or else the sandbox name of its staged file, which is added to mounts. What an earlier task that
-        may still run staged of the same object is used again, and is added to held."""
+    def _stage(self, value, held):
+        """Return the _Staged of the function or an argument of a task, which is added to held when tasks share it. What
+        an earlier task that may still run staged of the same object is used again."""
         gone = []
         with self._staging:
             staged = self._find_staged(value, held, gone)
         gone.clear()
-        if staged is None:
+        if staged is not None:
+            return staged
+        # The data of a large array is a piece of its own, which is not copied.
+        pieces = []
+        cloudpickle.dump(value, types.SimpleNamespace(write=pieces.append))
+        if sum(memoryview(piece).nbytes for piece in pieces) <= INLINE_LIMIT:
+            staged = _Staged(value, None, None, b"".join(pieces))
+            if not isinstance(value, _SHARED_INLINE_TYPES):
+                return staged
+        else:
             name = f"vine-graph-edata-{next(self._numbers)}"
-            target = _Serialized(os.path.join(self._work_dir, name), INLINE_LIMIT)
+            path = os.path.join(self._work_dir, name)
             try:
-                self._pickler.dump(value, target)
-                target.close()
+                with open(path, "wb") as stream:
+                    stream.writelines(pieces)
             except BaseException:
-                target.discard()
+                _unlink(path)
                 raise
-            if target.stream is not None:
-                staged = _Staged(value, name, target.path, None)
-            elif isinstance(value, _SHARED_INLINE_TYPES):
-                staged = _Staged(value, None, None, bytes(target.buffer))
-            else:
-                inline.append(bytes(target.buffer))
-                return len(inline) - 1
-            with self._staging:
-                staged.holders = 1
-                self._staged[id(value)] = staged
-                held.append(staged)
-        if staged.name is None:
-            inline.append(staged.data)
-            return len(inline) - 1
-        if staged.path:
-            mounts.append((0, 0, staged.path, None, staged.name))
-        return staged.name
+            staged = _Staged(value, name, path, None)
+        with self._staging:
+            staged.holders = 1
+            self._staged[id(value)] = staged
+            held.append(staged)
+        return staged
 
     def _staged_copy(self, value):
         """Return the _Staged of an object that tasks share, or None."""
@@ -542,33 +382,31 @@ class _Remote(_Runner):
 
     # Steps.
 
-    def _do(self, node, step):
-        if type(step) is _StoreWrite:
-            self._write_entry(step)
-            self._end_step(node)
+    def _do(self, node, task):
+        if node == task._node:
+            self._expand(task)
             return
-        sources = _references(step)
+        self._store_outputs(task, (self._read_input(task._node, output) for output in range(len(_store_names(task)))))
+        self._end_step(node)
 
-        def load_task_result(key):
-            return _load_result(sources[key], self._read_input(sources[key]._node, 0))
+    def _load(self, task):
+        return _load_result(task, self._read_input(task._node, 0))
 
-        def file_path(identity):
-            if identity[0] != "output":
-                return identity[1]
-            source = sources[identity[1]]
-            fetched = self._read_input(source._node, source._outputs[identity[2]].output)
-            if not isinstance(fetched, bytes):
-                return fetched
-            path = os.path.join(self._work_dir, f"expand-{source._node}-{os.path.basename(identity[2])}")
-            self.save(fetched, path)
-            return path
-
-        self._expand(step, load_task_result, file_path, _NO_CONTEXT)
+    def _output_path(self, file):
+        fetched = self._read_input(file.task._node, file.output)
+        if not isinstance(fetched, bytes):
+            return fetched
+        path = os.path.join(self._work_dir, f"expand-{file.task._node}-{os.path.basename(file.name)}")
+        self.save(fetched, path)
+        return path
 
     def _plan_gather(self, task, tasks):
+        # A task that the library runs takes the place of the Expand, which has no further step.
         gather = Function(library.gather, *tasks)
         gather._flags |= _READ
-        return 0, self._stage_call(gather, task), self._digest(gather)
+        mounts, digest = self._stage_call(gather, task, {}), self._digest(gather)
+        del self._steps[task._node]
+        return 0, mounts, digest
 
     def _read_input(self, node, output):
         """Return an output that the step of a node reads, which C brought before it handed the step out."""
@@ -579,16 +417,6 @@ class _Remote(_Runner):
             if status != capi.VINE_GRAPH_WAIT_TIMEOUT:
                 self.check_running()
                 raise RuntimeError("a result that it reads was lost")
-
-    def _write_entry(self, step):
-        try:
-            self._store.write(step.key, [(name, self._read_input(step.node, output))
-                                         for output, name in enumerate(step.names)])
-        except Exception as error:
-            if self._closed:
-                return
-            print(f"vine_graph: the store could not keep the result of {step.label}: {error}", file=sys.stderr,
-                  flush=True)
 
     # Results.
 
@@ -645,10 +473,7 @@ class _Remote(_Runner):
         self.check_open()
         stats = self._stats()
         return {"makespan": stats.makespan_us / 1e6, "recovery_tasks": stats.recovery_tasks,
-                "durability": _fields(stats.durability, "exposed", "pending", "output_rate", "lag", "large_rate",
-                                      "large_capacity", "cut"),
-                "vault": _fields(stats.vault, "bytes", "memory_bytes", "reserved", "entries", "memory_entries",
-                                 "requests", "admitted", "stored", "failed", "removed")}
+                "durability": _fields(stats.durability), "vault": _fields(stats.vault)}
 
     def _explain(self, error):
         """Return why the run stopped as a whole, with what Python tasks need on Workers when they could not start."""
@@ -681,30 +506,45 @@ def _options_of(port, name, ssl, staging_path, run_info_path, run_info_template,
     return options
 
 
-def _fields(structure, *names):
-    """Return fields of a C structure as a dictionary."""
-    return {name: getattr(structure, name) for name in names}
+def _fields(structure):
+    """Return the fields of a C structure as a dictionary."""
+    return {name: getattr(structure, name) for name, member in vars(type(structure)).items()
+            if isinstance(member, property) and name != "thisown"}
 
 
-def _store_names(task):
-    """Return the names in a store entry of the outputs of a task of cache=True, in their order: its result, the
-    selections that its readers mount, and its declared files."""
-    return (_digest_module.RESULT, *map(_digest_module.Store.selection_name, task._chains or ()),
-            *(os.path.join(_digest_module.FILES, path) for path in task._outputs or ()))
+def _mounts(files):
+    """Return how C mounts local files, given as {path: sandbox name}."""
+    return [(0, 0, path, None, name) for path, name in files.items()]
+
+
+def _step_inputs(reads):
+    """Return the inputs of a client node that reads outputs, given as (node, output)."""
+    return [(node, output, None, None, f"vine-graph-input-{number}") for number, (node, output) in enumerate(reads)]
+
+
+def _module_name(module):
+    """Return the name of a module given as a module object or a name."""
+    if isinstance(module, types.ModuleType):
+        return module.__name__
+    if isinstance(module, str) and module:
+        return module
+    raise TypeError(f"library_modules takes modules or module names, not {module!r}")
 
 
 def _writes_unread_file(task, readers):
     """Return whether a task declared a file that none of readers, the tasks submitted with it that read it, reads."""
-    read = {ref.path for reader in readers or () for ref in reader._reads or ()
-            if type(ref) is _FileRef and ref.key == task.key}
-    return len(read) < len(task._outputs)
+    return any(not any(file._wire() in reader._reads for reader in readers) for file in task._outputs.values())
+
+
+def _unlink(path):
+    try:
+        os.remove(path)
+    except FileNotFoundError:
+        pass
 
 
 def _remove_files(root):
     """Remove the files under a run-info template directory, keeping its directories."""
     for directory, _, files in os.walk(root):
         for name in files:
-            try:
-                os.remove(os.path.join(directory, name))
-            except FileNotFoundError:
-                pass
+            _unlink(os.path.join(directory, name))
