@@ -24,7 +24,7 @@ struct vine_graph *vine_graph_create(void)
 }
 
 /* Append a pointer to an array. The first pointer stays in the array itself, and storage then doubles when full. */
-static void vine_graph_array_push(struct vine_graph_array *array, void *item)
+void vine_graph_array_push(struct vine_graph_array *array, void *item)
 {
 	if (array->count == array->capacity) {
 		if (array->capacity == 0) {
@@ -43,7 +43,7 @@ static void vine_graph_array_push(struct vine_graph_array *array, void *item)
 }
 
 /* Free an array's storage and leave it empty. */
-static void vine_graph_array_clear(struct vine_graph_array *array)
+void vine_graph_array_clear(struct vine_graph_array *array)
 {
 	if (array->items != &array->first) {
 		free(array->items);

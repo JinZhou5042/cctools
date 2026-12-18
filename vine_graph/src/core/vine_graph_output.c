@@ -26,7 +26,7 @@ struct vine_graph_hold {
 
 void vine_graph_outputs_init(struct vine_graph_outputs *o, struct vine_graph *graph)
 {
-	*o = (struct vine_graph_outputs){.graph = graph, .checkpoint = 1, .yield_us = VINE_GRAPH_CHECKPOINT_YIELD_DEFAULT * 1000000ULL};
+	*o = (struct vine_graph_outputs){.graph = graph, .release = 1, .checkpoint = 1, .yield_us = VINE_GRAPH_CHECKPOINT_YIELD_DEFAULT * 1000000ULL};
 	o->large = priority_queue_create(0);
 	o->small = priority_queue_create(0);
 	o->holds = list_create();
@@ -48,6 +48,10 @@ void vine_graph_outputs_clear(struct vine_graph_outputs *o)
 		free(hold);
 	}
 	list_delete(o->holds);
+	for (int i = 0; i < o->listed.count; i++) {
+		vine_graph_node_unref(o->listed.items[i]);
+	}
+	vine_graph_array_clear(&o->listed);
 }
 
 int vine_graph_file_is_large(struct vine_file *file)
@@ -135,6 +139,7 @@ static void vine_graph_output_choose(struct vine_graph_outputs *o, struct vine_g
 void vine_graph_output_written(struct vine_graph_outputs *o, struct vine_graph_node *node)
 {
 	vine_graph_output_choose(o, node);
+	vine_graph_output_changed(o, node);
 }
 
 /* A node is judged against the cut when its task completes. A reader outside the graph puts it on the boundary later,
@@ -152,11 +157,18 @@ void vine_graph_output_wanted(struct vine_graph_outputs *o, struct vine_graph_no
 
 void vine_graph_output_read_again(struct vine_graph_outputs *o, struct vine_graph_node *node)
 {
-	if (!node->read_again) {
+	if (node->keyed && !node->read_again) {
 		node->read_again = 1;
 		if (node->state == VINE_GRAPH_NODE_DONE) {
 			vine_graph_output_choose(o, node);
 		}
+	}
+}
+
+void vine_graph_output_parents_read_again(struct vine_graph_outputs *o, struct vine_graph_node *node)
+{
+	for (int i = 0; i < node->parents.count; i++) {
+		vine_graph_output_read_again(o, node->parents.items[i]);
 	}
 }
 
@@ -273,16 +285,21 @@ void vine_graph_output_ask_again(struct vine_graph_outputs *o, struct vine_graph
 void vine_graph_output_stored(struct vine_graph_outputs *o, struct vine_graph_mount *output)
 {
 	vine_graph_output_set_state(o, output, VINE_GRAPH_OUTPUT_STORED);
+	if (vine_graph_node_is_stored(output->node)) {
+		vine_graph_output_changed(o, output->node);
+	}
 }
 
 void vine_graph_output_refused(struct vine_graph_outputs *o, struct vine_graph_mount *output)
 {
 	vine_graph_output_set_state(o, output, VINE_GRAPH_OUTPUT_REFUSED);
+	vine_graph_output_changed(o, output->node);
 }
 
 void vine_graph_output_lost(struct vine_graph_outputs *o, struct vine_graph_mount *output)
 {
 	vine_graph_output_set_state(o, output, VINE_GRAPH_OUTPUT_PLAIN);
+	vine_graph_output_changed(o, output->node);
 }
 
 void vine_graph_output_withdraw(struct vine_graph_outputs *o, struct vine_graph_mount *output)
@@ -291,4 +308,110 @@ void vine_graph_output_withdraw(struct vine_graph_outputs *o, struct vine_graph_
 		debug(D_VINE, "checkpoint withdrawn: %s", vine_file_cached_name(output->file));
 	}
 	vine_graph_output_set_state(o, output, VINE_GRAPH_OUTPUT_PLAIN);
+}
+
+/*************************************************************/
+/* The release rule */
+/*************************************************************/
+
+/* Return non-zero when a node will not read its parents again in this run, whatever Workers are lost. A node that runs
+ * again reads them, so it holds them until it is done again. */
+static int vine_graph_output_settled(const struct vine_graph_outputs *o, const struct vine_graph_node *reader)
+{
+	if (reader->state == VINE_GRAPH_NODE_DONE) {
+		return o->release_done || vine_graph_node_is_stored(reader);
+	}
+	return reader->state == VINE_GRAPH_NODE_RELEASED || reader->state == VINE_GRAPH_NODE_REMOVED || vine_graph_node_failed(reader);
+}
+
+/* Return non-zero when every submitted reader of a node is settled. A reader that is settled usually stays so, so the
+ * check goes on at the first one that was not settled the last time, and costs O(1) until that one changes. Once it
+ * passed the last reader, a full pass confirms the result, because a reader may run again, and starts over at it. */
+static int vine_graph_output_readers_settled(const struct vine_graph_outputs *o, struct vine_graph_node *node)
+{
+	while (node->settled_children < node->children.count) {
+		if (!vine_graph_output_settled(o, node->children.items[node->settled_children])) {
+			return 0;
+		}
+		node->settled_children++;
+	}
+	for (int i = 0; i < node->children.count; i++) {
+		if (!vine_graph_output_settled(o, node->children.items[i])) {
+			node->settled_children = i;
+			return 0;
+		}
+	}
+	return 1;
+}
+
+vine_graph_need_t vine_graph_output_need(const struct vine_graph_outputs *o, struct vine_graph_node *node)
+{
+	/* The program may ask for what it wanted before, and for what nothing read yet. */
+	if (!node->let_go && (node->wanted || !node->has_reader)) {
+		return VINE_GRAPH_NEED_NOW;
+	}
+	if (!vine_graph_output_readers_settled(o, node)) {
+		return VINE_GRAPH_NEED_NOW;
+	}
+	return node->read_again ? VINE_GRAPH_NEED_LATER : VINE_GRAPH_NEED_NONE;
+}
+
+/* Judge a node by the table in the header. */
+static vine_graph_verdict_t vine_graph_output_judge(const struct vine_graph_outputs *o, struct vine_graph_node *node)
+{
+	if (!o->release || node->state != VINE_GRAPH_NODE_DONE) {
+		return VINE_GRAPH_VERDICT_KEEP;
+	}
+	vine_graph_need_t need = vine_graph_output_need(o, node);
+	if (need == VINE_GRAPH_NEED_NOW) {
+		return VINE_GRAPH_VERDICT_KEEP;
+	}
+	if (need == VINE_GRAPH_NEED_NONE) {
+		return VINE_GRAPH_VERDICT_RELEASE;
+	}
+	if (vine_graph_node_is_stored(node)) {
+		return VINE_GRAPH_VERDICT_LEAVE;
+	}
+	for (int i = 0; i < node->outputs.count; i++) {
+		const struct vine_graph_mount *output = node->outputs.items[i];
+		if (output->state != VINE_GRAPH_OUTPUT_STORED && !vine_graph_output_is_pending(output)) {
+			return VINE_GRAPH_VERDICT_PASS;
+		}
+	}
+	return VINE_GRAPH_VERDICT_KEEP;
+}
+
+/* Put a node on the list unless it is there. Only a node that is done can be released. */
+static void vine_graph_output_list(struct vine_graph_outputs *o, struct vine_graph_node *node)
+{
+	if (node->state == VINE_GRAPH_NODE_DONE && !node->listed) {
+		node->listed = 1;
+		node->refs++;
+		vine_graph_array_push(&o->listed, node);
+	}
+}
+
+void vine_graph_output_changed(struct vine_graph_outputs *o, struct vine_graph_node *node)
+{
+	vine_graph_output_list(o, node);
+	if (vine_graph_output_settled(o, node)) {
+		for (int i = 0; i < node->parents.count; i++) {
+			vine_graph_output_list(o, node->parents.items[i]);
+		}
+	}
+}
+
+struct vine_graph_node *vine_graph_output_next_release(struct vine_graph_outputs *o, vine_graph_verdict_t *verdict)
+{
+	while (o->paused == 0 && o->listed.count > 0) {
+		struct vine_graph_node *node = o->listed.items[--o->listed.count];
+		node->listed = 0;
+		*verdict = vine_graph_output_judge(o, node);
+		/* This frees a node that was removed, which is always kept. */
+		vine_graph_node_unref(node);
+		if (*verdict != VINE_GRAPH_VERDICT_KEEP) {
+			return node;
+		}
+	}
+	return NULL;
 }

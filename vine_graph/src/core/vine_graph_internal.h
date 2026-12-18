@@ -134,7 +134,6 @@ struct vine_graph_call {
 struct vine_graph_saved {
 	char key[VINE_GRAPH_KEY_LENGTH + 1];
 	unsigned logged : 1;	// the journal has the key
-	unsigned inherited : 1; // an earlier run completed it and left its outputs, whose readers may still be submitted
 };
 
 /* One run of a graph on a Manager, or without one. The run thread, which calls vine_graph_executor_run(), owns
@@ -192,7 +191,7 @@ struct vine_graph_executor {
 	struct hash_table *profile_ids;		 // "cores:memory:gpus" -> profile id + 1, so equal profiles are one
 	struct list *checkpoint_failed;		 // files whose checkpoint or fetch failed, to requeue
 	timestamp_t checkpoint_retry_time;	 // when failed files are requeued, so a lost source is not retried at once
-	struct vine_graph_outputs outputs;	 // which outputs get a copy in the vault, and where each copy stands
+	struct vine_graph_outputs outputs;	 // which outputs get a copy in the vault, and which are released
 
 	struct set *fetch_pending;		    // borrowed outputs requested at the Manager and not in the vault yet
 	struct list *fetch_ready;		    // borrowed pending fetches to try now, queued when one can make progress, maybe twice
@@ -201,16 +200,12 @@ struct vine_graph_executor {
 	struct itable *copy_tasks;		    // id of a task that makes such a copy -> its vine_graph_copy
 	uint64_t next_copy;			    // number in the name of the next such copy
 	struct vine_graph_id_queue removable;	    // ids of nodes let go by the frontend that may have become removable
-	int release_holds;			    // holds of the release rule that were not resumed yet
-	struct vine_graph_id_queue release_waiting; // ids of nodes that became releasable while releases were held
 	int vault_full_noticed;			    // the user was told once that the vault is full
 	int failure_noticed;			    // the user was told once that a task failed that the program let go of
 	int unsendable_noticed;			    // the user was told once that the vault cannot take an output
 
 	vine_graph_priority_mode_t priority_mode; // order of ready nodes
 	int max_retries;			  // failed attempts allowed per node before it fails
-	int release_outputs;			  // release-outputs: 1 lets the release rule prune outputs, 0 keeps them all
-	int release_done;			  // release-rule: 0 settles a reader once it is durable, 1 once it is done
 	int sync_noticed;			  // the user was told once that readers started before their inputs were anchored
 	struct set *sync_waiting;		  // borrowed completed nodes whose children wait for them to be anchored (sync_wait)
 
@@ -279,8 +274,7 @@ void vine_graph_copy_delete(struct vine_graph_executor *e, struct vine_graph_cop
 void vine_graph_executor_handle_copy(struct vine_graph_executor *e, struct vine_graph_copy *copy, struct vine_task *task);
 void vine_graph_executor_fetch_output(struct vine_graph_executor *e, struct vine_graph_node *node, struct vine_graph_request *request);
 void vine_graph_executor_process_fetches(struct vine_graph_executor *e);
-void vine_graph_executor_forget_fetch(struct vine_graph_executor *e, struct vine_graph_mount *output);
-void vine_graph_executor_remove_copy(struct vine_graph_executor *e, struct vine_file *file);
+void vine_graph_executor_discard_output(struct vine_graph_executor *e, struct vine_graph_mount *output, int leave);
 void vine_graph_executor_refuse_reads(struct vine_graph_executor *e);
 
 /* vine_graph_files.c */
@@ -298,10 +292,8 @@ static inline const char *vine_graph_given(const char *string)
 
 char *vine_graph_executor_saved_name(struct vine_graph_executor *e, struct vine_file *file);
 void vine_graph_executor_recount(struct vine_graph_executor *e, struct vine_graph_node *node);
-void vine_graph_executor_keep_node(struct vine_graph_executor *e, struct vine_graph_node *node);
-void vine_graph_executor_keep_parents(struct vine_graph_executor *e, struct vine_graph_node *node);
 void vine_graph_executor_measure(struct vine_graph_executor *e);
-void vine_graph_executor_release_from(struct vine_graph_executor *e, struct vine_graph_node *start, int release_self);
+void vine_graph_executor_release(struct vine_graph_executor *e);
 void vine_graph_executor_fetch_ready(struct vine_graph_executor *e, struct vine_file *file);
 void vine_graph_executor_process_vault(struct vine_graph_executor *e);
 void vine_graph_executor_process_checkpoints(struct vine_graph_executor *e);

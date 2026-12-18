@@ -122,17 +122,18 @@ struct vine_graph_node {
 	unsigned runner : 1;	    // its command runs a function of the frontend and reports as a call of the library does
 	unsigned open : 1;	    // a client node whose step or second submission is still to come, so it has no task
 	unsigned stepped : 1;	    // its step was handed to the frontend, or queued for it
-	unsigned read_again : 1;    // a later run would read its outputs again, so their files outlive its release
+	unsigned keyed : 1;	    // a later run knows it by a key, which only a run with a journal gives
+	unsigned read_again : 1;    // it has a key, and something that a later run does again read it
 	unsigned sync_wait : 1;	    // completed under checkpoint-sync and not anchored yet, so its children still count it as a
 				    // parent that has not completed (remaining_parents) and none of them starts
-	unsigned release_waits : 1; // releasable while releases were held, and queued to be judged again when they resume
+	unsigned listed : 1;	    // on the list of nodes that the release rule judges next
 
 	int linked_inputs;	    // inputs whose producers vine_graph_link_node() linked
 	int remaining_parents;	    // parents not completed yet
 	int depth;		    // longest path from a source, computed by vine_graph_link_node
 	int failures;		    // failed attempts, bounded by the executor's retry limit
 	int stored_outputs;	    // outputs of which the vault has a copy
-	int durable_children;	    // executor's release check: every child before this index was durable when checked
+	int settled_children;	    // the release rule's check: every child before this index was settled when checked
 	int exposed;		    // outputs the executor counts as exposed: completed, neither anchored nor released
 	int readers;		    // submitted children that have not finished, before which large checkpoints wait
 	int exit_code;		    // exit status of the last attempt of its command, or 0
@@ -165,6 +166,10 @@ static inline int vine_graph_node_failed(const struct vine_graph_node *node)
 {
 	return node->state == VINE_GRAPH_NODE_LOST || node->state == VINE_GRAPH_NODE_FAILED;
 }
+
+/* Append a pointer to an array, and free an array's storage, which leaves it empty. */
+void vine_graph_array_push(struct vine_graph_array *array, void *item);
+void vine_graph_array_clear(struct vine_graph_array *array);
 
 /* Create an empty graph. Return NULL on allocation failure. */
 struct vine_graph *vine_graph_create(void);

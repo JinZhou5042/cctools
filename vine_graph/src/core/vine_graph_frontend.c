@@ -1448,22 +1448,19 @@ void vine_graph_executor_process_fetches(struct vine_graph_executor *e)
 	vine_graph_executor_fetch_list(e, e->fetch_ready);
 }
 
-/* Stop fetching an output that goes away. */
-void vine_graph_executor_forget_fetch(struct vine_graph_executor *e, struct vine_graph_mount *output)
+/* Delete every copy that the Manager has of an output, which is not needed anymore in this run, and refuse the reads
+ * that wait for it. With leave set, a later run finds the file of the vault. */
+void vine_graph_executor_discard_output(struct vine_graph_executor *e, struct vine_graph_mount *output, int leave)
 {
-	if (set_remove(e->fetch_pending, output->file)) {
+	struct vine_file *file = output->file;
+	if (set_remove(e->fetch_pending, file)) {
 		vine_graph_executor_answer_output(e, output, VINE_GRAPH_WAIT_FAILED);
 	}
-}
-
-/* Delete the copy of an output at the Manager, which is not needed anymore in this run. */
-void vine_graph_executor_remove_copy(struct vine_graph_executor *e, struct vine_file *file)
-{
-	struct vine_graph_mount *mount = e->journal ? vine_graph_find_output(e->graph, file) : NULL;
-	if (mount && mount->node->read_again) {
+	if (leave) {
 		vine_graph_vault_leave(e->vault, file);
 	}
 	vine_graph_vault_remove(e->vault, file);
+	vine_graph_output_withdraw(&e->outputs, output);
 	char *path = itable_remove(e->copies, (uint64_t)(uintptr_t)file);
 	if (path) {
 		unlink_recursive(path);
