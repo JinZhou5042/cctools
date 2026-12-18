@@ -264,9 +264,10 @@ class _Record:
     tables, which the C node id leads to. A task is live exactly when it has one, and its Task holds it. A record holds
     no Task, so a Task is collected when the program lets go of it, which lets go of the record.
 
-    The thread that submits the task sets the fields, and the background thread sets node, result, and the C file ids. finished is published under the runner's lock, and state changes under the lock of the Executor."""
+    The thread that submits the task sets the fields, and the background thread changes expand. finished is published
+    under the runner's lock, and state changes under the lock of the Executor."""
 
-    __slots__ = ("number", "func", "kind", "name", "options", "outputs", "staged", "node", "result", "files",
+    __slots__ = ("number", "func", "kind", "name", "options", "outputs", "staged", "node", "files",
                  "selections", "selection_files", "finished", "state", "dropped", "abandoned", "held", "keep",
                  "store", "expand", "child")
 
@@ -286,11 +287,10 @@ class _Record:
         # holds only one. They last until C removed the node, because until then a loss may make the task run again. None
         # before the task is queued and once they were freed.
         self.staged = None
-        self.node = 0  # C node id, set by the background thread
-        self.result = 0  # C file id of the task result
-        self.files = None  # {sandbox path: C file id} of the files the task declared, or None
+        self.node = 0  # C node id, or 0
+        self.files = None  # {sandbox path: position among the outputs of the node} of the files it declared, or None
         # {selection key: (steps, sandbox path)} of the selections of its result that the task writes to files of their
-        # own, or None, and {selection key: C file id} of those files
+        # own, or None, and {selection key: position among the outputs of the node} of those files
         self.selections = None
         self.selection_files = None
         self.finished = None  # the entry of the task once it finished, published by the background thread

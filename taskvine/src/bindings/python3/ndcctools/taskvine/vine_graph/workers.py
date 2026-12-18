@@ -15,7 +15,6 @@ import atexit
 import collections
 import contextlib
 import functools
-import operator
 import os
 import queue
 import re
@@ -30,7 +29,6 @@ import traceback
 import types
 import weakref
 from contextlib import ExitStack
-from pathlib import Path
 
 import cloudpickle
 
@@ -162,29 +160,6 @@ class _Serialized:
             os.unlink(self.path)
 
 
-class _Open(tuple):
-    """A queued call that submits the open node of an Expand in the background thread (_submit_open())."""
-
-    __slots__ = ()
-
-    def __call__(self):
-        self[0]._submit_open(self[1])
-
-
-class _Submission(list):
-    """A queued call that submits a task in the background thread: the list of what it declares and mounts
-    (_submit_node()), one object for the garbage collector instead of a partial, a tuple, and a list."""
-
-    __slots__ = ("executor",)
-
-    def __call__(self):
-        self.executor._submit_node(self)
-
-
-# The C file id of a task's result, from its _Record, for map() over the tasks whose results a task mounts.
-_RESULT_FILE = operator.attrgetter("result")
-
-
 class _Workers(_Runner):
     """The runner of an Executor on TaskVine Workers that connect to port, or to the Manager named name through the
     catalog. It owns a Manager, the C graph executor, and the library that runs Python tasks on each Worker, which
@@ -214,26 +189,18 @@ class _Workers(_Runner):
         self._resources = ExitStack()
         library_modules = [install.module_name(module) for module in library_modules]
         self._edata_cache = edata_cache
-        # Until the first submission decides the cached edata, the library waits to be installed, and calls into C that
-        # are queued meanwhile are held, so no task reaches C before the library caches its edata.
+        # Until the first submission decides the cached edata, the library waits to be installed, and the tasks that are
+        # submitted meanwhile are held, so no task mounts edata that the library caches.
         self._library_pending = bool(edata_cache)
         self._held = None
         self._cached_edata = frozenset()  # sandbox names of staged objects that the library loads
 
         # State the background thread owns: the C ids of submitted tasks and files.
         self._records = {}  # C node id -> _Record
-        self._input_files = {}  # absolute path of a File -> C file id
-        self._url_files = {}  # URL -> C file id
         self._edata_files = {}  # sandbox name of a staged object -> C file id
 
         # State both threads share, guarded by the lock.
         self._commands = collections.deque()  # calls into C, run in order by the background thread
-        # Calls ever queued and calls the background thread ran. Clean-up work waits for the calls queued before it.
-        self._queued = 0
-        self._ran = 0
-        # Clean-up work: (calls queued before it, function, argument), in that order. The background thread calls
-        # function(self, argument) once every call queued before the work ran.
-        self._deferred = collections.deque()
         # Whether a caller woke the background thread's wait in C since the thread last found no queued call.
         self._wake_pending = False
         # data key -> readable local path of a held output, or its bytes when the Manager holds them in memory. A data
@@ -256,10 +223,10 @@ class _Workers(_Runner):
         self._capacity_read = 0.0
         # Options of the tasks that waited for a larger Worker, each printed once (_notice_unfit())
         self._unfit_sizes = set()
-        # _Options -> the id of its profile in the C executor, one per distinct value; background thread only
+        # _Options -> its vine_graph_profile, one per distinct value
         self._profiles = {}
         # (C file id, sandbox name) of what Python tasks that run as standard tasks load at start, declared for the
-        # first of them (_standalone_inputs()), and the cached edata that the library loads; background thread only
+        # first of them (_standalone_inputs()), and the cached edata that the library loads
         self._standalone = None
         self._edata_cache_path = None
         self._driver = None
@@ -344,7 +311,6 @@ class _Workers(_Runner):
 
     def _install_library(self, edata_path):
         """Install the library, which loads the cached edata at edata_path, if any, when it starts on a Worker."""
-        self._edata_cache_path = edata_path
         modules, files, shared_path = self._library_options
         self._resources.enter_context(
             install.installed(self._manager, self._library_name, modules, files, shared_path, edata_path))
@@ -352,31 +318,26 @@ class _Workers(_Runner):
     @contextlib.contextmanager
     def first_submission(self):
         """Around the first submissions of a runner that caches edata, those of the first run() or submit(), hold the
-        calls into C that they queue. Afterwards, install the library with the smallest objects that they staged, then
-        release the calls."""
+        tasks. Afterwards, install the library with the smallest objects that they staged, then submit the tasks."""
         if not self._library_pending or self._held is not None:
             yield
             return
-        with self._lock:
-            self._held = []
+        self._held = []
         try:
             yield
         finally:
             restore_interrupts = _block_interrupts()
             try:
                 self._library_pending = False
-                path = None
-                try:
-                    path = self._save_edata_cache()
-                finally:
-                    with self._lock:
-                        held, self._held = self._held, None
-                        if not self._closed:
-                            self._queued += 1
-                            self._commands.append(lambda: self._install_library(path))
-                            self._commands.extend(held)
-                            self._wake_pending = True
-                            capi.vine_graph_executor_wake(self._executor)
+                path = self._edata_cache_path = self._save_edata_cache()
+                self._enqueue(functools.partial(self._install_library, path))
+                with self._lock:
+                    # The tasks of other threads wait for the lock, so none overtakes a task that it reads.
+                    held, self._held = self._held, None
+                    for submission in held:
+                        self._send(*submission)
+                # The wake of a call made meanwhile may have ended before the tasks were submitted.
+                capi.vine_graph_executor_wake(self._executor)
             finally:
                 restore_interrupts()
 
@@ -430,8 +391,7 @@ class _Workers(_Runner):
         try:
             try:
                 if self._executor is not None:
-                    capi.vine_graph_executor_delete(self._executor)
-                    self._executor = None
+                    capi.vine_graph_executor_stop(self._executor)
             finally:
                 try:
                     self._resources.close()
@@ -445,6 +405,11 @@ class _Workers(_Runner):
         finally:
             self._edata.clear()
             self._remove_run_dir(failed)
+
+    def __del__(self, delete=_capi.vine_graph_executor_delete):
+        # A call of another thread may still hold a stopped executor, which goes when no thread can have it anymore.
+        if self._executor is not None:
+            delete(self._executor)
 
     # Settings.
 
@@ -482,10 +447,9 @@ class _Workers(_Runner):
     # Submission, in the thread that submits.
 
     def submit(self, task, record, readers, commit):
-        """Stage one task and queue its submission for the background thread under its record, whose keep says why its
-        result is pinned from the start. readers lists the tasks submitted with it that read it, or is None.
-        commit(task, record) makes the task live right after it was queued, with interrupts held back. A staging error,
-        such as an argument that cannot be serialized, raises before anything is queued."""
+        """Stage one task and submit it under its record. readers lists the tasks submitted with it that read it, or is
+        None. commit(task, record) makes the task live right after it was submitted, with interrupts held back. A staging error, such as an argument that cannot be
+        serialized, raises before anything is submitted."""
         self._check_open()
         _check_task(task, self._shared)
         if readers and record.kind is not Command:
@@ -496,23 +460,21 @@ class _Workers(_Runner):
         names = []
         submitted = False
         try:
+            self._number_outputs(record)
             plan = self._open_plan(task, record) if expand else self._plan(task, record, names)
             restore_interrupts = _block_interrupts()
             try:
                 with self._lock:
+                    self._check_open()
+                    # The flag and the call that submits the task are next to each other, so a task is never submitted
+                    # without its record or recorded without being submitted.
                     record.staged = names[0] if len(names) == 1 else tuple(names)
-                    if expand:
-                        command = _Open((self, plan))
-                    else:
-                        command = _Submission(plan)
-                        command.executor = self
-                    # The flag and the call that queues the task are next to each other, so a task is never queued
-                    # without its record or recorded without being queued.
-                    self._queued += 1
                     self._unfinished += 1
                     submitted = True
-                    (self._commands if self._held is None else self._held).append(command)
-                    self._wake_locked()
+                    if self._held is None:
+                        self._send(record, plan)
+                    else:
+                        self._held.append((record, plan))
                     commit(task, record)
             finally:
                 restore_interrupts()
@@ -521,19 +483,75 @@ class _Workers(_Runner):
                 with self._lock:
                     record.staged = None
                     self._drop_staged(names)
+                self._forget_node(record)
+
+    def _send(self, record, plan):
+        """Submit the C node of a task: plan is (command line or None, inputs, staged files to mount, what the expansion of
+        an Expand waits for). Called with the lock held."""
+        command, inputs, edata, waits = plan
+        flags = 0
+        for name, path in edata:
+            # The library holds the cached objects, so tasks neither mount nor fetch their files.
+            if name not in self._cached_edata:
+                file = self._edata_files[name] = _capi.vine_graph_executor_add_file(self._executor, path, capi.VINE_GRAPH_FILE_OWNED)
+                inputs.append((0, 0, file, None, name))
+        options = record.options
+        profile = None if options is _DEFAULT_OPTIONS else self._profile(options)
+        if record.kind is Expand:
+            flags |= capi.VINE_GRAPH_TASK_CLIENT
+        elif command is None and options.gpus:
+            # A Python task with GPUs runs as a standard task, which loads what the library loads when it starts, from
+            # files of the same names.
+            command = _STANDALONE_LINE
+            flags |= capi.VINE_GRAPH_TASK_STANDALONE
+            inputs.extend(self._standalone_inputs())
+        adopt = None
+        if record.store is not None and record.store[1] is not None:
+            adopt = tuple(os.path.join(record.store[1], name) for name in _store_names(record))
+        elif record.store is not None:
+            # A miss keeps its outputs until they are in the store.
+            self._store_pending[record.number] = (record, _store_names(record), {}, False)
+            flags |= capi.VINE_GRAPH_TASK_WANTED
+        if record.keep:
+            flags |= capi.VINE_GRAPH_TASK_WANTED
+        self._records[record.node] = record
+        outputs = (library.RESULT, *(path for _, path in (record.selections or {}).values()), *record.outputs)
+        if _capi.vine_graph_executor_submit(self._executor, record.node, (record.label, command, profile, flags, outputs,
+                                                                          inputs, adopt)) != 0:
+            raise RuntimeError(f"failed to submit task {record.number!r}")
+        if waits is not None:
+            self._enqueue(functools.partial(self._await_inputs, record, waits))
+
+    def _number_outputs(self, record):
+        """Take the C node of a record, and number its outputs: the result, the selections that its readers read, and the
+        files that it declares."""
+        record.node = _capi.vine_graph_executor_new_node(self._executor)
+        if not record.node:
+            raise MemoryError("could not add a graph node")
+        selections = record.selections or ()
+        if selections:
+            record.selection_files = {chain: index for index, chain in enumerate(selections, 1)}
+        if record.outputs:
+            record.files = {path: index for index, path in enumerate(record.outputs, 1 + len(selections))}
+
+    def _forget_node(self, record):
+        """Give back the C node of a task that was not submitted."""
+        node, record.node = record.node, 0
+        if node:
+            _capi.vine_graph_executor_drop(self._executor, node)
 
     def _plan(self, task, record, names):
-        """Stage the arguments and manifest of a task, or build its command line, and return what the background
-        thread declares and mounts. The sandbox name of every staged file the task holds is added to names."""
+        """Stage the arguments and manifest of a task, or build its command line, and return what _send() submits. The
+        sandbox name of every staged file the task holds is added to names."""
         if record.kind is Command:
             line, results, files = self._command_line(task, "python3", selection_files=True)
-            result_records = [parent for _, parent, chain in results if chain is None]
-            result_paths = [path for path, _, chain in results if chain is None]
-            selections_read = [(parent, path, chain) for path, parent, chain in results if chain is not None]
-            return (record, record.outputs, (), result_records, result_paths, selections_read, files, (), None, line)
+            inputs = [(parent.node, parent.selection_files[chain] if chain is not None else 0, 0, None, path)
+                      for path, parent, chain in results]
+            inputs.extend(map(self._file_input, files))
+            return line, inputs, (), None
         func, args, kwargs = task._func, task._args, task._kwargs
         files = {}
-        mounts = []  # (file identity, sandbox path, record of the task that writes the file or None)
+        mounts = []  # what C mounts (_send())
         if task._reads:
             parents = _references(task)
             identities = {library.file_identity(ref): ref for ref in task._reads}
@@ -541,7 +559,7 @@ class _Workers(_Runner):
             for identity, ref in identities.items():
                 files[identity] = path = sandbox_names[identity]
                 source = parents[ref.key]._record if type(ref) is _FileRef else None
-                mounts.append((identity, path, source))
+                mounts.append(self._file_input((identity, path, source)))
         inline = []
         entries = {}  # id of an object -> its manifest entry
         edata = []  # (sandbox name, local path) of each staged file the task mounts
@@ -568,10 +586,9 @@ class _Workers(_Runner):
         # A result that the task reads at exactly one place, through a selection, is selected, and the task mounts the
         # producer's file of that selection when the producer writes one, instead of the whole result.
         selected = {}
-        selections_read = []  # (producer's record, sandbox path, selection key of the producer's selection file)
         read_once = task._selections
         texts = []  # keys of the Command tasks whose results the task reads, which are text
-        result_records, result_paths, inputs = [], [], {}
+        inputs = {}
         for parent in task._results or ():
             ref = parent.key
             source = parent._record
@@ -581,12 +598,11 @@ class _Workers(_Runner):
                 chain = read_once[ref][0]
                 if chain is not None and source.selections and chain in source.selections:
                     selected[ref] = f"vine-graph-selection-{source.number}"
-                    selections_read.append((source, selected[ref], chain))
+                    mounts.append((source.node, source.selection_files[chain], 0, None, selected[ref]))
                     continue
                 selected[ref] = None
             inputs[ref] = path = f"vine-graph-result-{source.number}"
-            result_records.append(source)
-            result_paths.append(path)
+            mounts.append((source.node, 0, 0, None, path))
         selections = record.selections
         manifest = {
             "objects": inline,
@@ -606,18 +622,17 @@ class _Workers(_Runner):
         if options.retries:
             # The exceptions after which the library tells C that the task may be tried again.
             manifest["retry_on"] = options.retry_on
-        return (
-            record,
-            record.outputs,
-            [(chain, path) for chain, (_, path) in selections.items()] if selections else (),
-            result_records,
-            result_paths,
-            selections_read or (),
-            mounts,
-            edata or (),
-            self._thread_pickler().dumps(manifest),
-            None,
-        )
+        mounts.append((0, 0, 0, self._thread_pickler().dumps(manifest), library.MANIFEST))
+        return None, mounts, edata, None
+
+    def _file_input(self, file):
+        """Return how C mounts a file that a task reads, given by its identity, sandbox path, and the record of the task
+        that writes it, or None."""
+        identity, path, source = file
+        if source is not None:
+            return (source.node, source.files[identity[2]], 0, None, path)
+        flags = capi.VINE_GRAPH_FILE_URL if identity[0] == "url" else 0
+        return (0, 0, _capi.vine_graph_executor_add_file(self._executor, identity[1], flags), None, path)
 
     def _thread_pickler(self):
         """Return the Pickler of the calling thread: the runner's, or that of the thread of expansions."""
@@ -628,14 +643,16 @@ class _Workers(_Runner):
         return self._pickler
 
     def _open_plan(self, task, record, owner=None):
-        """Return what the background thread needs to submit the open node of an Expand: the selections its readers
-        read, the records whose results and (record, sandbox path) of the files it reads, and what its expansion waits
-        for (_ExpandState). owner is given for an Expand that an expansion made (_ExpandState.owner)."""
-        selections = [(chain, path) for chain, (_, path) in record.selections.items()] if record.selections else ()
-        results = [parent._record for parent in task._results or ()]
-        state = _ExpandState(task, owner)
-        files = [(state.sources[ref.key], ref.path) for ref in task._reads or () if type(ref) is _FileRef]
-        return record, selections, results, files, state
+        """Return what _send() submits for an Expand: an open node after the tasks that its builder reads, which keep
+        their outputs until it ran, and (C node id, output, data key) of what its expansion waits for (_ExpandState).
+        owner is given for an Expand that an expansion made (_ExpandState.owner)."""
+        state = record.expand = _ExpandState(task, owner)
+        waits = [(parent._record.node, 0, parent._record.number) for parent in task._results or ()]
+        for ref in task._reads or ():
+            if type(ref) is _FileRef:
+                source = state.sources[ref.key]
+                waits.append((source.node, source.files[ref.path], (source.number, ref.path)))
+        return None, [(node, output, 0, None, None) for node, output, _ in waits], (), waits
 
     def _manifest_entry(self, value, entries, names, inline, edata):
         """Return how the manifest of a task refers to its function or an argument value. entries maps the id of each
@@ -711,18 +728,10 @@ class _Workers(_Runner):
         self._enqueue(functools.partial(self._cancel_nodes, list(records)))
 
     def hold_releases(self):
-        """Hold the release rule for the submissions queued until resume_releases(): a task of the same call may read a
-        result whose readers so far are all done, and the background thread runs tasks between the submissions."""
-        self._enqueue(self._hold_releases)
+        capi.vine_graph_executor_hold_releases(self._executor)
 
     def resume_releases(self):
-        self._enqueue(self._resume_releases)
-
-    def _hold_releases(self):
-        _capi.vine_graph_executor_hold_releases(self._executor)
-
-    def _resume_releases(self):
-        _capi.vine_graph_executor_resume_releases(self._executor)
+        capi.vine_graph_executor_resume_releases(self._executor)
 
     def _enqueue(self, command):
         """Queue a call into C for the background thread. A wake that the background thread has not answered yet covers
@@ -730,16 +739,12 @@ class _Workers(_Runner):
         with self._lock:
             if self._closed:
                 return
-            self._queued += 1
-            if self._held is not None:
-                self._held.append(command)
-                return
             self._commands.append(command)
             self._wake_locked()
 
     def _wake_locked(self):
         """End the background thread's wait in C so it runs the calls queued for it. Called with the lock held."""
-        if self._closed or self._held is not None or self._wake_pending or self._driver is None or \
+        if self._closed or self._wake_pending or self._driver is None or \
                 threading.get_ident() == self._driver_ident:
             return
         self._wake_pending = True
@@ -758,106 +763,14 @@ class _Workers(_Runner):
 
     # Calls into C, in the background thread.
 
-    def _add_node(self, record, selections):
-        """Add the C node of a task with its result and selection files."""
-        executor = self._executor
-        node = capi.vine_graph_executor_add_node(executor)
-        if not node:
-            raise MemoryError(f"could not add a graph node for task {record.number!r}")
-        record.node = node
-        self._records[node] = record
-        record.result = self._add_output(node, library.RESULT)
-        if record.keep:
-            _capi.vine_graph_executor_want_node(executor, node, 1)
-        if selections:
-            record.selection_files = {chain: self._add_output(node, path) for chain, path in selections}
-        return node
-
-    def _submit_node(self, plan):
-        """Declare a task's outputs, mount its inputs and arguments, and submit it. Only the C executor can fail this,
-        which stops the run."""
-        record, outputs, selections, result_records, result_paths, selections_read, files, edata, manifest, command = plan
-        executor = self._executor
-        key = record.number
-        node = self._add_node(record, selections)
-        if outputs:
-            record.files = {path: self._add_output(node, path) for path in outputs}
-        if result_records or selections_read:
-            mounts = list(zip(map(_RESULT_FILE, result_records), result_paths))
-            mounts.extend((parent.selection_files[chain], name) for parent, name, chain in selections_read)
-            self._check(capi.vine_graph_executor_add_inputs(executor, node, mounts), f"failed to mount the inputs of task {key!r}")
-        for identity, name, source in files:
-            if identity[0] == "url":
-                file = self._url_files.get(identity[1])
-                if file is None:
-                    file = capi.vine_graph_executor_declare_url(executor, identity[1])
-                    if not file:
-                        raise RuntimeError(f"failed to declare the URL {identity[1]}")
-                    self._url_files[identity[1]] = file
-            elif source is None:
-                if identity[1] not in self._input_files:
-                    self._input_files[identity[1]] = self._declare_file(self._link_input(identity[1]))
-                file = self._input_files[identity[1]]
-            else:
-                file = source.files[identity[2]]
-            self._add_input(node, file, name)
-        options = record.options
-        # A Python task with GPUs runs as a standard task.
-        standalone = command is None and options.gpus > 0
-        if options is not _DEFAULT_OPTIONS:
-            if _capi.vine_graph_executor_set_profile(executor, node, self._profile(options)) != 0:
-                raise RuntimeError(f"failed to set what task {key!r} requests")
-        if command is not None:
-            if capi.vine_graph_executor_set_command(executor, node, command) != 0:
-                raise RuntimeError(f"failed to set the command of task {key!r}")
-        else:
-            # The library holds the cached objects, so tasks neither mount nor fetch their files.
-            for name, path in edata:
-                if name not in self._cached_edata:
-                    file = self._edata_files.get(name)
-                    if file is None:
-                        file = self._edata_files[name] = self._declare_file(path)
-                    self._add_input(node, file, name)
-            # The node owns its manifest, a buffer that the Manager sends with the task, and the C executor undeclares
-            # it when it removes the node.
-            if capi.vine_graph_executor_add_input_buffer(executor, node, manifest, library.MANIFEST) != 0:
-                raise RuntimeError(f"failed to declare the manifest of task {key!r}")
-            if standalone:
-                # The task loads what the library loads when it starts, from files of the same names.
-                for file, name in self._standalone_inputs():
-                    self._add_input(node, file, name)
-                if capi.vine_graph_executor_set_standalone(executor, node, _STANDALONE_LINE) != 0:
-                    raise RuntimeError(f"failed to make task {key!r} a standard task")
-        if record.store is not None and record.store[1] is not None and self._complete_from_store(record):
-            return
-        if record.store is not None:
-            # A miss keeps its outputs until they are in the store.
-            _capi.vine_graph_executor_want_node(executor, node, 1)
-            self._store_pending[record.number] = (record, _store_outputs(record), {}, False)
-        if capi.vine_graph_executor_submit_node(executor, node) != 0:
-            raise RuntimeError(f"failed to submit task {key!r}")
-
-    def _submit_open(self, plan):
-        """Submit the open node of an Expand, which stands for it and runs once its expansion sealed it: its result,
-        the selection files its readers read, and mounts that order it after the tasks it reads, which keep their
-        outputs until it ran. Fetch what the builder reads, and hand the Expand to the thread of expansions at once when it reads nothing."""
-        record, selections, results, files, state = plan
-        executor = self._executor
-        node = self._add_node(record, selections)
-        waits = [(parent.result, parent.number) for parent in results]
-        waits.extend((parent.files[path], (parent.number, path)) for parent, path in files)
-        for file, _ in waits:
-            self._check(capi.vine_graph_executor_add_after(executor, node, file), f"failed to order task {record.number!r}")
-        if capi.vine_graph_executor_open_node(executor, node) != 0 or \
-                capi.vine_graph_executor_submit_node(executor, node) != 0:
-            raise RuntimeError(f"failed to submit task {record.number!r}")
-        record.expand = state
-        for file, key in waits:
-            # The builder reads the data in this process.
+    def _await_inputs(self, record, waits):
+        """Fetch what the builder of an Expand reads, which it does in this process, and hand the Expand to the thread of
+        expansions at once when it reads nothing."""
+        state = record.expand
+        for node, output, key in waits:
             state.waiting += 1
-            self._expand_fetches.setdefault(file, []).append((record, key))
-            if _capi.vine_graph_executor_fetch_file(executor, file) != 0:
-                raise RuntimeError("failed to fetch an input of an Expand")
+            self._expand_fetches.setdefault(node << 16 | output, []).append((record, key))
+            _capi.vine_graph_executor_fetch(self._executor, node, output)
         if not state.waiting:
             state.phase = 1
             self._queue_expansion(record)
@@ -905,8 +818,7 @@ class _Workers(_Runner):
         self._end_expansion(record)
         record.expand = None
         if record.node and not record.abandoned:
-            capi.vine_graph_executor_fail_open_node(self._executor, record.node, message)
-            self._publish_finished()
+            capi.vine_graph_executor_fail(self._executor, record.node, message)
 
     def _expand(self, record):
         """Run the builder of an Expand whose inputs all came, in the thread of expansions, stage the tasks it expands
@@ -954,16 +866,16 @@ class _Workers(_Runner):
                 _check_task(task, self._shared)
                 if readers and child.kind is not Command:
                     child.selections = _selections_read_from(task, readers) or None
+                self._number_outputs(child)
                 if child.kind is Expand:
-                    commands.append(_Open((self, self._open_plan(task, child, state.owner))))
+                    commands.append((child, self._open_plan(task, child, state.owner)))
                     continue
                 if self._store is not None:
                     self._look_up(task, child)
                 names = []
                 staged.append((child, names))
-                command = _Submission(self._plan(task, child, names))
-                command.executor = self
-                commands.append(command)
+                commands.append((child, self._plan(task, child, names)))
+            # The call that gathers their results is what the node of the Expand runs.
             names = []
             staged.append((record, names))
             plan = self._plan(gather, record, names)
@@ -971,6 +883,8 @@ class _Workers(_Runner):
             with self._lock:
                 for _, names in staged:
                     self._drop_staged(names)
+            for child in children:
+                self._forget_node(child)
             _fail_children(children, record)
             message = "".join(traceback.format_exception_only(error)).strip()
             message = f"a task that its builder returned could not be submitted: {message}"
@@ -984,50 +898,35 @@ class _Workers(_Runner):
                 for child, names in staged:
                     self._drop_staged(names)
                     child.staged = None
+                for child in children:
+                    self._forget_node(child)
                 _fail_children(children, record)
                 return
             self._unfinished += len(children)
             self._spawned += len(children)
-            seal = functools.partial(self._seal, record, plan[3], plan[4], plan[8], children)
             # The children read each other, so the release rule waits until all of them are submitted.
-            self._queued += len(commands) + 3
-            target = self._commands if self._held is None else self._held
-            target.append(self._hold_releases)
-            target.extend(commands)
-            target.append(seal)
-            target.append(self._resume_releases)
+            capi.vine_graph_executor_hold_releases(self._executor)
+            for child, child_plan in commands:
+                self._send(child, child_plan)
+            self._commands.append(functools.partial(self._seal, record, plan[1], children))
             self._wake_locked()
 
-    def _seal(self, record, result_records, result_paths, manifest, children):
-        """Mount the results of the tasks that an Expand expanded into on its open node, with the manifest of the call
-        that gathers them, and seal it. An Expand that was cancelled or failed meanwhile cancels them instead."""
+    def _seal(self, record, inputs, children):
+        """Submit the node of an Expand again with the call that gathers the results of the tasks that it expanded into. An
+        Expand that was cancelled or failed meanwhile cancels them instead."""
         self._end_expansion(record)
         executor = self._executor
         if record.abandoned:
             # The Expand was let go meanwhile, and its tasks go with it.
             self._cancel_nodes(children)
             self._dropped.extend(children)
+            capi.vine_graph_executor_resume_releases(executor)
             return
         record.expand = children
+        _capi.vine_graph_executor_submit(executor, record.node, (None, None, None, 0, (), inputs, None))
+        capi.vine_graph_executor_resume_releases(executor)
         if _capi.vine_graph_executor_get_node_state(executor, record.node) != capi.VINE_GRAPH_STATE_WAITING:
             self._cancel_nodes(children)
-            return
-        mounts = list(zip(map(_RESULT_FILE, result_records), result_paths))
-        self._check(capi.vine_graph_executor_add_inputs(executor, record.node, mounts),
-                    f"failed to mount the inputs of task {record.number!r}")
-        if capi.vine_graph_executor_add_input_buffer(executor, record.node, manifest, library.MANIFEST) != 0 or \
-                capi.vine_graph_executor_seal_node(executor, record.node) != 0:
-            raise RuntimeError(f"failed to seal task {record.number!r}")
-
-    def _complete_from_store(self, record):
-        """Complete the node of a task that hit the store with the entry's files as its outputs, which the vault adopts
-        as their checkpoints, and return True, or False when the vault does not take one of them, such as a directory, and the task runs."""
-        entry = record.store[1]
-        executor = self._executor
-        for file, name in _store_outputs(record).items():
-            if capi.vine_graph_executor_adopt_output(executor, file, os.path.join(entry, name)) != 0:
-                return False
-        return capi.vine_graph_executor_complete_node(executor, record.node) == 0
 
     def _fetch_for_store(self, record):
         """Fetch the outputs of a completed task that missed the store, which the store thread writes once all came."""
@@ -1035,11 +934,9 @@ class _Workers(_Runner):
         if pending is None or pending[3]:
             return
         self._store_pending[record.number] = pending[:3] + (True,)
-        for file in pending[1]:
-            self._store_fetches[file] = record.number
-            if _capi.vine_graph_executor_fetch_file(self._executor, file) != 0:
-                self._release_for_store(record)
-                return
+        for output in range(len(pending[1])):
+            self._store_fetches[record.node << 16 | output] = record.number
+            _capi.vine_graph_executor_fetch(self._executor, record.node, output)
 
     def _release_for_store(self, record):
         """Give back the outputs that a task kept for the store, which is done with them or never gets them, and let go
@@ -1047,21 +944,21 @@ class _Workers(_Runner):
         pending = self._store_pending.pop(record.number, None)
         if pending is None:
             return
-        for file in pending[1]:
-            self._store_fetches.pop(file, None)
+        for output in range(len(pending[1])):
+            self._store_fetches.pop(record.node << 16 | output, None)
         if record.dropped:
             self._dropped.append(record)
         elif not (record.keep or record.held or any((record.number, path) in self._held_files for path in record.outputs)):
-            _capi.vine_graph_executor_want_node(self._executor, record.node, 0)
+            _capi.vine_graph_executor_keep(self._executor, record.node, 0)
 
     def _stored(self, record):
         """Called by the store thread once it wrote, or failed to write, the entry of a record."""
         self._enqueue(functools.partial(self._release_for_store, record))
 
     def _standalone_inputs(self):
-        """Return (C file id, sandbox name) of the files that a Python task that runs as a standard task loads at start,
-        declared once: what library.run_standalone() prepares from, the shared objects, the cached edata, and the
-        library files under their library names."""
+        """Return how C mounts the files that a Python task that runs as a standard task loads at start: what
+        library.run_standalone() prepares from, the shared objects, the cached edata, and the library files under their
+        library names. Called with the lock held."""
         if self._standalone is None:
             modules, files, shared_path = self._library_options
             edata_path = self._edata_cache_path
@@ -1069,18 +966,15 @@ class _Workers(_Runner):
             with open(context, "wb") as stream:
                 cloudpickle.dump([modules, library.SHARED if shared_path else None,
                                   library.EDATA_CACHE if edata_path else None, library.runtime_identity()], stream)
-            inputs = [(self._declare_file(context), library.STANDALONE)]
-            if shared_path:
-                inputs.append((self._declare_file(shared_path), library.SHARED))
-            if edata_path:
-                inputs.append((self._declare_file(edata_path), library.EDATA_CACHE))
-            for local, remote in (files or {}).items():
-                inputs.append((self._declare_file(local), remote))
-            self._standalone = inputs
+            inputs = [(context, library.STANDALONE), (shared_path, library.SHARED), (edata_path, library.EDATA_CACHE)]
+            inputs.extend((files or {}).items())
+            # The library's own declarations of these files serve both.
+            self._standalone = [(0, 0, _capi.vine_graph_executor_add_file(self._executor, local, capi.VINE_GRAPH_FILE_SHARED), None, remote)
+                                for local, remote in inputs if local]
         return self._standalone
 
     def _profile(self, options):
-        """Return the id of the C profile of options, which the first task of a distinct value adds."""
+        """Return what options request as C takes it, one object for each distinct value."""
         profile = self._profiles.get(options)
         if profile is None:
             spec = capi.vine_graph_profile()
@@ -1090,14 +984,11 @@ class _Workers(_Runner):
             spec.time_limit = options.time_limit or 0
             spec.retries = options.retries
             spec.retry = _retry_bits(options)
-            profile = capi.vine_graph_executor_add_profile(self._executor, spec)
-            if profile < 0:
-                raise RuntimeError(f"failed to add the profile {options!r}")
-            self._profiles[options] = profile
+            profile = self._profiles[options] = spec
         return profile
 
     def _cancel_nodes(self, records):
-        cancel = _capi.vine_graph_executor_cancel_node
+        cancel = _capi.vine_graph_executor_cancel
         records = list(records)
         while records:
             record = records.pop()
@@ -1106,21 +997,18 @@ class _Workers(_Runner):
             if type(record.expand) is list:
                 # The tasks that an Expand expanded into are cancelled with it.
                 records.extend(record.expand)
-        # The tasks and their dependents are finished when cancel_node() returns.
-        self._publish_finished()
 
     def _let_go(self, record):
         """Let go of a record that nothing can ask for anymore: drop its C node, which C removes once its outputs were
         released, after the store has them when it waits for them. A task that did not finish still runs, so the rest
-        goes once it finished (_publish_finished()). Called with the lock held, after every call queued before the record
-        was let go ran."""
+        goes once it finished (_publish_finished()). Called with the lock held."""
         if record.abandoned:
             return
         if record.number in self._store_pending and not self._closed:
             record.dropped = True
             return
         if record.node:
-            _capi.vine_graph_executor_drop_node(self._executor, record.node)
+            _capi.vine_graph_executor_drop(self._executor, record.node)
             if record.finished is None and not self._closed:
                 record.dropped = True
                 return
@@ -1146,44 +1034,23 @@ class _Workers(_Runner):
         if names is not None:
             self._drop_staged(names if type(names) is tuple else (names,))
 
-    def _add_output(self, node, task_path):
-        file = capi.vine_graph_executor_add_output(self._executor, node, task_path)
-        if not file:
-            raise RuntimeError(f"failed to declare output {task_path!r}")
-        return file
-
-    def _add_input(self, node, file, task_path):
-        self._check(capi.vine_graph_executor_add_input(self._executor, node, file, task_path),
-                    f"failed to mount {task_path!r}")
-
-    def _declare_file(self, path):
-        file = capi.vine_graph_executor_declare_file(self._executor, path)
-        if not file:
-            raise RuntimeError(f"failed to declare file {path}")
-        return file
-
-    def _check(self, status, message):
-        if status != 0:
-            raise RuntimeError(message)
-
     def _hold(self, held):
         """Keep the outputs of a task while its record lasts, and fetch one of them for reading: a record for its result,
         or (record, sandbox path) for a file it writes."""
         if type(held) is _Record:
             record = held
-            file = record.result
+            output = 0
             key = record.number
         else:
             record, path = held
             key = (record.number, path)
-            file = record.files[path]
-        self._fetches[file] = (key, record)
+            output = record.files[path]
+        self._fetches[record.node << 16 | output] = (key, record)
         if self._unsendable and key in self._unsendable:
             with self._lock:
                 self._unsendable.discard(key)
-        executor = self._executor
-        _capi.vine_graph_executor_want_node(executor, record.node, 1)
-        if _capi.vine_graph_executor_fetch_file(executor, file) != 0:
+        _capi.vine_graph_executor_keep(self._executor, record.node, 1)
+        if _capi.vine_graph_executor_fetch(self._executor, record.node, output) != 0:
             raise RuntimeError("failed to fetch a result")
 
     def _drop_staged(self, names):
@@ -1202,42 +1069,28 @@ class _Workers(_Runner):
                 continue
             identity, path = self._edata_names.pop(name)
             del self._edata[identity]
-            self._deferred.append((self._queued, _Workers._free_staged, (name, path)))
-
-    def _free_staged(self, staged):
-        name, path = staged
-        file = self._edata_files.pop(name, None)
-        if file is not None:
-            capi.vine_graph_executor_undeclare_file(self._executor, file)
-        try:
-            os.unlink(path)
-        except FileNotFoundError:
-            pass
+            file = self._edata_files.pop(name, None)
+            if file is not None:
+                _capi.vine_graph_executor_drop_file(self._executor, file)
+                continue
+            try:
+                os.unlink(path)
+            except FileNotFoundError:
+                # The library caches the object.
+                pass
 
     def _clean_up(self, deadline):
-        """Do clean-up work until the deadline: queued work whose calls ran, and the removal of dropped C nodes. Return
-        True when work is left."""
+        """Do clean-up work until the deadline: let go of records whose Tasks were collected, and forget the C nodes that
+        were removed. Return True when work is left."""
         executor = self._executor
         monotonic = time.monotonic
-        deferred = self._deferred
         dropped = self._dropped
-        if dropped:
-            # A record is let go once every call queued so far ran, among them the submissions of the tasks that
-            # read its task, which were queued while the task still existed.
-            with self._lock:
-                queued = self._queued
-                let_go = _Workers._let_go
-                while dropped:
-                    deferred.append((queued, let_go, dropped.popleft()))
         while True:
             with self._lock:
-                ran = self._ran
-                while deferred and deferred[0][0] <= ran:
-                    _, function, argument = deferred.popleft()
-                    function(self, argument)
+                while dropped and self._held is None:
+                    self._let_go(dropped.popleft())
                     if monotonic() >= deadline:
                         break
-                work_left = deferred and deferred[0][0] <= ran
             removals_left = _capi.vine_graph_executor_remove_dropped(executor, REMOVAL_BATCH)
             removed = []
             while node := _capi.vine_graph_executor_next_removed(executor):
@@ -1246,7 +1099,7 @@ class _Workers(_Runner):
                 with self._lock:
                     for record in removed:
                         self._free_arguments(record)
-            if not removals_left and not work_left:
+            if not removals_left and (not dropped or self._held is not None):
                 return False
             if monotonic() >= deadline:
                 return True
@@ -1265,7 +1118,8 @@ class _Workers(_Runner):
             capi.vine_graph_executor_wait(self._executor, 1)
             return not self._closed
         pending = False
-        while not self._closed:
+        # What is asked about tasks that are held waits for their submission.
+        while not self._closed and self._held is None:
             with lock:
                 commands = self._commands
                 if not commands:
@@ -1275,7 +1129,6 @@ class _Workers(_Runner):
             while commands:
                 command = commands.popleft()
                 command()
-                self._ran += 1
                 if type(command) is _Call:
                     with lock:
                         self._changed.notify_all()
@@ -1348,7 +1201,7 @@ class _Workers(_Runner):
         if pending is None:
             return
         record, outputs, items, _ = pending
-        items[outputs[file]] = self._local_data(file)
+        items[outputs[file & 0xffff]] = self._local_data(file)
         if len(items) == len(outputs):
             self._store_queue.put((record, list(items.items())))
 
@@ -1393,6 +1246,9 @@ class _Workers(_Runner):
                 # Its builder never runs, as when a task it reads failed or it was cancelled.
                 self._end_expansion(record)
                 record.expand = None
+            elif type(record.expand) is list and entry[0] == _FAILED and entry[1] is record:
+                # A cancelled Expand, or one whose call failed, takes the tasks that it expanded into with it.
+                self._cancel_nodes(record.expand)
             if record.number in self._store_pending:
                 if entry is _COMPLETED_ENTRY:
                     self._fetch_for_store(record)
@@ -1587,15 +1443,6 @@ class _Workers(_Runner):
             "vault": _vault(capi.vine_graph_executor_get_vault(self._executor)),
         })
 
-    def _link_input(self, source):
-        """Give this runner its own cache identity for a File without copying its bytes, a link of its own, so late
-        cache-update messages of a closed runner never satisfy the declaration of the next."""
-        directory = Path(self._work_dir) / "inputs"
-        directory.mkdir(exist_ok=True)
-        path = directory / str(len(self._input_files) + 1)
-        path.symlink_to(source)
-        return str(path)
-
 
 def _retry_bits(options):
     """Return the VINE_GRAPH_RETRY_* bits of the failures that the retries of options cover, each seen as the exception
@@ -1610,15 +1457,11 @@ def _retry_bits(options):
     return bits
 
 
-def _store_outputs(record):
-    """Return {C file id: name in a store entry} of the outputs of a task of cache=True: its result, the selections
-    that its readers mount, and its declared files."""
-    outputs = {record.result: _store_module.RESULT}
-    for chain, file in (record.selection_files or {}).items():
-        outputs[file] = _store_module.Store.selection_name(chain)
-    for path, file in (record.files or {}).items():
-        outputs[file] = os.path.join(_store_module.FILES, path)
-    return outputs
+def _store_names(record):
+    """Return the names in a store entry of the outputs of a task of cache=True, in their order: its result, the
+    selections that its readers mount, and its declared files."""
+    return (_store_module.RESULT, *map(_store_module.Store.selection_name, record.selections or ()),
+            *(os.path.join(_store_module.FILES, path) for path in record.outputs))
 
 
 def _lost(record):
