@@ -17,6 +17,7 @@ All functions belong to the thread that calls vine_wait(). Threads of the vault 
 #define VINE_GRAPH_VAULT_H
 
 #include "taskvine.h"
+#include "vine_graph_executor.h"
 
 #include <stdint.h>
 
@@ -40,21 +41,6 @@ typedef enum {
 	VINE_GRAPH_VAULT_FAILED,     /* Try again later. */
 	VINE_GRAPH_VAULT_UNSENDABLE, /* Workers cannot send the file, for example because it is a directory. */
 } vine_graph_vault_result_t;
-
-struct vine_graph_vault_stats {
-	int64_t bytes;	      /* Complete copies, in memory and on disk. */
-	int64_t memory_bytes; /* The part of them in memory. */
-	int64_t reserved;     /* Room for copies on their way, and of removed files not deleted yet. */
-	int64_t entries;
-	int64_t memory_entries;
-	int64_t requests; /* Copies on their way. */
-
-	/* Totals. Each admitted request ends as one of the others, so admitted = requests + stored + failed + removed. */
-	int64_t admitted;
-	int64_t stored;
-	int64_t failed;	 /* With unsendable files. */
-	int64_t removed; /* The file was removed before its request ended. */
-};
 
 /* Create a vault in an existing directory, on a free port from low to high, or of the default range if they are zero. If
  * that range has no free port, the vault takes any, and says so. Return NULL if it cannot be created. */

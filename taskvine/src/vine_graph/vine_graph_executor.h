@@ -1,83 +1,123 @@
 #ifndef VINE_GRAPH_EXECUTOR_H
 #define VINE_GRAPH_EXECUTOR_H
 
-/* Execute one workflow graph on a TaskVine Manager. This is the interface every workflow frontend uses, whatever its
- * language. The frontend describes nodes and the files they read and write. The executor declares those files, runs
- * the nodes, retries infrastructure failures, releases intermediate data, checkpoints it to the Manager, fetches
- * results on request, and undeclares everything when it is deleted. It never terminates the process and never
- * installs signal handlers.
+/* Execute one workflow graph on a TaskVine Manager. This is the interface of every workflow frontend, whatever its
+ * language, and the executor owns everything that is true about a node once it was submitted. A frontend says what a node
+ * runs and which files it reads and writes, turns its values into bytes and back, and waits. The executor declares the
+ * files, runs the nodes, tries them again, decides how each ended, releases intermediate data, copies it to the Manager,
+ * and brings what is asked for.
  *
- * Handles. Nodes and files are identified by ids that the executor assigns, starting from one. Zero means failure.
- * Ids are valid only for the executor that returned them, and they are never reused. A node the frontend drops is
- * removed once nothing in the run needs it, which frees its memory in a long run.
+ * A frontend in short.
  *
- * Growth. The graph may grow while it runs, and a graph known in advance is the case where every node is submitted
- * before the first wait. A node gets its id first and then runs what its submission says. It may read only outputs of
- * nodes submitted before it, which keeps the graph acyclic. Nothing depends on nodes not submitted yet.
+ *     e = vine_graph_executor_create(manager, directory, 0, 0);
+ *     start a thread that calls vine_graph_executor_run(e);
+ *     node = vine_graph_executor_new_node(e);
+ *     vine_graph_executor_submit(e, node, &task);
+ *     w = vine_graph_executor_watch(e);
+ *     vine_graph_watch_add(w, node);
+ *     while (!vine_graph_watch_next(w, 1000)) look whether to stop;
+ *     if (vine_graph_executor_get_state(e, node) == VINE_GRAPH_STATE_COMPLETED)
+ *         while (vine_graph_executor_read(e, node, 0, 1, 1000, &data) == VINE_GRAPH_READ_WAITING) look whether to stop;
+ *     vine_graph_data_free(&data);
+ *     vine_graph_watch_delete(w);
+ *     vine_graph_executor_drop(e, node);
+ *     vine_graph_executor_stop(e);
+ *     join the thread;
+ *     vine_graph_executor_delete(e);
  *
- * Threads. Submitting, cancelling, dropping, keeping, and fetching may come from any thread, also while another one waits.
- * They take effect in the order they were made, once the thread that calls vine_graph_executor_wait() sees them, and wake it
- * when it sleeps. Everything else belongs to that thread.
+ * Threads. vine_graph_executor_run() belongs to one thread, which it keeps until the executor is stopped, and which alone
+ * uses the Manager meanwhile. Every other call may come from any thread at any time, and successive calls of one logical
+ * thread may come from different threads of the system, since nothing is kept per thread. A call that has no timeout
+ * takes a few microseconds and never waits for the Manager.
  *
- * Outputs. Every node output is intermediate data: it stays on Workers, is checkpointed to the Manager, is released
- * once every submitted node that reads it no longer needs it, and is recomputed if lost. A node submitted later may
- * still read a released output, which is then recomputed. The outputs of a node are kept
- * while the frontend holds the node and either no node read it yet or the frontend wants it. An output can be fetched to
- * the Manager and read there.
+ * Waiting. A call with a timeout in milliseconds ends when what it waits for happened, when the time passed, when the
+ * executor was stopped, or when its thread got a signal. It then says that nothing happened yet, and the frontend
+ * calls it again, or looks first at whatever its runtime wants it to look at. A runtime that cannot interrupt a thread in C waits in
+ * slices as short as it wants to react. The timeout 0 only looks. The executor handles no signal, installs no handler, and
+ * never ends the process. The child of a fork shares nothing with the run, so there every call does nothing and
+ * returns failure at once.
  *
- * Failures. A node fails when its function fails, when a file only the frontend provides is lost, or when its tasks
- * fail more often than max-retries for other reasons. Any other node fails exactly when it needs an output of a failed
- * node that exists nowhere, neither at the Manager nor on a Worker: an unfinished node, or a completed node that must
- * recreate its own outputs. A failed node that never completed has no outputs. A node that fails because of another
- * names the node whose own failure explains it. Other nodes continue, including those that read only outputs of a
- * failed node that still exist. The run as a whole fails only when the executor itself cannot continue, such as when
- * TaskVine removes the library after it keeps failing to start on workers.
+ * Ids. Nodes and files are numbers that the executor gives, starting from one. Zero means failure. They are valid only
+ * for the executor that gave them, and they are never used again.
  *
- * Runner contract. Every node whose task has no command runs as a call of one function
- * in one TaskVine library that the frontend installs before the run and removes after it. Node tasks carry no infile,
- * so the library calls the function without arguments. Everything a node needs, including a description of what to run,
- * is a file the frontend mounts in the node's sandbox. A node succeeds when its function returns and every output file
- * it declares exists. A function that fails must exit its task process with a non-zero status. Its standard output then
- * becomes the node's error message. The executor never reads file contents, so their formats belong to the frontend and
- * its runner.
+ * Nodes. A frontend takes a number with vine_graph_executor_new_node() and then submits what the node runs. A node reads only
+ * outputs of nodes submitted before it, which keeps the graph acyclic, and the graph may grow as long as the executor runs.
+ * One node is one task. A node ends once, as COMPLETED, FAILED, or CANCELLED, and that never changes afterwards.
+ * The frontend drops a node that it no longer names. A dropped node still runs, and it goes once nothing in the run
+ * needs it, which frees its memory in a long run.
  *
- * Strings. Strings passed in are copied. Strings returned are owned by the executor and stay valid until it is
- * deleted, unless documented otherwise. */
+ * Outputs. What a node writes stays on Workers, is copied to the Manager in the background, is released once every
+ * submitted node that reads it no longer needs it, and is computed again when it was lost. A node submitted later may
+ * still read a released output, which is then computed again, and so may the frontend. While the frontend
+ * holds the node, its outputs are kept when no node read them yet, or when it asked to keep them.
+ *
+ * Failures. A node fails when its task fails by itself and has no retries left, when a file that only the frontend has is
+ * gone, or when its task fails more often than max-retries for other reasons. Any other node fails exactly when it needs
+ * an output of a failed node that exists nowhere, and it names the node whose own failure explains it. Other nodes go on,
+ * including those that read only outputs of a failed node that still exist. The run as a whole fails
+ * only when nothing can run anymore, as when the library cannot start on any Worker. A completed node whose output
+ * was lost and cannot be made again stays COMPLETED, and reading the output fails.
+ *
+ * Runners. There are three ways to run a node, and one graph may mix them. In each, the task starts in an empty
+ * directory of its own on the Worker, which holds the inputs of the node under the names that the submission gave
+ * them, and must leave there every output under its name. An input may be read only. A node succeeds when its task exited with
+ * status 0 and every output exists, and the outputs of an attempt that failed are never used. All that the task wrote
+ * to its standard output and standard error becomes the message of a failure, and is dropped otherwise.
+ *
+ * 1. A command. The node has a command line for /bin/sh. A status other than 0 fails it as COMMAND with that exit code,
+ *    which is retried when the profile says so.
+ * 2. A program that runs functions of the frontend, such as the frontend's own executable started as a worker. The node
+ *    has a command line too, with VINE_GRAPH_TASK_RUNNER. The program, and bytes that say which function to call with what, are
+ *    inputs of the node, as in "./program --task spec". It needs no library and nothing installed on the Worker, and it
+ *    reports as the calls of a library do. It exits with 0 when the function returned and its outputs are written.
+ *    It writes the error to standard error and exits with VINE_GRAPH_RETRY_STATUS when the function failed in a way that should be
+ *    tried again if the profile has retries left, or with any other status from 1 to 127 when it should not. Both fail as
+ *    FUNCTION. A signal that kills it fails the node as SIGNAL.
+ * 3. A call of one function of a TaskVine library, which stays loaded on the Worker, so a task starts without starting a program.
+ *    The node has no command. The library gets the name of the function and no arguments, so what to run is an input
+ *    too, under a name on which the frontend and its library agreed. The process of the call exits as a runner does.
+ *
+ * A runner of functions may say more. The last line of its output that starts with VINE_GRAPH_FAILURE_DATA is cut from the message
+ * and kept apart for the frontend (vine_graph_failure.data), such as an encoded error value. An output with
+ * VINE_GRAPH_RUNNER_BROKEN, followed by the name of the host, a newline, and the reason, says that no function can
+ * run on this Worker, and fails the whole run instead of one node after the other.
+ *
+ * Strings and structures. What a call is given is copied before it returns. What a call returns through a structure belongs to the
+ * caller when a function is named that frees it, and is otherwise valid as said there. A frontend clears a structure
+ * before it fills it, since zero is the default of every member, also of those that a later version adds at the end. */
 
+#include <stddef.h>
 #include <stdint.h>
 
-#include "taskvine.h"
-#include "vine_graph_vault.h"
+#ifdef __cplusplus
+extern "C" {
+#endif
 
-/* State of a run, returned by vine_graph_executor_wait. */
+/* What the frontend sees of a node. */
 typedef enum {
-	VINE_GRAPH_RUNNING = 0, /* Submitted nodes or requested fetches remain. Call vine_graph_executor_wait again. */
-	VINE_GRAPH_DONE,	/* Every submitted node completed or failed, and every requested fetch is available. */
-	VINE_GRAPH_FAILED	/* The executor cannot continue. vine_graph_executor_get_error explains why. */
-} vine_graph_status_t;
-
-/* State of a node, returned by vine_graph_executor_get_node_state. */
-typedef enum {
-	VINE_GRAPH_STATE_WAITING = 0, /* Not submitted, or submitted and not finished. */
-	VINE_GRAPH_STATE_COMPLETED,   /* Its function succeeded, and its outputs exist or can be recomputed. */
-	VINE_GRAPH_STATE_FAILED	      /* It cannot complete, or its outputs cannot be restored. */
+	VINE_GRAPH_STATE_NEW = 0,   /* Not submitted, or unknown. */
+	VINE_GRAPH_STATE_RUNNING,   /* Submitted and not ended. */
+	VINE_GRAPH_STATE_COMPLETED, /* Its outputs exist, or can be computed again. */
+	VINE_GRAPH_STATE_FAILED,    /* It failed, or it needs something of a node that failed. */
+	VINE_GRAPH_STATE_CANCELLED  /* It was cancelled, or it needs something of a node that was cancelled. */
 } vine_graph_state_t;
 
-/* Why a node that is a failure source failed. */
+/* Why a node failed by itself. */
 typedef enum {
-	VINE_GRAPH_FAILURE_NONE = 0,  /* The node did not fail. */
-	VINE_GRAPH_FAILURE_FUNCTION,  /* Its function raised an exception or exited with an error status. */
+	VINE_GRAPH_FAILURE_NONE = 0,  /* It did not. */
+	VINE_GRAPH_FAILURE_FUNCTION,  /* Its function reported an error. */
+	VINE_GRAPH_FAILURE_COMMAND,   /* Its command exited with a status other than 0. */
 	VINE_GRAPH_FAILURE_SIGNAL,    /* Its function was killed by a signal. */
 	VINE_GRAPH_FAILURE_WORKERS,   /* It lost its Worker at the last try its retries allow, as when it exceeds the memory of Workers. */
-	VINE_GRAPH_FAILURE_INPUT,     /* An input at the Manager is missing. */
+	VINE_GRAPH_FAILURE_INPUT,     /* A file that it reads is missing at the Manager, or cannot be fetched from its URL. */
 	VINE_GRAPH_FAILURE_RETRIES,   /* More attempts failed for other reasons than max-retries allows. */
 	VINE_GRAPH_FAILURE_CANCELLED, /* The frontend cancelled it. */
-	VINE_GRAPH_FAILURE_SUBMIT,    /* Its task could not be created or submitted. */
-	VINE_GRAPH_FAILURE_RESOURCES, /* It used more than it requested: a command of a profile with memory exited with
-				       * status 137, as after a SIGKILL, or TaskVine reported it exhausted its resources or
-				       * its sandbox. */
+	VINE_GRAPH_FAILURE_SUBMIT,    /* Its task could not be prepared, created, or submitted. */
+	VINE_GRAPH_FAILURE_RESOURCES, /* It used more than it requested: the task of a profile with memory was killed, as by the
+				       * out of memory killer, or TaskVine reported that it exhausted its resources or its
+				       * sandbox. */
 	VINE_GRAPH_FAILURE_TIMEOUT,   /* It ran longer than the time limit of its profile. */
-	VINE_GRAPH_FAILURE_EXPAND     /* The frontend could not decide the inputs of an open node (vine_graph_executor_fail()). */
+	VINE_GRAPH_FAILURE_STEP	      /* The step of a client node failed, or a result that it reads could not be brought. */
 } vine_graph_failure_t;
 
 /* Failures of a node's own task that the retries of its profile cover, as bits of vine_graph_profile.retry, besides a
@@ -87,24 +127,17 @@ typedef enum {
 #define VINE_GRAPH_RETRY_RESOURCES 2
 #define VINE_GRAPH_RETRY_COMMAND 4
 
-/* The exit status with which a function runner says that the function's failure is one its profile retries, because
- * it matched what the frontend retries. Any other non-zero status fails the node at once. */
+/* What the runner of a function says to the executor (see the runners above). */
 #define VINE_GRAPH_RETRY_STATUS 75
+#define VINE_GRAPH_FAILURE_DATA "vine-graph-exception "
+#define VINE_GRAPH_RUNNER_BROKEN "vine-graph-library-could-not-start "
 
-/* An opaque executor. */
+/* A Manager of TaskVine, as taskvine.h declares it. */
+struct vine_manager;
+
+/* An opaque executor, and an opaque set of nodes that the frontend waits for. */
 struct vine_graph_executor;
-
-/* The workers connected to an executor's Manager and their resources. Each core runs one node of one core at a time.
- * The largest values are each the largest of any connected worker, which need not be one worker. */
-struct vine_graph_capacity {
-	int64_t workers;	/* workers connected */
-	int64_t cores;		/* cores of those workers */
-	int64_t largest;	/* cores of the largest of them, or zero without workers */
-	int64_t memory;		/* MB of memory of those workers */
-	int64_t gpus;		/* GPUs of those workers */
-	int64_t largest_memory; /* MB of memory of the largest of them, or zero without workers */
-	int64_t largest_gpus;	/* GPUs of the largest of them, or zero */
-};
+struct vine_graph_watch;
 
 /* What the task of a node requests. Zeros request one core and nothing else. */
 struct vine_graph_profile {
@@ -125,32 +158,86 @@ struct vine_graph_input {
 	uint64_t file;	       /* an id from vine_graph_executor_add_file(), or 0 */
 	const char *data;      /* bytes that go to the Worker with the task, or NULL */
 	size_t length;	       /* how many */
-	const char *task_path; /* the name in the sandbox, or NULL to only wait until it exists */
+	const char *task_path; /* the name in the sandbox, or NULL to only wait until the node completed */
 };
 
 /* Flags of a task. */
-#define VINE_GRAPH_TASK_STANDALONE 1 /* The command is a runner of functions (see the runner contract). */
-#define VINE_GRAPH_TASK_CLIENT 2     /* The frontend does something itself before the node runs, and then submits it again. */
-#define VINE_GRAPH_TASK_WANTED 4     /* Keep its outputs until it is dropped, whatever reads them. */
+#define VINE_GRAPH_TASK_RUNNER 1 /* The command runs functions of the frontend (see the runners above). */
+#define VINE_GRAPH_TASK_CLIENT 2 /* The frontend does a step of its own for the node (see vine_graph_executor_next_step()). */
+#define VINE_GRAPH_TASK_WANTED 4 /* Keep its outputs until it is dropped, whatever reads them. */
+#define VINE_GRAPH_TASK_HIDDEN 8 /* It is no task of the program, so vine_graph_executor_get_progress() leaves it out. */
 
 /* What a node runs. Zero is the default of every member, so a task of zeros calls the function of the library on one
- * core, and a frontend that clears the whole structure first stays right when members are added. */
+ * core. */
 struct vine_graph_task {
 	const char *name;		   /* for messages, or NULL */
-	const char *command;		   /* a shell command, or NULL to call the function of the library */
+	const char *command;		   /* a command line, or NULL to call the function of the library */
 	struct vine_graph_profile profile; /* what it requests */
 	int flags;			   /* VINE_GRAPH_TASK_* bits */
-	int output_count;		   /* files that it writes */
+	int output_count;		   /* files or directories that it writes */
 	const char *const *outputs;	   /* their names in the sandbox */
-	int input_count;		   /* files that it reads */
+	int input_count;		   /* what it reads */
 	const struct vine_graph_input *inputs;
 	const char *const *adopt; /* for each output a local file that is the output already, so nothing runs, or NULL;
 				   * the files must stay until the executor is deleted */
+	const char *error;	  /* why the frontend could not prepare the node, which fails it as SUBMIT, or NULL */
+};
+
+/* Why a node did not complete. The strings never change, and stay valid until the node is dropped that was asked about. */
+struct vine_graph_failure {
+	uint64_t node;	     /* the node whose own failure explains it, the node itself or one that it depends on */
+	const char *name;    /* its name, or NULL */
+	int kind;	     /* a vine_graph_failure_t */
+	int exit_code;	     /* the exit status of its command, or -1 when that is not why */
+	int attempts;	     /* how often it failed by itself, 1 without retries */
+	const char *history; /* the kinds of the failures before the last, as in "timeout, function", or NULL */
+	const char *message; /* what went wrong, for people, as in "its command exited with status 1:" and its output */
+	const char *data;    /* what its runner added after VINE_GRAPH_FAILURE_DATA, or NULL */
+};
+
+/* How far the nodes are that were submitted and not hidden, dropped ones included. */
+struct vine_graph_progress {
+	uint64_t total;
+	uint64_t running; /* not ended, whether waiting for others, for a Worker, or running */
+	uint64_t completed;
+	uint64_t failed;
+	uint64_t cancelled;
+};
+
+/* What became of a read. */
+typedef enum {
+	VINE_GRAPH_READ_WAITING = 0, /* It is on its way. Read it again. */
+	VINE_GRAPH_READ_DONE,	     /* The data is there. */
+	VINE_GRAPH_READ_FAILED,	     /* The node failed or was cancelled, or the output was lost and cannot be computed again. */
+	VINE_GRAPH_READ_UNSENDABLE,  /* Its Worker cannot send it, such as a directory with an entry that nobody can read. */
+	VINE_GRAPH_READ_STOPPED	     /* The executor was stopped, the run failed as a whole, or the node or output is unknown. */
+} vine_graph_read_t;
+
+/* An output at the Manager: a small one as bytes, and a larger one or a directory as a path. */
+struct vine_graph_data {
+	char *bytes;	/* followed by a zero byte that length does not count, or NULL */
+	size_t length;	/* how many */
+	int executable; /* whether the owner may execute a file that came as bytes */
+	char *path;	/* a local file or directory, only to be read, which stays until the node is dropped or the run ends, or
+			 * NULL */
+};
+
+/* The workers connected to an executor's Manager and their resources. Each core runs one node of one core at a time.
+ * The largest values are each the largest of any connected worker, which need not be one worker. */
+struct vine_graph_capacity {
+	int64_t workers;	/* workers connected */
+	int64_t cores;		/* cores of those workers */
+	int64_t largest;	/* cores of the largest of them, or zero without workers */
+	int64_t memory;		/* MB of memory of those workers */
+	int64_t gpus;		/* GPUs of those workers */
+	int64_t largest_memory; /* MB of memory of the largest of them, or zero without workers */
+	int64_t largest_gpus;	/* GPUs of the largest of them, or zero */
 };
 
 /* How far durability lags behind completions. An output is anchored when it has a copy in the vault, at the Manager.
- * Until then, or until its readers no longer need it and it is released, its loss makes its producer run again. Rates and the lag are measured over the last complete window of a few seconds. Large outputs are
- * those the vault receives over connections of their own, above 64 KiB. */
+ * Until then, or until its readers no longer need it and it is released, its loss makes its producer run again. Rates and the lag
+ * are measured over the last complete window of a few seconds. Large outputs are those the vault receives over
+ * connections of their own, above 64 KiB. */
 struct vine_graph_durability {
 	int64_t exposed;       /* outputs of completed nodes that are neither anchored nor released */
 	int64_t pending;       /* outputs queued for the vault or being received */
@@ -161,21 +248,65 @@ struct vine_graph_durability {
 	int64_t cut;	       /* generations per anchored band of large outputs, or 0 while every output is anchored */
 };
 
-/* Create an executor whose nodes call function_name in the library library_name. It keeps copies of outputs in directory,
- * an existing one of its own, and listens for them on a port of the range, or of the default range if both ends are zero.
- * Return NULL on failure. */
-struct vine_graph_executor *vine_graph_executor_create(struct vine_manager *manager, const char *library_name, const char *function_name, const char *directory, int low_port, int high_port);
+/* Copies of outputs at the Manager, which are called the vault. */
+struct vine_graph_vault_stats {
+	int64_t bytes;	      /* Complete copies, in memory and on disk. */
+	int64_t memory_bytes; /* The part of them in memory. */
+	int64_t reserved;     /* Room for copies on their way, and of removed files not deleted yet. */
+	int64_t entries;
+	int64_t memory_entries;
+	int64_t requests; /* Copies on their way. */
 
-/* End the run: cancel its tasks and undeclare every file it declared. Local files the frontend provided are left in
- * place. Every later call does nothing and returns failure, so a thread that still holds the executor does no harm. Only
- * the thread that calls vine_graph_executor_wait() may stop it, or any thread once that one ended. */
+	/* Totals. Each admitted request ends as one of the others, so admitted = requests + stored + failed + removed. */
+	int64_t admitted;
+	int64_t stored;
+	int64_t failed;	 /* With unsendable files. */
+	int64_t removed; /* The file was removed before its request ended. */
+};
+
+/* What the executor measures of the run. */
+struct vine_graph_stats {
+	struct vine_graph_capacity capacity;	 /* Workers connected now */
+	struct vine_graph_vault_stats vault;	 /* what is copied to the Manager */
+	struct vine_graph_durability durability; /* how far that lags behind */
+	uint64_t makespan_us;			 /* from the first dispatch to the last retrieval of a node's task */
+	uint64_t recovery_tasks;		 /* tasks that computed outputs of completed nodes again */
+};
+
+/*************************************************************/
+/* The run */
+/*************************************************************/
+
+/* Create an executor on a Manager. It keeps copies of outputs in directory, an existing one of its own, and listens for them on a port of the range, or of the default range if both
+ * ends are zero. Without a manager and a directory there are no Workers, and every node must be a client node, which is
+ * how a frontend runs a graph in its own process by the same rules. The Manager is tuned for graphs, which
+ * vine_graph_executor_tune() changes. Return NULL on failure. */
+struct vine_graph_executor *vine_graph_executor_create(struct vine_manager *manager, const char *directory, int low_port, int high_port);
+
+/* Give the run a library of TaskVine, once, before the first node without a command is submitted, whose task then calls function in
+ * it. The task says how an instance starts on a Worker: its name, which no other library of the Manager has, its command, and the files and bytes that
+ * it finds in its directory. The instance shares its Worker with the other tasks, runs as many calls at once as the
+ * Worker has cores for, and forks a process for each. Return zero, or -1 for a second library or an input that is unknown. */
+int vine_graph_executor_set_library(struct vine_graph_executor *e, const char *function, const struct vine_graph_task *library);
+
+/* Run the graph until vine_graph_executor_stop(), also while it is empty or failed as a whole, so Workers stay connected
+ * and nodes can follow. Then it cancels what still runs and undeclares every file. Files of the frontend stay. */
+void vine_graph_executor_run(struct vine_graph_executor *e);
+
+/* End the run and every wait. It does not wait for vine_graph_executor_run() to return, which the frontend does before it
+ * deletes the Manager. Afterwards nodes still tell how they ended, and every other call fails. */
 void vine_graph_executor_stop(struct vine_graph_executor *e);
 
-/* Stop an executor that still runs, and free it. No thread may use it anymore. */
+/* Free an executor whose run returned or never began, after its watches. No thread may use it anymore. */
 void vine_graph_executor_delete(struct vine_graph_executor *e);
 
-/* Apply one setting. Return zero, or -1 for an unknown name or invalid value, which
- * vine_graph_executor_check_setting explains.
+/* Return why the run failed as a whole, or NULL. Nothing completes afterwards, and every wait ends at once. The string stays until
+ * the executor is deleted. */
+const char *vine_graph_executor_get_error(struct vine_graph_executor *e);
+
+/* Apply one setting, before every node that is submitted afterwards. Return zero, or -1 for an unknown name or invalid value, which
+ * vine_graph_executor_check_setting() explains. Every name that vine_tune() of taskvine.h knows is a setting too. The
+ * others are the following.
  * task-priority-mode     Order of ready nodes: largest-input-first (default), depth-first, or fifo.
  * max-retries            Failed attempts allowed per node for infrastructure failures (default 5). A lost
  *                        Worker is not one, see the retries of a profile.
@@ -212,10 +343,10 @@ void vine_graph_executor_delete(struct vine_graph_executor *e);
  * checkpoint-yield       Seconds a large output's checkpoint waits, once, while the node has children whose tasks run
  *                        and read it from the Worker that also sends the checkpoint (default 10, 0 disables it). An
  *                        output the frontend fetches never waits.
- * vault-disk-limit       GB of copies that the vault keeps, in memory and on disk, or 0 (default) for no limit. A full
+ * vault-disk-limit       GB of copies that the vault keeps, in memory and on disk (default 1536), or 0 for no limit. A full
  *                        vault takes no more checkpoints, but still every output that the frontend fetches.
- * vault-memory-limit     The part of that limit in GB for outputs of at most 64 KiB in memory. Further ones go to disk,
- *                        as all do with 0 (default). */
+ * vault-memory-limit     The part of that limit in GB for outputs of at most 64 KiB in memory (default 1). Further ones go
+ *                        to disk, as all do with 0. */
 int vine_graph_executor_tune(struct vine_graph_executor *e, const char *name, const char *value);
 
 /* Return NULL if vine_graph_executor_tune would accept a setting, or a static string that explains what the setting
@@ -223,10 +354,13 @@ int vine_graph_executor_tune(struct vine_graph_executor *e, const char *name, co
  * settings by the same rules. */
 const char *vine_graph_executor_check_setting(const char *name, const char *value);
 
+/*************************************************************/
+/* Nodes */
+/*************************************************************/
+
 /* Flags of a file that the frontend provides. Zero is a local file that tasks read and nobody deletes. */
-#define VINE_GRAPH_FILE_URL 1	 /* The path is a URL of http, https, ftp, file, or root (XRootD), which Workers fetch. */
-#define VINE_GRAPH_FILE_OWNED 2	 /* The executor deletes the file once nothing needs it. */
-#define VINE_GRAPH_FILE_SHARED 4 /* The caller declared the same path to the Manager too, and both mean one file. */
+#define VINE_GRAPH_FILE_URL 1	/* The path is a URL of http, https, ftp, file, or root (XRootD), which Workers fetch. */
+#define VINE_GRAPH_FILE_OWNED 2 /* The executor deletes the file once nothing needs it. */
 
 /* Return the id of a local file or URL that nodes may read, or zero for no path. The same path with the same flags has
  * the same id. A local file must stay readable while a node may run that reads it, since its loss fails the node. */
@@ -236,15 +370,13 @@ uint64_t vine_graph_executor_add_file(struct vine_graph_executor *e, const char 
  * while some node does, and zero once none does. Adding the path again meanwhile takes the file back. */
 int vine_graph_executor_drop_file(struct vine_graph_executor *e, uint64_t file);
 
-/* Return the id of a new node, or zero. It says nothing to the run before it is submitted. */
+/* Return the id of a new node, or zero. The run hears nothing of it before it is submitted. */
 uint64_t vine_graph_executor_new_node(struct vine_graph_executor *e);
 
-/* Submit a node, which copies everything t points to. The node runs once every node that it reads has completed. The
- * whole submission is taken or none of it, and the run links nodes in the order they were submitted. A second
- * submission of a node does nothing, except that it closes a client node. It then adds its inputs to those of the first,
- * runs what its task says like any other node, and may read nodes that were submitted after the first, but none that
- * reads the node itself. Return zero, or -1 for an unknown node, an input that names no submitted node or file, or when
- * there is no memory. Everything that turns out later to be wrong with a task fails its node as SUBMIT. */
+/* Submit a node. It runs once every node that it reads has completed. The whole submission is taken or none of it, and
+ * nodes are linked in the order they were submitted. Submitting a node again does nothing, except for a client node.
+ * Return zero, or -1 for an unknown node, an input that names no submitted node or file, or when there is no memory.
+ * Everything that turns out later to be wrong with a task fails its node as SUBMIT. */
 int vine_graph_executor_submit(struct vine_graph_executor *e, uint64_t node, const struct vine_graph_task *t);
 
 /* Release nothing while a batch of nodes that read each other is submitted, so a node whose readers so far are done stays
@@ -252,106 +384,84 @@ int vine_graph_executor_submit(struct vine_graph_executor *e, uint64_t node, con
 int vine_graph_executor_hold_releases(struct vine_graph_executor *e);
 int vine_graph_executor_resume_releases(struct vine_graph_executor *e);
 
-/* Cancel a submitted node that did not finish: its task stops, and it fails with every node that depends on it. Return
- * zero, or -1 for an unknown node. */
+/* Cancel a submitted node. It ends as CANCELLED at once, its task is stopped, and every node that depends on it ends
+ * alike. Return one, or zero when it had ended already or is unknown. */
 int vine_graph_executor_cancel(struct vine_graph_executor *e, uint64_t node);
 
-/* Let go of a node: no later call names it. One that was not submitted goes at once. A node that waits or runs
- * still runs, and everything that the executor holds for it goes once nothing in the run needs it. Return zero, or -1 for
- * an unknown node. */
+/* Let go of a node: no later call names it. Return zero, or -1 for an unknown node. */
 int vine_graph_executor_drop(struct vine_graph_executor *e, uint64_t node);
 
-/* Say whether the outputs of a node are kept until it is dropped, whatever reads them. Without this, the outputs of a
- * node that others read are released once they are no longer needed. Return zero, or -1 for an unknown node. */
-int vine_graph_executor_keep(struct vine_graph_executor *e, uint64_t node, int keep);
+/*************************************************************/
+/* Steps of the frontend */
+/*************************************************************/
 
-/* Bring an output of a node to the Manager: with priority over checkpoints,
- * beyond the limits of the vault, and by running the node again when the output was released or lost. Return zero, or
- * -1 for an unknown node. */
-int vine_graph_executor_fetch(struct vine_graph_executor *e, uint64_t node, int output);
+/* A client node, submitted with VINE_GRAPH_TASK_CLIENT, stands for something that the frontend does itself, at the
+ * Manager, once the outputs that the node reads were brought there: decide which nodes come next, write a
+ * result somewhere, or run a function in its own process. When it is ready, its id is handed out here once, to one caller,
+ * the lowest id first. The frontend reads the inputs with vine_graph_executor_read() and keep 0, which answers at once,
+ * and then ends the step with vine_graph_executor_end_step(), or submits the node again.
+ *
+ * A second submission adds its inputs to those of the first, and may read nodes that were submitted after the first, but none that
+ * reads the node itself. Without VINE_GRAPH_TASK_CLIENT the node then runs its command or the library like any other, with the
+ * name and the outputs that the first submission gave it. With it, another step follows once the new inputs are there.
+ *
+ * A client node is handed out one last time, with ended set, once it completed, failed, or was cancelled, so the frontend can
+ * forget what it keeps for it. A node that a second submission turned into a task is not. Steps that were ended are taken
+ * in before the next is handed out, so one thread that does every step does them in the order of their ids as far as
+ * they are ready. Return zero when no step was ready in time. This wait alone does not end early at a signal. */
+uint64_t vine_graph_executor_next_step(struct vine_graph_executor *e, int timeout_ms, int *ended);
 
-/* Fail a client node whose step of the frontend failed, with a message that says why, instead of submitting it again. It
- * does nothing to any other node. Return zero, or -1 for an unknown node. */
-int vine_graph_executor_fail(struct vine_graph_executor *e, uint64_t node, const char *message);
+/* End the step of a client node. With VINE_GRAPH_FAILURE_NONE the node completes, unless it has outputs, which only a
+ * task can write. Otherwise it failed as the kind says, with a message as a runner would write it, its exit code with COMMAND, and
+ * VINE_GRAPH_RETRY_STATUS as its exit code when it should be tried again. It is then retried as its profile says, which
+ * hands out the step again, or fails. Return zero, or -1 for an unknown node. */
+int vine_graph_executor_end_step(struct vine_graph_executor *e, uint64_t node, vine_graph_failure_t failure, int exit_code, const char *message);
 
-/* Return the next output whose fetch made it readable since the last call, as its node id * 65536 + its position, or
- * zero when none did. The calls below name outputs the same way. A requested output is
- * always reported, here or by vine_graph_executor_next_fetch_failed(), unless its node is released before. Its
- * bytes, when the Manager holds them in memory, are then available from vine_graph_executor_get_local_data(), and its
- * path from vine_graph_executor_get_local_path(), while the node is not released. */
-uint64_t vine_graph_executor_next_fetched(struct vine_graph_executor *e);
+/*************************************************************/
+/* How nodes ended, and what they wrote */
+/*************************************************************/
 
-/* Return the next file whose fetch failed, or zero when none did: its Worker cannot send it, such as a directory that
- * holds an entry the Worker cannot read, or its producer failed and the file exists nowhere.
- * Such a fetch is not tried again: another call of vine_graph_executor_fetch() tries again, which succeeds once
- * the producer has run again and written a file its Worker can send. */
-uint64_t vine_graph_executor_next_fetch_failed(struct vine_graph_executor *e);
+/* Return what is known of a node at this moment. */
+vine_graph_state_t vine_graph_executor_get_state(struct vine_graph_executor *e, uint64_t node);
 
-/* Return the next node that waits because its profile requests more cores, memory, or GPUs than the largest connected
- * Worker has, or zero when none does. A node is reported once, after two checks seconds apart found its task, a
- * restore of its outputs included, waiting while every connected Worker was too small for it. It keeps waiting for a
- * larger Worker. Without Workers, nodes wait unreported. */
-uint64_t vine_graph_executor_next_unfit(struct vine_graph_executor *e);
+/* Fill f with why a node did not complete, or why its outputs cannot be read. Return zero, or -1 when nothing failed. */
+int vine_graph_executor_get_failure(struct vine_graph_executor *e, uint64_t node, struct vine_graph_failure *f);
 
-/* Set data and length to the bytes of a fetched node output that the Manager holds in memory, a small result,
- * and return one. Return zero, and set data to NULL, when the Manager holds no copy of the file in memory, which
- * vine_graph_executor_get_local_path() then provides. The bytes stay valid until the next call into the executor, so
- * the caller copies them at once. Reading them never writes the file. */
-int vine_graph_executor_get_local_data(struct vine_graph_executor *e, uint64_t file_id, const char **data, int64_t *length);
+/* Return how far the nodes are, at O(1). */
+struct vine_graph_progress vine_graph_executor_get_progress(struct vine_graph_executor *e);
 
-/* Return non-zero if the owner may execute a fetched node output that the Manager holds in memory. */
-int vine_graph_executor_is_executable(struct vine_graph_executor *e, uint64_t file_id);
+/* Create an empty watch, or return NULL. One thread at a time waits on a watch, and any may add to it. */
+struct vine_graph_watch *vine_graph_executor_watch(struct vine_graph_executor *e);
 
-/* Return a readable local path of a file, or NULL while none is available. A provided file is at its source path. A
- * node output is available once fetched, and its path stays valid while its node is not released. An output in
- * memory has no path (see vine_graph_executor_get_local_data()). */
-const char *vine_graph_executor_get_local_path(struct vine_graph_executor *e, uint64_t file_id);
+/* Wait for a submitted node too. A node that ended already is handed out at once, and one that was added twice is handed
+ * out twice. Return zero, or -1 for an unknown node. */
+int vine_graph_watch_add(struct vine_graph_watch *w, uint64_t node);
 
-/* Advance the run and return its state. The wait ends once a node finished or a requested fetch became available, or
- * after about timeout seconds, or at a wake. It runs the Manager for that time even when nothing remains, so Workers
- * that connect and restores are handled while the run is idle. More nodes may be submitted after DONE, and the
- * run continues with the next wait. */
-vine_graph_status_t vine_graph_executor_wait(struct vine_graph_executor *e, int timeout);
+/* Return the next node of a watch that ended, in the order they ended, once each, or zero when none did in time. */
+uint64_t vine_graph_watch_next(struct vine_graph_watch *w, int timeout_ms);
 
-/* End a wait that runs in another thread soon, so that thread can do something else. */
-void vine_graph_executor_wake(struct vine_graph_executor *e);
+/* Free a watch, before its executor is deleted. */
+void vine_graph_watch_delete(struct vine_graph_watch *w);
 
-/* Return the next node that completed or failed since the last call, or zero when none did. A completed node whose
- * outputs later cannot be restored is reported again as failed. */
-uint64_t vine_graph_executor_next_finished(struct vine_graph_executor *e);
-/* Return the state of a node. */
-vine_graph_state_t vine_graph_executor_get_node_state(struct vine_graph_executor *e, uint64_t node_id);
-/* Return the node whose own failure made this node fail, which is the node itself or one it depends on, or zero
- * when the node did not fail. */
-uint64_t vine_graph_executor_get_failure_source(struct vine_graph_executor *e, uint64_t node_id);
-/* Return why the failure source of a failed node failed, or NULL when the node did not fail. */
-const char *vine_graph_executor_get_node_error(struct vine_graph_executor *e, uint64_t node_id);
-/* Return the kind of failure of the failure source of a failed node, or VINE_GRAPH_FAILURE_NONE when the node did not
- * fail. */
-vine_graph_failure_t vine_graph_executor_get_node_failure(struct vine_graph_executor *e, uint64_t node_id);
+/* Wait until every submitted node ended, hidden ones included. Return how many did not. */
+uint64_t vine_graph_executor_drain(struct vine_graph_executor *e, int timeout_ms);
 
-/* Return the exit status of the command whose failure made a command node, or a node that depends on it, fail, or -1
- * when the failure source is not a command that exited with an error status. A command that failed as
- * VINE_GRAPH_FAILURE_RESOURCES by its status 137 reports it too. */
-int vine_graph_executor_get_node_exit_code(struct vine_graph_executor *e, uint64_t node_id);
+/* Bring an output of a node to the Manager and return it, also of a node that did not end yet. It goes ahead of every
+ * other copy and beyond the limits of the vault, and the node runs again when the output was released or lost. A read that
+ * did not wait long enough goes on, and the next one finds what it brought. keep says whether the outputs of the node are kept until it is
+ * dropped, which a frontend wants that may be asked for them again. The caller frees what DONE returns in d with
+ * vine_graph_data_free(), and d is empty otherwise. */
+vine_graph_read_t vine_graph_executor_read(struct vine_graph_executor *e, uint64_t node, int output, int keep, int timeout_ms, struct vine_graph_data *d);
 
-/* Return why the run failed as a whole, or NULL. */
-const char *vine_graph_executor_get_error(const struct vine_graph_executor *e);
-/* Return the time from the first dispatch to the last retrieval of node tasks, in microseconds. */
-uint64_t vine_graph_executor_get_makespan_us(const struct vine_graph_executor *e);
-/* Return how many tasks recomputed outputs of completed nodes in this run. */
-uint64_t vine_graph_executor_get_completed_recovery_tasks(const struct vine_graph_executor *e);
-/* Return the workers connected now and their cores, at O(workers), or zeros for a NULL executor. */
-struct vine_graph_capacity vine_graph_executor_get_capacity(struct vine_graph_executor *e);
-/* Return what the vault holds, or zeros for a NULL executor. */
-struct vine_graph_vault_stats vine_graph_executor_get_vault(struct vine_graph_executor *e);
-/* Return how far durability lags behind completions, at O(1), or zeros for a NULL executor. */
-struct vine_graph_durability vine_graph_executor_get_durability(const struct vine_graph_executor *e);
+/* Free what a read returned, and empty it. */
+void vine_graph_data_free(struct vine_graph_data *d);
 
-/* Remove dropped nodes that are removable, and the dropped parents that their removal makes removable in turn, taking
- * at most limit queued entries. Return the number of entries still queued, zero when none is. */
-int vine_graph_executor_remove_dropped(struct vine_graph_executor *e, int limit);
-/* Return the next node removed since the last call, or zero when none was. The frontend forgets it then. */
-uint64_t vine_graph_executor_next_removed(struct vine_graph_executor *e);
+/* Fill s with what the executor measures. Return zero, or -1 when the run thread did not answer in time, as while it
+ * receives a file from a Worker that hangs. */
+int vine_graph_executor_get_stats(struct vine_graph_executor *e, int timeout_ms, struct vine_graph_stats *s);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif // VINE_GRAPH_EXECUTOR_H

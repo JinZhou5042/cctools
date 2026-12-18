@@ -9,6 +9,7 @@
 %}
 
 %include "stdint.i"
+%include "typemaps.i"
 %include "int_sizes.h"
 
 /* Import existing SWIG interface for type information (do not wrap again) */
@@ -16,17 +17,18 @@
 
 /* The module is built with -threads, which makes every wrapper release the GIL around its call. A thread that releases
  * the GIL must wait for it again afterwards, which takes up to the interpreter's switch interval (5 ms) while another
- * thread runs Python, and the frontend's background thread makes several calls of a few microseconds for every node.
- * So only the calls that can wait release the GIL: vine_graph_executor_wait runs the Manager and polls its links, and
- * vine_graph_executor_stop, which vine_graph_executor_delete calls, cancels tasks and waits for the threads of the vault. Every other call works on memory. It
- * may take the lock of the executor with the GIL held, because the run thread never needs the GIL while it holds that
- * lock. No call calls back into Python. */
+ * thread runs Python. So only the calls that can wait release it. Every other call works on memory. It may take the
+ * lock of the executor with the GIL held, because no thread needs the GIL while it holds that lock. */
 %nothread;
-%thread vine_graph_executor_wait;
-%thread vine_graph_executor_stop;
+%thread vine_graph_executor_run;
 %thread vine_graph_executor_delete;
+%thread vine_graph_executor_next_step;
+%thread vine_graph_executor_drain;
+%thread vine_graph_executor_read;
+%thread vine_graph_executor_get_stats;
+%thread vine_graph_watch_next;
 
-/* A task is a tuple of its name, command, profile, flags, outputs, inputs, and adopted files, as in struct
+/* A task is a tuple of its name, command, profile, flags, outputs, inputs, adopted files, and error, as in struct
  * vine_graph_task, with None for NULL. An input is a tuple of its members. The task points into the objects of the
  * tuple, which the caller holds until the call returns. */
 %{
@@ -93,12 +95,12 @@ static struct vine_graph_input *vine_graph_inputs_of(PyObject *list, int *count)
 {
 	memset(&task, 0, sizeof(task));
 	$1 = &task;
-	PyObject *name, *command, *profile, *outputs, *inputs, *adopt;
+	PyObject *name, *command, *profile, *outputs, *inputs, *adopt, *error;
 	void *requests = NULL;
-	if (!PyTuple_Check($input) || !PyArg_ParseTuple($input, "OOOiOOO", &name, &command, &profile, &task.flags, &outputs, &inputs, &adopt)) {
+	if (!PyTuple_Check($input) || !PyArg_ParseTuple($input, "OOOiOOOO", &name, &command, &profile, &task.flags, &outputs, &inputs, &adopt, &error)) {
 		SWIG_fail;
 	}
-	if (!vine_graph_string_of(name, &task.name) || !vine_graph_string_of(command, &task.command)) {
+	if (!vine_graph_string_of(name, &task.name) || !vine_graph_string_of(command, &task.command) || !vine_graph_string_of(error, &task.error)) {
 		SWIG_fail;
 	}
 	if (profile != Py_None) {
@@ -131,37 +133,40 @@ static struct vine_graph_input *vine_graph_inputs_of(PyObject *list, int *count)
 	free((void *)task$argnum.adopt);
 }
 
-/* vine_graph_executor_get_local_data() returns the bytes of a fetched output that the Manager holds in memory as a
- * Python bytes object, or None when it holds none. The bytes are copied before the call returns. */
-%typemap(in, numinputs=0) (const char **data, int64_t *length) (const char *data_value = NULL, int64_t length_value = 0)
+%apply const struct vine_graph_task *t { const struct vine_graph_task *library };
+
+/* A read returns a tuple of its vine_graph_read_t, the bytes or the path of the output or None, and whether the owner may
+ * execute it. */
+%typemap(in, numinputs=0) struct vine_graph_data *d (struct vine_graph_data data)
 {
-	$1 = ($1_ltype)&data_value;
-	$2 = &length_value;
+	memset(&data, 0, sizeof(data));
+	$1 = &data;
 }
-%typemap(argout) (const char **data, int64_t *length)
+%typemap(argout) struct vine_graph_data *d
 {
-	Py_DECREF($result);
-	if (*$1) {
-		$result = PyBytes_FromStringAndSize(*$1, (Py_ssize_t)*$2);
+	PyObject *value = Py_None;
+	if ($1->bytes) {
+		value = PyBytes_FromStringAndSize($1->bytes, (Py_ssize_t)$1->length);
+	} else if ($1->path) {
+		value = PyUnicode_DecodeFSDefault($1->path);
 	} else {
-		Py_INCREF(Py_None);
-		$result = Py_None;
+		Py_INCREF(value);
+	}
+	PyObject *executable = PyBool_FromLong($1->executable);
+	vine_graph_data_free($1);
+	$result = value ? Py_BuildValue("(NNN)", $result, value, executable) : NULL;
+	if (!$result) {
+		SWIG_fail;
 	}
 }
+%apply int *OUTPUT { int *ended };
+%immutable vine_graph_failure::name;
+%immutable vine_graph_failure::history;
+%immutable vine_graph_failure::message;
+%immutable vine_graph_failure::data;
+%ignore vine_graph_data;
+%ignore vine_graph_data_free;
 
-/* The vault is internal too, except for its counts. */
-struct vine_graph_vault_stats {
-	int64_t bytes;
-	int64_t memory_bytes;
-	int64_t reserved;
-	int64_t entries;
-	int64_t memory_entries;
-	int64_t requests;
-	int64_t admitted;
-	int64_t stored;
-	int64_t failed;
-	int64_t removed;
-};
 /* The typemap of a task takes their place. */
 %ignore vine_graph_input;
 %ignore vine_graph_task;

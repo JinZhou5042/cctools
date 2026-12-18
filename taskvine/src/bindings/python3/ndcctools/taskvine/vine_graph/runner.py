@@ -2,29 +2,31 @@
 # This software is distributed under the GNU General Public License.
 # See the file COPYING for details.
 
-"""What both runners of an Executor share: the C bindings, the settings, the record of a live task, serialization,
-the lock that interrupts never leave held, and how sandboxes name files and commands. _Workers (workers.py) runs tasks on
-TaskVine Workers and _Local (local.py) in this process."""
+"""What both runners of an Executor share: the C bindings, the submission of tasks to the C executor, which owns
+everything that is true about a task afterwards, the steps that this process does for it, serialization, and how sandboxes
+name files and commands. _Workers (workers.py) runs tasks on TaskVine Workers and _Local (local.py) in this process."""
 
+import atexit
 import base64
-import collections
 import contextlib
 import ctypes
 import errno
-import functools
 import importlib
 import io
 import math
 import os
+import queue
 import shlex
 import shutil
-import signal
 import _signal
+import signal
 import _thread
+import subprocess
 import sys
 import tempfile
 import threading
 import time
+import traceback
 import weakref
 from pathlib import Path
 
@@ -40,78 +42,21 @@ sys.modules.setdefault("cvine", cvine)
 from . import vine_graph_capi as capi  # noqa: E402
 from . import graph as _graph_module, library, store as _store_module  # noqa: E402
 from .graph import (  # noqa: E402
-    COMMAND_RESULT_LIMIT, URL, Command, File, Function, Task, TaskError, _CACHE, _COMPLETED, _FAILED, _FileRef, _READ,
-    _RUNNING, _Ref, _builder_runs, _clashes_with_output, _inherit, _kind, _name_task, reserved_name, selection_key,
+    COMMAND_RESULT_LIMIT, URL, Command, File, Task, TaskError, _CACHE, _DEFAULT_OPTIONS, _FileRef,
+    _LIVE, _NEW, _RUNNING, _Ref, _builder_runs, _clashes_with_output, _inherit, _kind, _label, _live_label,
+    reserved_name, selection_key,
 )
 
-# The C functions themselves, which the background thread calls for every task without the generated Python wrapper.
+# The C functions themselves, without the generated Python wrappers, for the calls of every task.
 _capi = capi._vine_graph_capi
-
-# Manager tuning that suits graph execution. The params of an Executor override it.
-MANAGER_TUNING = {
-    "worker-source-max-transfers": 100,
-    "max-retrievals": -1,
-    "prefer-dispatch": 1,
-    "transient-error-interval": 1,
-    "temp-replica-count": 1,
-    "enforce-worker-eviction-interval": -1,
-    "shift-disk-load": 0,
-    "clean-redundant-replicas": 0,
-    # Library instances in a row that may die before completing a call before the library is removed and the run
-    # stops. An instance that dies before it runs a task, as in a Worker without the Python environment of this
-    # program, dies again on every Worker, and each death prints a notice.
-    "max-library-retries": 3,
-}
-
-# Settings of the C graph executor and their defaults. Executor.run() draws the progress bar (_ProgressBar), so the C
-# executor draws none.
-EXECUTOR_TUNING = {
-    # largest-input-first, depth-first, or fifo.
-    "task-priority-mode": "largest-input-first",
-    # Failed attempts allowed per task for infrastructure failures. A function that raises fails its task at once.
-    "max-retries": 5,
-    # 1 releases a result once every task that reads it is durable, which the results that can still be asked for
-    # without being computed again are pinned against (Executor._start()). 0 keeps every result.
-    "release-outputs": 1,
-    # durable lets a task let go of the results it read once its own result is in the vault or released, and done
-    # once it completed, as runtimes that count references do, after which a lost result may need released ones.
-    "release-rule": "durable",
-    # 1 copies results into the vault in the background, and 0 copies none but those that the program reads.
-    "checkpoint-outputs": 1,
-    # 1 starts a task only once the vault holds every result it reads (write-through, a baseline for experiments),
-    # copying every result whatever checkpoint-cut and checkpoint-yield say. 0 starts it when its inputs completed.
-    "checkpoint-sync": 0,
-    # Bytes per second of results whose background copies into the vault may start. 0 sets no limit.
-    "checkpoint-rate-limit": 0,
-    # auto anchors every output in the vault while it keeps up, and only the outputs on the boundaries of bands of
-    # generations while large outputs complete faster than it anchors them, in bands of a power of two from 2 to 32.
-    # 0 anchors every output, k fixes the band.
-    "checkpoint-cut": "auto",
-    # Seconds a large output's checkpoint waits, once, while tasks that read it run, because the Worker that holds it
-    # sends the checkpoint through the link its readers fetch it from. 0 starts every checkpoint at once.
-    "checkpoint-yield": 10,
-    # Gigabytes of results that the vault keeps, in memory and on disk. Zero means unlimited.
-    "vault-disk-limit": 1536,
-    # The part of them in memory, for results of at most 64 KiB. Zero keeps all on disk.
-    "vault-memory-limit": 1,
-}
-
-EXECUTOR_SETTINGS = frozenset(EXECUTOR_TUNING)
-
-# Settings of earlier versions, and why they are gone.
-_REMOVED_SETTINGS = {
-    "vault-tiers": "the vault keeps results in one directory; bound it with vault-disk-limit",
-    "worker-source-max-checkpoints": "a Worker's copies to the vault count in worker-source-max-transfers",
-}
 
 # The setting of the Executor itself: a budget in bytes of function and argument objects of the first submission that
 # the library on each Worker loads when it starts, so tasks do not fetch their files. Zero, the default, caches none.
 EDATA_CACHE = "edata-cache"
 
-
-# The entry of every task that completed, which the records share. A failure is (_FAILED, record of the source,
-# message, reason, exit code), and only a source holds its message, reason, and exit code.
-_COMPLETED_ENTRY = (_COMPLETED, None, None, None, None)
+# Milliseconds that one wait in C takes at most. A signal ends the wait at once when it reaches the thread that waits,
+# and otherwise the thread sees it after this time.
+WAIT_SLICE = 500
 
 
 # Characters of standard error that the TaskError of a failed command keeps, from its end.
@@ -255,92 +200,9 @@ class _Pickler:
             pickler.globals_ref = {}
 
 
-# Held while a runner makes its run directory, which threads that ask for file paths may do at once.
+# Held while a runner makes its run directory, which threads that ask for file paths may do at once, or removes an empty
+# output directory, in which another one may be about to make its own.
 _OUTPUT_DIRECTORIES = threading.Lock()
-
-
-class _Record:
-    """What an Executor records about a live task: one object for each task instead of an entry in each of a dozen
-    tables, which the C node id leads to. A task is live exactly when it has one, and its Task holds it. A record holds
-    no Task, so a Task is collected when the program lets go of it, which lets go of the record.
-
-    The thread that submits the task sets the fields, and the background thread changes expand. finished is published
-    under the runner's lock, and state changes under the lock of the Executor."""
-
-    __slots__ = ("number", "func", "kind", "name", "options", "outputs", "staged", "node", "files",
-                 "selections", "selection_files", "finished", "state", "dropped", "abandoned", "held", "keep",
-                 "store", "expand", "child")
-
-    def __init__(self, task, number):
-        # The task's number among the tasks of its Executor, which names it in messages, its files in sandboxes, and
-        # its data in the runner's tables
-        self.number = number
-        # What the task runs, its function, builder, or command line, its class, Function, Command, or Expand, its
-        # label, and what it requests (_Options), as they were when it was submitted
-        self.func = task._func
-        self.kind = _kind(task)
-        self.name = task._name
-        self.options = task._options
-        # Sandbox paths of the files the task declared when it was submitted
-        self.outputs = tuple(task._outputs) if task._outputs else ()
-        # Sandbox names and small function and class ids that the task holds, as a tuple, or the one name or id when it
-        # holds only one. They last until C removed the node, because until then a loss may make the task run again. None
-        # before the task is queued and once they were freed.
-        self.staged = None
-        self.node = 0  # C node id, or 0
-        self.files = None  # {sandbox path: position among the outputs of the node} of the files it declared, or None
-        # {selection key: (steps, sandbox path)} of the selections of its result that the task writes to files of their
-        # own, or None, and {selection key: position among the outputs of the node} of those files
-        self.selections = None
-        self.selection_files = None
-        self.finished = None  # the entry of the task once it finished, published by the background thread
-        # How far the task is for the program: _RUNNING until the Executor applied how it finished or cancelled it,
-        # then _COMPLETED, _FAILED, or _CANCELLED, which never changes again
-        self.state = _RUNNING
-        self.dropped = False  # nothing can ask for the task anymore, so it is let go once it finished
-        self.abandoned = False  # the runner let the record go, so its data is gone
-        self.held = False  # the result is kept and fetched for reading
-        self.keep = False  # its task wrote a file that no task reads, so its outputs are kept from the start
-        # (key, directory of its entry or None) of a task of cache=True that has a key in the store, or None
-        self.store = None
-        # Of an Expand: what its expansion waits for and holds until it is sealed (_ExpandState), then the list of the
-        # records of the tasks it expanded into, which are cancelled and let go with it. None for other tasks.
-        self.expand = None
-        # 0, or that an Expand expanded into this task, which is let go with the Expand: 1, or _ORPHAN when the Task
-        # that lets go of the expansion was collected before it, so that no Task of this task can keep the record
-        self.child = 0
-
-    @property
-    def label(self):
-        """How messages name the task. It is built when needed, since only messages use it."""
-        return _name_task(self.number, self.func, self.name)
-
-
-class _ExpandState:
-    """What the expansion of an Expand needs until its builder ran: the builder, the stored arguments, the records of
-    the tasks they read by key, the settings that the tasks it expands into take when they have none of their own
-    (options, name, cache), the Executor, which those tasks belong to, the data keys whose fetched data the builder
-    still waits for and the data by key, and how far it is: 0 waiting for data, 1 handed to
-    the thread of expansions, 2 done. A local runner uses none of the last three. owner is a weak reference to the Task
-    whose collection lets go of the tasks of the expansion: the Expand's own, or that of the Expand whose expansion
-    made this one. A Task of a task of the expansion holds that Task, so its record lives while it does."""
-
-    __slots__ = ("builder", "args", "kwargs", "sources", "options", "name", "cache", "executor", "waiting", "data",
-                 "phase", "owner")
-
-    def __init__(self, task, owner=None):
-        self.owner = weakref.ref(task) if owner is None else owner
-        self.builder = task._func
-        self.args = task._args
-        self.kwargs = task._kwargs
-        self.sources = {parent.key: parent._record for parent in task._parents}
-        self.options = task._options
-        self.name = task._name
-        self.cache = bool(task._flags & _CACHE)
-        self.executor = task._executor
-        self.waiting = 0
-        self.data = {}
-        self.phase = 0
 
 
 def _check_owner(task, executor):
@@ -355,11 +217,6 @@ def _check_owner(task, executor):
                      f"the tasks it reads")
 
 
-# _Record.child of a task of an expansion whose records no Task can keep, and how messages end that refuse its Task.
-_ORPHAN = 2
-_ORPHAN_NOTE = ("a task of an Expand that the program let go of before it expanded, so its result is not kept; keep "
-                "the Expand to use the tasks it expands into")
-
 # Marks a task that _collect() did not reach yet.
 _UNSEEN = object()
 
@@ -373,7 +230,7 @@ def _collect(targets, executor):
     order = []
     readers = {}
     for target in targets:
-        if target._record is not None:
+        if target._flags & _LIVE:
             _check_owner(target, executor)
             continue
         if target in readers:
@@ -383,7 +240,7 @@ def _collect(targets, executor):
         while stack:
             task, parents = stack[-1]
             for parent in parents:
-                if parent._record is not None:
+                if parent._flags & _LIVE:
                     _check_owner(parent, executor)
                     continue
                 known = readers.get(parent, _UNSEEN)
@@ -401,89 +258,6 @@ def _collect(targets, executor):
     return order, readers
 
 
-def _expansion(runner, record, state, load_task_result, file_path, builder_lock=None):
-    """Run the builder of an Expand once, and return (tasks, gather) or the message of its failure. tasks is
-    [(Task, record, readers)] of the new tasks, parents first, and gather the Task that reads the results of the tasks
-    the builder returned. The builder runs without a lock of the Executor (under builder_lock when given), and the
-    tasks are made live under the Executor's lock, as submit() makes them, so a task that the program submits at the
-    same time goes live exactly once."""
-    _builder_runs(1)
-    try:
-        if builder_lock is None:
-            tasks = library.run_task(state.builder, state.args, state.kwargs, load_task_result, file_path, _no_shared)
-        else:
-            with builder_lock:
-                tasks = library.run_task(state.builder, state.args, state.kwargs, load_task_result, file_path,
-                                         _no_shared)
-    except BaseException as error:
-        return library.failure_report(error, __file__, library.__file__)
-    finally:
-        _builder_runs(-1)
-    with state.executor._lock:
-        return _claim(runner, record, state, tasks)
-
-
-def _claim(runner, record, state, tasks):
-    """Check what a builder returned and make its new tasks live, for _expansion(), with the Executor's lock held."""
-    if type(tasks) is not list or not all(isinstance(task, Task) for task in tasks):
-        kind = type(tasks).__name__ if type(tasks) is not list else \
-            f"a list that holds {next(type(task).__name__ for task in tasks if not isinstance(task, Task))}"
-        return (f"its builder returned {kind}; a builder returns a list of tasks, each a vg.Function, vg.Command, or "
-                f"vg.Expand, which the Expand runs")
-    executor = state.executor
-    try:
-        order, readers = _collect(tasks, executor)
-    except (ValueError, RuntimeError) as error:
-        return f"a task that its builder returned cannot be submitted: {error}"
-    # Only tasks that went live before the Expand cannot read it, directly or through others.
-    number = record.number
-    late = next((task for task in tasks if task._record is not None and task._record.number >= number), None)
-    if late is not None:
-        return (f"its builder returned {late!r}, which went live with or after {record.label} and may read it; a "
-                f"builder returns new tasks and tasks that went live before the Expand")
-    gone = next((task for task in tasks if task._record is not None and task._record.child == _ORPHAN), None)
-    if gone is None:
-        gone = next((parent for task in order for parent in task._parents
-                     if parent._record is not None and parent._record.child == _ORPHAN), None)
-    if gone is not None:
-        return f"a task that its builder returned is, or reads, {gone!r}, {_ORPHAN_NOTE}"
-    for task in order:
-        for parent in task._parents:
-            source = parent._record
-            if source is not None and source.number >= number:
-                return (f"a task that its builder returned reads {parent!r}, which went live after {record.label} and "
-                        f"may read it; a task the builder returns reads only tasks that went live before the Expand")
-    children = []
-    first = runner.take_numbers(len(order))
-    options, name, cache = state.options, state.name, state.cache
-    # A Task of a task of the expansion that the program holds keeps the Task that lets go of the expansion. When
-    # that Task is gone already, nothing keeps the records for such a Task, which is then refused.
-    owner = state.owner()
-    kind = _ORPHAN if owner is None else 1
-    for index, task in enumerate(order):
-        _inherit(task, options, name, cache)
-        child = _Record(task, first + index)
-        child.child = kind
-        task._owner = owner
-        task._executor = executor
-        task._record = child
-        children.append((task, child, readers[task]))
-    gather = Function(library.gather, *tasks)
-    # The Expand's record stands for it, so it is never submitted itself.
-    gather._flags |= _READ
-    return children, gather
-
-
-def _fail_children(children, record):
-    """Mark the records of tasks of an expansion that never reached the runner as failed with the Expand, for a Task
-    of one that the program holds."""
-    entry = (_FAILED, record, None, "expand", None)
-    for child in children:
-        if child.finished is None:
-            child.finished = entry
-            child.state = _FAILED
-
-
 def _no_shared(name):
     raise TypeError("the builder of an Expand runs in this process, where vg.Shared objects are not loaded")
 
@@ -493,37 +267,85 @@ def _references(task):
     return {parent.key: parent for parent in task._parents}
 
 
-class _Runner:
-    """What both runners share: their lifetime and run directory, the events they publish, how sandboxes name files,
-    and how a closed runner explains itself."""
+class _Watch:
+    """Tasks of which a thread waits for the next one that ends."""
 
+    def __init__(self, runner):
+        self._runner = runner
+        self._watch = _capi.vine_graph_executor_watch(runner._executor)
+        if self._watch is None:
+            raise MemoryError("could not wait for tasks")
+
+    def __del__(self):
+        # The C executor goes with its runner.
+        if self._runner._executor is not None:
+            _capi.vine_graph_watch_delete(self._watch)
+
+    def add(self, task):
+        if _capi.vine_graph_watch_add(self._watch, task._node) != 0:
+            raise RuntimeError(f"could not wait for {task!r}")
+
+    def next(self, deadline, longest=WAIT_SLICE):
+        """Return the node of the next task that ended, or 0 when none did in one slice of waiting. A run that ended raises
+        instead of waiting for what never comes."""
+        with self._runner.waiting():
+            node = _capi.vine_graph_watch_next(self._watch, _milliseconds(deadline, longest))
+        if not node:
+            self._runner.check_running()
+        return node
+
+
+def _milliseconds(deadline, longest=WAIT_SLICE):
+    """Return how long one wait in C may take."""
+    if deadline is None:
+        return longest
+    return min(max(math.ceil((deadline - time.monotonic()) * 1000), 0), longest)
+
+
+# Runners whose close did not end, changed only under _open_lock. They are closed before the interpreter ends its threads,
+# which they wait for.
+_open_runners = weakref.WeakSet()
+_open_lock = _Lock()
+
+
+@atexit.register
+def _close_open_runners():
+    for runner in list(_open_runners):
+        try:
+            runner.close()
+        except Exception:
+            pass
+
+
+class _Runner:
+    """What both runners share: the C executor, the submission of tasks, the steps that this process does for the run,
+    the run directory, and how sandboxes name files. A subclass says what a task runs (_plan()), and what a step is
+    (_do())."""
+
+    port = None
+    name = None
     # The port that another Executor took, which closed this runner, or None.
     _closed_for_port = None
-    # Why the run stopped as a whole, which only a runner on Workers sets.
-    _run_error = None
+    # The name of the thread that does the steps, and what it does first.
+    _step_role = "vine-graph-steps"
+    _set_up_steps = None
+    _executor = None  # opaque C executor, until the runner is collected
+    _released = True  # nothing is left to close
 
     def __init__(self, output_dir, shared, store):
-        self._closed = False
+        self._closed = False  # takes no more calls
+        self._closing = _Lock()  # of the thread that closes the runner
+        self._process = os.getpid()
+        self._driver = None  # thread that runs the C executor
+        self._stepper = None  # thread that does the steps, started for the first
+        # C node id -> what to do once C hands its step out: the Task, or a _StoreWrite
+        self._steps = {}
         self._store = store
         self._shared = _serialize_shared(shared)  # name -> serialized shared object
+        self._profiles = {_DEFAULT_OPTIONS: None}  # _Options -> its vine_graph_profile, one per distinct value
         self._last_number = 0  # the number of the latest file or staged object, which names it in sandboxes
-        # The number of the latest record, which numbers the tasks in the order they went live, and the tasks that
-        # Expands expanded into, which progress() counts; both under the lock
-        self._last_task = 0
-        self._spawned = 0
         self._file_numbers = {}  # file identity -> number that names the file in sandboxes
-        # The lock of the state that the runner's thread shares with the threads that use the Executor, whose condition
-        # the runner's thread notifies when it publishes changes.
-        self._lock = _Lock()
-        self._changed = threading.Condition(self._lock)
-        # (record, entry) of tasks that finished, published for the Executor, which removes each once it applied it
-        self._events = collections.deque()
-        self._pokes = 0  # count of poke() calls, which end the waits in progress
-        self._unfinished = 0  # tasks submitted that did not finish
-        self._noticed_failure = False  # whether _notice_failure() printed
-        # Records of tasks that nothing can ask for anymore, because their Tasks were collected (Task.__del__()). Any
-        # thread appends, and the runner's thread lets them go.
-        self._dropped = collections.deque()
+        self._lock = _Lock()  # of the two above
         self._keep_paths = set()  # local paths that TaskFile.path returned, which stay after close
         self._pickler = _Pickler()  # of the thread that creates the runner, which serializes submitted tasks
         # The output directory and the run directory in it, which holds the file paths that TaskFile.path returns, are
@@ -531,47 +353,34 @@ class _Runner:
         self._output_root = _graph_module._absolute(output_dir)
         self._created_output_root = False
         self._run_dir = None
+        self._released = False
+        with _open_lock:
+            _open_runners.add(self)
 
-    def _notice_failure(self, entry):
-        """Print once that a task failed that the program dropped, since it has no Task to ask."""
-        if self._noticed_failure or entry[0] != _FAILED or entry[3] == "cancelled":
-            return
-        self._noticed_failure = True
-        source = entry[1]
-        lines = library.load_failure((source.finished or entry)[2] or "")[0].strip().splitlines()
-        print(f"vine_graph: {source.label} failed{': ' + lines[-1] if lines else ''} (printed once, for a task that the "
-              f"program does not hold; progress() counts them all)", file=sys.stderr, flush=True)
+    def __del__(self, delete=_capi.vine_graph_executor_delete):
+        # An interrupt may have stopped the close of a runner whose construction raised.
+        if not self._released:
+            self._close(True)
+        # Tasks and waits may ask a closed runner how tasks ended, so the C executor goes when nothing has it anymore.
+        executor = self._executor
+        if executor is not None and self._released:
+            self._executor = None
+            delete(executor)
 
-    # A local runner keeps every result while its record exists and reads results where its tasks wrote them, so these
-    # do nothing unless a runner on Workers overrides them.
-    def first_submission(self):
-        return contextlib.nullcontext()
+    def _run(self):
+        """Start the thread that runs the C executor until the runner closes, and then takes down what the run used."""
+        if self._driver is None or not self._driver.started:
+            self._driver = self._driver or _Job(_drive, self._executor, self._take_down())
+            _start_thread("vine-graph-executor", self._driver)
 
-    def hold(self, record, path=None):
-        pass
-
-    def hold_releases(self):
-        pass
-
-    def resume_releases(self):
-        pass
+    def _take_down(self):
+        """Return what the thread of the run calls at its end, where no interrupt can stop it halfway, or None. It holds no
+        runner."""
+        return None
 
     @property
     def closed(self):
         return self._closed
-
-    def next_number(self):
-        """Return the number of a new record. A number is never given twice, whichever thread asks."""
-        with self._lock:
-            self._last_task += 1
-            return self._last_task
-
-    def take_numbers(self, count):
-        """Return the first of count numbers in a row for new records."""
-        with self._lock:
-            first = self._last_task + 1
-            self._last_task += count
-            return first
 
     def close(self):
         """Cancel unfinished tasks and release every task result. File paths that TaskFile.path returned stay in
@@ -582,15 +391,67 @@ class _Runner:
         """Close, and remove the run directory with the file paths that TaskFile.path returned."""
         self._close(True)
 
-    def _check_open(self):
+    def _close(self, remove_all):
+        # The child of a fork has none of the threads, and what it would remove belongs to its parent.
+        if os.getpid() != self._process:
+            return
+        if any(job is not None and job.ident == threading.get_ident() for job in (self._stepper, self._driver)):
+            # A thread of the runner collected the Executor. Another thread that closes the runner waits for this one.
+            if self._closing.acquire(blocking=False):
+                try:
+                    self._close_once(remove_all)
+                finally:
+                    self._closing.release()
+            return
+        with self._closing:
+            self._close_once(remove_all)
+
+    def _close_once(self, remove_all):
+        """Close the runner, or go on with a close that an interrupt stopped."""
+        if self._released:
+            return
+        self._closed = True
+        if self._executor is not None:
+            _capi.vine_graph_executor_stop(self._executor)
+        # An interrupt may have stopped the start of a thread, or the construction before it.
+        self._run()
+        if self._stepper is not None:
+            self._run_steps()
+        with self.waiting():
+            if self._stepper is not None:
+                self._stepper.join()
+            self._driver.join()
+        self._steps.clear()
+        try:
+            self._release()
+        except Exception:
+            remove_all = True
+            raise
+        finally:
+            self._remove_run_dir(remove_all)
+        self._released = True
+        with _open_lock:
+            _open_runners.discard(self)
+        if self._store is not None:
+            print(self._store.summary(), file=sys.stderr, flush=True)
+
+    def _release(self):
+        """Release what a subclass holds, after its threads ended. An interrupt may stop it, and it is then called again."""
+
+    def check_open(self):
         if self._closed:
             raise RuntimeError(f"the Executor is closed{self.closed_because()}")
 
-    def _check_running(self):
-        """Raise when the runner closed, or when the run stopped as a whole. Called with the lock held."""
-        self._check_open()
-        if self._run_error is not None:
-            raise RuntimeError(f"vine_graph execution stopped: {self._run_error}")
+    def check_running(self):
+        """Raise when the runner closed, or when the run stopped as a whole."""
+        self.check_open()
+        error = _capi.vine_graph_executor_get_error(self._executor)
+        if error is not None:
+            raise RuntimeError(f"vine_graph execution stopped: {self._explain(error)}")
+
+    def _explain(self, error):
+        """Return why the run stopped as a whole, for people."""
+        return error
 
     def _remove_run_dir(self, remove_all):
         """Remove the run directory at close, keeping the paths that TaskFile.path returned unless remove_all is set,
@@ -601,59 +462,256 @@ class _Runner:
         self._run_dir = None
         if self._created_output_root:
             # Removes it only when empty, and it may be gone already.
-            try:
-                os.rmdir(self._output_root)
-            except OSError:
-                pass
+            with _OUTPUT_DIRECTORIES:
+                try:
+                    os.rmdir(self._output_root)
+                except OSError:
+                    pass
 
-    # Published state, read by the threads that use the Executor.
+    # How far tasks are, which any thread may ask.
 
-    def wait_events(self, timeout, pokes=None):
-        """Wait up to timeout seconds until a task finished whose event was not taken yet, the runner stopped, or
-        poke() was called since the count of pokes was pokes (by default, since this call)."""
-        deadline = time.monotonic() + timeout
-        with self._lock:
-            if pokes is None:
-                pokes = self._pokes
-            while not self._events and not self._closed and self._run_error is None and pokes == self._pokes:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    return
-                self._changed.wait(min(remaining, 0.5))
+    def state(self, task):
+        return _capi.vine_graph_executor_get_state(self._executor, task._node)
 
-    def poke(self):
-        """End the waits of wait_events() in progress, for a thread that gave a waiter something to do."""
-        with self._lock:
-            self._pokes += 1
-            self._changed.notify_all()
+    def failure(self, task):
+        """Return the vine_graph_failure of a task that did not complete, or whose outputs are lost, or None."""
+        failure = capi.vine_graph_failure()
+        return failure if capi.vine_graph_executor_get_failure(self._executor, task._node, failure) == 0 else None
 
-    def take_events(self, timeout=0):
-        """Return the queue of the (record, entry) of tasks that finished and were not applied yet, waiting up to timeout
-        seconds for one. A run that stopped as a whole raises its error."""
-        deadline = time.monotonic() + timeout
-        with self._lock:
-            while not self._events:
-                self._check_running()
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    break
-                self._changed.wait(min(remaining, 0.5))
-            return self._events
+    def cancel(self, task):
+        """Cancel a task and those that read it, and return whether it had not ended yet."""
+        return _capi.vine_graph_executor_cancel(self._executor, task._node) == 1
+
+    def waiting(self):
+        """Return the context in which a thread waits for tasks."""
+        return _NO_CONTEXT
 
     def drain(self):
-        """Wait until every task that was submitted finished."""
-        self._wait_until(lambda: self._unfinished <= 0, None, "tasks did not finish")
+        """Wait until every task that was submitted finished, and the store has the results that it keeps."""
+        while True:
+            with self.waiting():
+                left = _capi.vine_graph_executor_drain(self._executor, WAIT_SLICE)
+            if not left:
+                return
+            self.check_running()
 
-    def _wait_until(self, ready, timeout, unfinished):
-        """Wait until ready() holds, checking it whenever the runner publishes changes."""
-        deadline = None if timeout is None else time.monotonic() + timeout
-        with self._lock:
-            while not ready():
-                self._check_running()
-                remaining = None if deadline is None else deadline - time.monotonic()
-                if remaining is not None and remaining <= 0:
-                    raise TimeoutError(unfinished)
-                self._changed.wait(0.5 if remaining is None else min(remaining, 0.5))
+    # Submission, under the lock of the Executor.
+
+    def submit(self, owner, order, readers):
+        """Make the tasks of order live for the Executor owner, each after the tasks it reads. readers maps each to the
+        tasks of order that read it, or to None. A task that cannot be submitted, such as when an argument cannot be
+        serialized, fails, and its readers fail with it. An interrupt leaves out the tasks that follow."""
+        self._send_all(((task, self._plan_or_fail(task, readers[task])) for task in order
+                        if self._take(owner, task, readers[task])), len(order) > 1)
+
+    def _send_all(self, plans, several):
+        """Submit tasks, given with what _plan() returned for each. Several tasks read each other and run while the rest is
+        submitted, so a result whose readers so far are all done is released only after the last of them was
+        submitted."""
+        try:
+            if several:
+                _capi.vine_graph_executor_hold_releases(self._executor)
+            for task, plan in plans:
+                self._send(task, plan)
+        finally:
+            if several:
+                _capi.vine_graph_executor_resume_releases(self._executor)
+
+    def _take(self, owner, task, readers):
+        """Give a task its node, and number its outputs: the result, the selections that its readers read, and the files
+        that it declares. Return False for a task that is live already, as when an interrupt came right after it was
+        submitted."""
+        if task._flags & _LIVE:
+            return False
+        if task._node:
+            if task._executor is owner and self.state(task) != _NEW:
+                task._flags |= _LIVE
+                return False
+            self._steps.pop(task._node, None)
+            task._executor._runner.let_go(task)
+        node = _capi.vine_graph_executor_new_node(self._executor)
+        if not node:
+            self.check_open()
+            raise MemoryError("could not add a task")
+        task._executor = owner
+        task._node = node
+        chains = task._chains = self._chains(task, readers)
+        if task._outputs:
+            for output, file in enumerate(task._outputs.values(), 1 + len(chains or ())):
+                file.output = output
+        return True
+
+    def _chains(self, task, readers):
+        """Return the selections of its result that a task writes to files of their own (Task._chains)."""
+        return None
+
+    def _outputs(self, task):
+        """Return the sandbox paths of the outputs of a task's node, in their order."""
+        return (library.RESULT, *(path for _, _, path in (task._chains or {}).values()), *(task._outputs or ()))
+
+    def _plan_or_fail(self, task, readers):
+        try:
+            return self._plan(task, readers)
+        except KeyboardInterrupt:
+            raise
+        except Exception as error:
+            message = "".join(traceback.format_exception_only(error)).strip()
+            return None, 0, [], None, f"it could not be submitted: {message}"
+
+    def _plan(self, task, readers):
+        """Check and stage a task that has its node, and return what its node runs: its command line or None, its flags,
+        its inputs, the local files that are its outputs already or None, and None for no error."""
+        raise NotImplementedError
+
+    def _send(self, task, plan):
+        """Submit the node of a task, which makes the task live."""
+        command, flags, inputs, adopt, error = plan
+        if flags & capi.VINE_GRAPH_TASK_CLIENT:
+            self._expect(task._node, task)
+        self._submit_node(task._node, (_live_label(task), command, self._profile(task._options), flags,
+                                       self._outputs(task), inputs, adopt, error))
+        task._flags |= _LIVE
+
+    def _submit_node(self, node, specification):
+        if _capi.vine_graph_executor_submit(self._executor, node, specification) != 0:
+            self.check_open()
+            raise RuntimeError("could not submit a task")
+
+    def _profile(self, options):
+        """Return what options request as C takes it, one object for each distinct value."""
+        profile = self._profiles.get(options, False)
+        if profile is False:
+            profile = capi.vine_graph_profile()
+            profile.cores = options.cores
+            profile.memory = options.memory or 0
+            profile.gpus = options.gpus
+            profile.time_limit = options.time_limit or 0
+            profile.retries = options.retries
+            profile.retry = _retry_bits(options)
+            self._profiles[options] = profile
+        return profile
+
+    def let_go(self, task):
+        """Let go of the node of a task that nothing can ask for anymore, or that was not submitted after all. A task that
+        did not finish still runs. Any thread may collect a Task, at any point of what it does."""
+        node, held = task._node, task._held
+        task._node = 0
+        task._held = None
+        if not self._closed and _capi.vine_graph_executor_drop(self._executor, node) == 0:
+            self._forget(node, held)
+
+    def _forget(self, node, held):
+        """Forget what a subclass keeps for a task that was let go of. held is its Task._held."""
+
+    # Steps, which this process does for the run in a thread of its own: builders of Expands, entries of the store, and
+    # in a local run every task.
+
+    def _run_steps(self):
+        if self._stepper is None or not self._stepper.started:
+            self._stepper = self._stepper or _Job(_serve_steps, weakref.ref(self), self._executor, self._set_up_steps)
+            _start_thread(self._step_role, self._stepper)
+
+    def _expect(self, node, step):
+        """Note what to do when C hands out the step of a node, before the node is submitted."""
+        self._steps[node] = step
+        self._run_steps()
+
+    def _step(self, node, ended):
+        """Do the step of a node, or forget a node that ended. The thread of the steps calls this."""
+        if ended:
+            self._steps.pop(node, None)
+            return
+        step = self._steps[node]
+        try:
+            self._do(node, step)
+        except BaseException as error:
+            self._end_step(node, capi.VINE_GRAPH_FAILURE_STEP, library.failure_report(error))
+
+    def _between_steps(self):
+        """Called by the thread of the steps after each wait for one."""
+
+    def _do(self, node, step):
+        raise NotImplementedError
+
+    def _end_step(self, node, failure=capi.VINE_GRAPH_FAILURE_NONE, message=None, exit_code=0):
+        _capi.vine_graph_executor_end_step(self._executor, node, failure, exit_code, message)
+
+    def _expand(self, task, load_task_result, file_path, builder_lock):
+        """Run the builder of an Expand once, submit the tasks that it returned, and then the node of the Expand again,
+        which gathers their results. A failure fails the Expand, and then none of the tasks is submitted."""
+        _builder_runs(1)
+        try:
+            with builder_lock:
+                tasks = library.run_task(task._func, task._args, task._kwargs, load_task_result, file_path, _no_shared)
+        except BaseException as error:
+            self._end_step(task._node, capi.VINE_GRAPH_FAILURE_STEP,
+                           library.failure_report(error, __file__, library.__file__))
+            return
+        finally:
+            _builder_runs(-1)
+        with task._executor._lock:
+            problem = self._expand_into(task, tasks)
+        if problem is not None:
+            self._end_step(task._node, capi.VINE_GRAPH_FAILURE_STEP, problem)
+        elif self.state(task) != _RUNNING:
+            # It was cancelled meanwhile, and what it expanded into is cancelled with it.
+            for child in task._children:
+                child.cancel()
+
+    def _expand_into(self, task, tasks):
+        """Submit the tasks that the builder of an Expand returned, with those that they read. Return None, or why they
+        cannot be submitted. Called with the lock of the Executor held, as submit()."""
+        if type(tasks) is not list or not all(isinstance(child, Task) for child in tasks):
+            kind = type(tasks).__name__ if type(tasks) is not list else \
+                f"a list that holds {next(type(child).__name__ for child in tasks if not isinstance(child, Task))}"
+            return (f"its builder returned {kind}; a builder returns a list of tasks, each a vg.Function, vg.Command, "
+                    f"or vg.Expand, which the Expand runs")
+        owner = task._executor
+        try:
+            order, readers = _collect(tasks, owner)
+        except (ValueError, RuntimeError) as error:
+            return f"a task that its builder returned cannot be submitted: {error}"
+        # Only tasks that went live before the Expand cannot read it, directly or through others.
+        late = next((child for child in tasks if child._flags & _LIVE and child._node >= task._node), None)
+        if late is not None:
+            return (f"its builder returned {late!r}, which went live with or after {task!r} and may read it; a "
+                    f"builder returns new tasks and tasks that went live before the Expand")
+        late = next((parent for child in order for parent in child._parents
+                     if parent._flags & _LIVE and parent._node >= task._node), None)
+        if late is not None:
+            return (f"a task that its builder returned reads {late!r}, which went live after {task!r} and "
+                    f"may read it; a task the builder returns reads only tasks that went live before the Expand")
+        # Everything is staged before anything is submitted, so that nothing runs of an expansion that fails.
+        plans = []
+        try:
+            for child in order:
+                _inherit(child, task._options, task._name, bool(task._flags & _CACHE))
+                if self._take(owner, child, readers[child]):
+                    plans.append((child, self._plan(child, readers[child])))
+            gathering = self._plan_gather(task, tasks)
+        except Exception as error:
+            for child in order:
+                if child._node:
+                    self.let_go(child)
+            message = "".join(traceback.format_exception_only(error)).strip()
+            return f"a task that its builder returned could not be submitted: {message}"
+        flags, inputs = gathering
+        _capi.vine_graph_executor_hold_releases(self._executor)
+        try:
+            for child, plan in plans:
+                self._send(child, plan)
+            task._children = order
+            self._submit_node(task._node, (None, None, None, flags, (), inputs, None, None))
+        finally:
+            _capi.vine_graph_executor_resume_releases(self._executor)
+        if not flags & capi.VINE_GRAPH_TASK_CLIENT:
+            del self._steps[task._node]
+        return None
+
+    def _plan_gather(self, task, tasks):
+        """Return the flags and the inputs of the second submission of the node of an Expand, which gathers the results of
+        the tasks that its builder returned."""
+        raise NotImplementedError
 
     def closed_because(self):
         """Return the end of a message about this closed runner: why it closed, when another Executor closed it."""
@@ -667,29 +725,29 @@ class _Runner:
         holds nothing at close."""
         with _OUTPUT_DIRECTORIES:
             if self._run_dir is None:
-                self._check_open()
+                self.check_open()
                 if not os.path.isdir(self._output_root):
                     os.makedirs(self._output_root, exist_ok=True)
                     self._created_output_root = True
                 self._run_dir = tempfile.mkdtemp(prefix="vine-graph-run-", dir=self._output_root)
             return self._run_dir
 
-    def _look_up(self, task, record):
-        """Give a task of cache=True its key in the store and its entry there, if any (_Record.store). A task without a
-        key runs as usual, and the store says why once per function."""
+    def _look_up(self, task):
+        """Give a task of cache=True its key in the store and its entry there, if any (Task._store). A task without a key
+        runs as usual, and the store says why once per function."""
+        task._store = None
+        store = self._store
         if not task._flags & _CACHE:
             return
-        store = self._store
-        parents = {parent.key: parent._record for parent in task._parents}
         try:
-            key = store.key(task, parents)
+            key = store.key(task)
         except _store_module.NotCacheable as error:
             store.notice(task, str(error))
             return
-        entry = store.lookup(key, record.outputs)
-        if entry is not None and record.selections:
-            store.add_selections(entry, record.selections)
-        record.store = (key, entry)
+        entry = store.lookup(key, task.outputs)
+        if entry is not None and task._chains:
+            store.add_selections(entry, task._chains)
+        task._store = (key, entry)
 
     def _file_task_path(self, identity, name):
         """Return a numbered name of a file: a number of its own followed by the end of its name, which holds its
@@ -747,7 +805,8 @@ class _Runner:
 
     def _command_line(self, task, python, selection_files=False):
         """Return the shell command line of a Command task and what it mounts: (sandbox path of each result it reads,
-        record, selection key of the producer's selection file or None for its whole result), and (file identity, sandbox path, record of the task that writes it or None) of each file.
+        Task, selection key of the producer's selection file or None for its whole result), and (file identity, sandbox path,
+        Task that writes it or None) of each file.
         Placeholders take the shell-quoted path of a file in the sandbox, the text of a task result, which the shell
         reads into a variable first, without its trailing newlines, str() of a value selected from a result, as a
         Python task selects it, and str() of any other value. With selection_files, a selection that the producer writes
@@ -768,13 +827,13 @@ class _Runner:
                     identities.setdefault(library.file_identity(element), None)
         names = self._file_task_paths(task, identities) if identities else None
         prelude = []
-        # (number of a record whose result the task reads, selection key or () for the whole result) -> the shell
+        # (node of a task whose result the task reads, selection key or () for the whole result) -> the shell
         # variable of its text
         variables = {}
-        # sandbox path of a result or selection file the task reads -> (its record, selection key of a selection file
+        # sandbox path of a result or selection file the task reads -> (its Task, selection key of a selection file
         # of the producer, or None for the whole result)
         results = {}
-        files = {}  # identity -> (identity, sandbox path, record of the task that writes it or None)
+        files = {}  # identity -> (identity, sandbox path, Task that writes it or None)
 
         read_once = task._selections
 
@@ -782,39 +841,39 @@ class _Runner:
             kind = type(value)
             if kind is _Ref:
                 ref = value.key
-                record = parents[ref]._record
+                source = parents[ref]
                 steps = value.steps
                 chain = selection_key(steps) if steps else ()
                 # A chain that has no key, such as a step of another type, is told apart by the place it is read at.
-                slot = (record.number, chain if chain is not None else id(value))
+                slot = (source._node, chain if chain is not None else id(value))
                 variable = variables.get(slot)
                 if variable is None:
                     variable = variables[slot] = f"vine_graph_value_{len(prelude) + 1}"
                     if not steps:
-                        path = f"vine-graph-result-{record.number}"
-                        read = f"cat {path}" if record.kind is Command else \
+                        path = f"vine-graph-result-{source._node}"
+                        read = f"cat {path}" if _kind(source) is Command else \
                             f"{python} -c {shlex.quote(_STR_RESULT)} {path}"
-                        results[path] = (record, None)
+                        results[path] = (source, None)
                     elif selection_files and read_once and ref in read_once and chain is not None and \
-                            record.selections and chain in record.selections:
+                            source._chains and chain in source._chains:
                         # The producer writes the selection to a file of its own, which the task mounts instead of the
                         # whole result, as a Python task that reads the same selection does.
-                        path = f"vine-graph-selection-{record.number}"
+                        path = f"vine-graph-selection-{source._node}"
                         read = f"{python} -c {shlex.quote(_STR_SELECTION)} {path}"
-                        results[path] = (record, chain)
+                        results[path] = (source, chain)
                     else:
-                        path = f"vine-graph-result-{record.number}"
+                        path = f"vine-graph-result-{source._node}"
                         encoded = base64.b64encode(cloudpickle.dumps(steps)).decode()
                         read = (f"{python} -c {shlex.quote(_STR_SELECTED)} {path} "
-                                f"{'text' if record.kind is Command else 'pickle'} {encoded}")
-                        results[path] = (record, None)
-                    prelude.append(f"{variable}=$({read}) || {{ echo {shlex.quote(f'vine_graph: could not read the result of task {record.label}')} >&2; exit 1; }}")
+                                f"{'text' if _kind(source) is Command else 'pickle'} {encoded}")
+                        results[path] = (source, None)
+                    prelude.append(f"{variable}=$({read}) || {{ echo {shlex.quote(f'vine_graph: could not read the result of task {_label(source)}')} >&2; exit 1; }}")
                 return f'"${variable}"'
             if kind is File or kind is _FileRef or kind is URL:
                 identity = library.file_identity(value)
                 path = names[identity]
                 if identity not in files:
-                    source = parents[value.key]._record if kind is _FileRef else None
+                    source = parents[value.key] if kind is _FileRef else None
                     files[identity] = (identity, path, source)
                 return shlex.quote(path)
             return shlex.quote(str(value))
@@ -826,7 +885,7 @@ class _Runner:
                 values[name] = " ".join(render(element) for element in value)
             else:
                 values[name] = render(value)
-        results = [(path, record, chain) for path, (record, chain) in results.items()]
+        results = [(path, source, chain) for path, (source, chain) in results.items()]
         files = list(files.values())
         checks = "".join(f'if [ ! -e {shlex.quote(path)} ]; then echo {shlex.quote(f"vine_graph: the command did not write its output {path}")} >&2; vine_graph_status=1; fi\n'
                          for path in (task._outputs or ()))
@@ -842,14 +901,10 @@ class _Runner:
         return line, results, files
 
 
-# What separates the kinds of the earlier failures of a task that was tried again from the error of its last attempt.
-_HISTORY_END = "; the last time "
-
-
-def _load_result(record, fetched):
+def _load_result(task, fetched):
     """Load a task result: the text of a command's standard output, or the object a Python task returned, from its
     bytes, which the Manager held in memory, or from a path."""
-    if record.kind is Command:
+    if _kind(task) is Command:
         if isinstance(fetched, bytes):
             return fetched[:COMMAND_RESULT_LIMIT].decode("utf-8", "replace")
         return library.load_text_result(fetched)
@@ -860,8 +915,8 @@ def _load_result(record, fetched):
     except Exception as error:
         # A result that cannot be loaded in this process, such as an object of a module this process cannot import,
         # raises an error that names the task instead of the error of pickle.
-        raise TaskError(f"task {record.label} completed, but its result cannot be loaded: {type(error).__name__}: "
-                        f"{error}", None, None, "result") from error
+        raise TaskError(f"task {_label(task)} completed, but its result cannot be loaded: {type(error).__name__}: "
+                        f"{error}", task, task, "result") from error
 
 
 def _read_file(local, path, limit):
@@ -921,32 +976,14 @@ def _check_task(task, shared):
 def _check_params(params):
     """Raise ValueError for a setting that an Executor would refuse."""
     for setting, value in params.items():
-        if setting == EDATA_CACHE:
-            if type(value) is not int or value < 0:
-                raise ValueError(f"invalid value {value!r} for {setting}: it takes a number of bytes, zero or more")
-        elif setting in EXECUTOR_SETTINGS:
-            problem = capi.vine_graph_executor_check_setting(setting, str(value))
-            if problem:
-                raise ValueError(f"invalid value {value!r} for {setting}: {problem}")
+        if setting != EDATA_CACHE:
+            problem = capi.vine_graph_executor_check_setting(str(setting), str(value))
+        elif type(value) is not int or value < 0:
+            problem = "it takes a number of bytes, zero or more"
         else:
-            _manager_setting(setting, value)
-
-
-def _manager_setting(setting, value):
-    """Return the number that TaskVine Manager tuning setting takes for value, or raise ValueError for a name that is
-    neither a vine_graph setting nor Manager tuning, and for a value that is not a finite number, which C converts to
-    integers and byte counts."""
-    if setting in _REMOVED_SETTINGS:
-        raise ValueError(f"the setting {setting!r} no longer exists: {_REMOVED_SETTINGS[setting]}")
-    if not cvine.vine_tune_known(setting):
-        raise ValueError(f"unknown setting {setting!r}: it is neither a vine_graph setting nor TaskVine Manager tuning")
-    try:
-        number = float(value)
-    except (TypeError, ValueError):
-        number = math.nan
-    if not math.isfinite(number):
-        raise ValueError(f"invalid value {value!r} for {setting}: TaskVine Manager tuning takes a finite number")
-    return number
+            problem = None
+        if problem:
+            raise ValueError(f"invalid value {value!r} for {setting}: {problem}")
 
 
 def _check_input_file(path):
@@ -970,29 +1007,115 @@ def _serialize_shared(shared):
     return serialized
 
 
-_MAIN_THREAD = threading.main_thread().ident
+def _retry_bits(options):
+    """Return the VINE_GRAPH_RETRY_* bits of the failures that the retries of options cover, each seen as the exception
+    that stands for it."""
+    bits = 0
+    if options.retries_cover(TimeoutError):
+        bits |= capi.VINE_GRAPH_RETRY_TIMEOUT
+    if options.retries_cover(MemoryError):
+        bits |= capi.VINE_GRAPH_RETRY_RESOURCES
+    if options.retries_cover(subprocess.CalledProcessError):
+        bits |= capi.VINE_GRAPH_RETRY_COMMAND
+    return bits
+
+
 _INTERRUPT = (signal.SIGINT,)
+_NO_CONTEXT = contextlib.nullcontext()
 
 
-# A call that changes no signal mask, which _block_interrupts() returns in threads other than the main thread.
-_KEEP_INTERRUPTS = functools.partial(_signal.pthread_sigmask, _signal.SIG_BLOCK, ())
+# Role -> jobs of the thread of that role that finished its job for a closed runner and waits for the next one
+# (_start_thread()), at most one per role.
+_parked = {}
+_parked_lock = _Lock()
 
 
-def _block_interrupts():
-    """Hold back SIGINT while a short change of Executor state completes, so an interrupt never leaves a task queued but
-    unrecorded, and return the call that restores the signal mask, which delivers a held interrupt. Other threads keep
-    their mask, since only the main thread receives KeyboardInterrupt.
+class _Job:
+    """What a thread of _start_thread() runs for one runner: a target and its arguments. An interrupt may stop the start at
+    any moment, which is then made again, so two threads may be given a job, and the first runs it."""
 
-    Python raises an interrupt when a Python function starts and after a built-in function returns. The returned call
-    is a built-in partial of the built-in _signal function, which a finally block calls without starting a Python
-    function. It is made before SIGINT is blocked, so nothing that could raise runs between blocking and returning,
-    and an interrupt that was pending when SIGINT was blocked restores the mask here."""
-    if threading.get_ident() != _MAIN_THREAD:
-        return _KEEP_INTERRUPTS
-    restore = functools.partial(_signal.pthread_sigmask, _signal.SIG_SETMASK, _signal.pthread_sigmask(_signal.SIG_BLOCK, ()))
-    try:
-        _signal.pthread_sigmask(_signal.SIG_BLOCK, _INTERRUPT)
-    except BaseException:
-        restore()
-        raise
-    return restore
+    __slots__ = ("target", "args", "started", "ident", "_owner", "_done")
+
+    def __init__(self, target, *args):
+        self.target = target
+        self.args = args
+        self.started = False  # _start_thread() returned
+        self.ident = None  # of the thread that runs it
+        self._owner = {}
+        self._done = threading.Event()
+
+    def run(self):
+        ident = threading.get_ident()
+        # This is one step of the interpreter.
+        if self._owner.setdefault("ident", ident) != ident:
+            return
+        self.ident = ident
+        try:
+            self.target(*self.args)
+        finally:
+            self.ident = None
+            self._done.set()
+
+    def join(self):
+        """Wait until the target returned, unless the target itself calls this, as when it collects its runner."""
+        if self.ident != threading.get_ident():
+            self._done.wait()
+
+
+def _start_thread(role, job):
+    """Run a job on a daemon thread of this role. The thread of a closed runner that waits for its next job takes it, and
+    only without one a new thread starts. glibc gives each thread a memory arena and hands the arena of an exited thread
+    to whichever thread asks next, often a Manager thread, so a new thread per runner would put the next runner's tasks
+    in a fresh arena and leave the memory the last runner freed unused. A thread kept for its role allocates where its
+    earlier runner freed."""
+    with _parked_lock:
+        jobs = _parked.pop(role, None)
+    if jobs is None:
+        jobs = queue.SimpleQueue()
+        threading.Thread(target=_serve, args=(role, jobs), name=role, daemon=True).start()
+    jobs.put(job)
+    job.started = True
+
+
+def _serve(role, jobs):
+    """Run the jobs of a thread of _start_thread(), and wait for the next one after each, unless another thread of the
+    role already waits. The thread blocks SIGINT, and so do the threads that the Manager starts from it, so an interrupt
+    reaches the main thread, where it ends a wait in C at once."""
+    _signal.pthread_sigmask(_signal.SIG_BLOCK, _INTERRUPT)
+    while True:
+        job = jobs.get()
+        job.run()
+        del job
+        with _parked_lock:
+            if _parked.setdefault(role, jobs) is not jobs:
+                return
+
+
+def _drive(executor, take_down):
+    """Run a C executor until it is stopped, and take down what it used. The thread holds no runner, so one that nothing
+    else refers to is collected, which closes it."""
+    if executor is not None:
+        _capi.vine_graph_executor_run(executor)
+    if take_down is not None:
+        take_down()
+
+
+def _serve_steps(runner_reference, executor, set_up):
+    """Do the steps of a runner until it closes. The thread holds the runner only while it does a step, so a runner that
+    nothing else refers to is collected, which closes it and ends the wait here before the C executor goes."""
+    if set_up is not None:
+        set_up()
+    while True:
+        node, ended = _capi.vine_graph_executor_next_step(executor, 1000)
+        runner = runner_reference()
+        if runner is None or runner._closed:
+            return
+        if node:
+            runner._step(node, ended)
+        # Letting go of the step may have collected the Executor, which closed the runner without waiting for this thread.
+        if runner._closed:
+            return
+        runner._between_steps()
+        del runner
+        if runner_reference() is None:
+            return

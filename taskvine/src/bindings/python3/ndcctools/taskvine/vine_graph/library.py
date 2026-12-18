@@ -110,7 +110,7 @@ def runtime_identity():
 # A library process that could not prepare itself still starts, and each task it is given fails with a report that
 # starts with this mark, followed by the name of the host and the traceback of the failure. The Manager sees the output
 # of a task but not that of a library, so this is how the reason reaches the user, and the Executor stops the run for
-# it (workers._Workers._publish_finished()).
+# it, as C does when it sees the mark (VINE_GRAPH_RUNNER_BROKEN).
 START_FAILURE_MARK = "vine-graph-library-could-not-start "
 # The report of the failure that kept this library process from preparing itself, or None.
 _start_failure = None
@@ -129,15 +129,6 @@ def prepare(module_names, shared_path, edata_path=None, manager_identity=None, s
         # The library's own output keeps the failure too, for a Manager that watches library logs.
         sys.stdout.write(_start_failure)
         sys.stdout.flush()
-
-
-def start_failure(message):
-    """Return (host, traceback) of the library start-up failure that the output of a failed task reports, or None."""
-    start = message.find(START_FAILURE_MARK)
-    if start < 0:
-        return None
-    host, _, report = message[start + len(START_FAILURE_MARK):].partition("\n")
-    return host, report.rstrip()
 
 
 def _prepare(module_names, shared_path, edata_path, manager_identity, standalone=False):
@@ -523,8 +514,8 @@ def format_user_traceback(error, *runner_files):
     return "".join(traceback.format_exception(type(error), error, frames))
 
 
-# A failed task's report ends with a line that holds its exception serialized, which the Executor loads for
-# TaskError.exception. A serialization larger than FAILURE_LIMIT bytes is left out, and so is one that fails.
+# A failed task's report ends with a line that holds its exception serialized, which C keeps apart and the Executor loads
+# for TaskError.exception. A serialization larger than FAILURE_LIMIT bytes is left out, and so is one that fails.
 FAILURE_MARK = "\nvine-graph-exception "
 FAILURE_LIMIT = 65536
 
@@ -541,20 +532,14 @@ def failure_report(error, *runner_files):
     return f"{report}{FAILURE_MARK}{base64.b64encode(data).decode()}\n"
 
 
-def load_failure(message):
-    """Split the report of a failed task into its text and the exception it carries, or None when it carries none or
-    the exception cannot be loaded in this process."""
-    start = message.rfind(FAILURE_MARK)
-    if start < 0:
-        return message, None
-    line_end = message.find("\n", start + len(FAILURE_MARK))
-    encoded = message[start + len(FAILURE_MARK):] if line_end < 0 else message[start + len(FAILURE_MARK):line_end]
-    text = message[:start + 1] + ("" if line_end < 0 else message[line_end + 1:])
+def load_exception(data):
+    """Return the exception that failure_report() serialized, or None when there is none or it cannot be loaded in this
+    process."""
     try:
-        error = cloudpickle.loads(base64.b64decode(encoded, validate=True))
+        error = cloudpickle.loads(base64.b64decode(data, validate=True)) if data else None
     except Exception:
-        return text, None
-    return text, error if isinstance(error, BaseException) else None
+        return None
+    return error if isinstance(error, BaseException) else None
 
 
 def gather(*results):

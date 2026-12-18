@@ -576,8 +576,7 @@ def replace_symbols(value, replace, known=()):
             parent[4](out)
 
 
-# Task states. A task that was not submitted is new and has no record. The state of a live task is that of its record
-# (runner._Record.state), which changes under the lock of its Executor.
+# Task states, the values of vine_graph_state_t. C holds the state of a live task.
 _NEW = 0  # not submitted
 _RUNNING = 1  # live and not finished
 _COMPLETED = 2
@@ -788,11 +787,12 @@ class TaskFile(_Symbol):
     it. They read through the open Executor, and a path or content that was returned once stays readable after it
     closed."""
 
-    __slots__ = ("task", "name", "_path", "_content")
+    __slots__ = ("task", "name", "output", "_path", "_content")
 
     def __init__(self, task, name):
         self.task = task
         self.name = name
+        self.output = None  # which output of its node the file is, from when its task is submitted
         self._path = None  # the local path that path returned
         self._content = None  # the bytes that content returned
 
@@ -802,8 +802,7 @@ class TaskFile(_Symbol):
     @property
     def exists(self):
         """Whether the task wrote the file: it completed, and the file was declared before it ran."""
-        record = self.task._record
-        return record is not None and record.state == _COMPLETED and self.name in record.outputs
+        return self.output is not None and self.task._state() == _COMPLETED
 
     @property
     def content(self):
@@ -840,7 +839,7 @@ class TaskFile(_Symbol):
             raise TypeError("save() takes a local path as a non-empty string or path-like object")
         destination = _absolute(path)
         task = self.task
-        if task._record is not None and task._executor._runner.closed:
+        if task._flags & _LIVE and task._executor._runner.closed:
             # What was read before the Executor closed is what is left of the file.
             if self._path is not None and os.path.lexists(self._path):
                 _place(self._path, destination)
@@ -919,7 +918,7 @@ _SETTINGS = ("cores", "memory", "retries", "name", "outputs", "gpus", "time_limi
 _READ = 1  # never warn that the task was not submitted: a task reads it, or it was made where no caller submits it
 _CACHE = 2  # the setting cache=True
 _PLAIN = 4  # the task registered arguments in _plain
-_GUEST = 8  # the Task was made for a record that another Task owns (_revive()), and never lets go of it
+_LIVE = 8  # the task was submitted
 # Setting -> the bit of a setting that Task.set() was given, which a task that an Expand expands into keeps as it is.
 _GIVEN = {name: 16 << index for index, name in enumerate(_SETTINGS)}
 _GIVEN_OPTIONS = sum(_GIVEN[name] for name in _Options.__slots__)
@@ -971,8 +970,8 @@ class Task(_Selectable):
     read by another task warns once (RuntimeWarning), as a coroutine that was never awaited does."""
 
     __slots__ = ("key", "_func", "_args", "_kwargs", "_parents", "_results", "_reads", "_shared", "_selections",
-                 "_outputs", "_options", "_name", "_flags", "_ref", "_record", "_executor", "_value", "_owner",
-                 "__weakref__")
+                 "_outputs", "_options", "_name", "_flags", "_ref", "_executor", "_node", "_held", "_chains",
+                 "_children", "_store", "_value", "__weakref__")
 
     def __init__(self, *args, **kwargs):
         raise TypeError("a task is made with vg.Function(func, *args, **kwargs), vg.Command(template, **fields), or "
@@ -980,21 +979,15 @@ class Task(_Selectable):
 
     def __del__(self):
         try:
-            record = self._record
             flags = self._flags
         except AttributeError:
             # Its construction raised.
             return
         if flags & _PLAIN:
             _release_plain(self)
-        if record is not None:
-            # The Executor lets go of the task, unless an Expand expanded into it, which lets go of it with itself.
-            if not record.child and not flags & _GUEST:
-                runner = self._executor._runner
-                if not runner.closed:
-                    runner._dropped.append(record)
-                    record.dropped = True
-        elif not flags & _READ:
+        if self._node:
+            self._executor._runner.let_go(self)
+        if not flags & (_READ | _LIVE):
             try:
                 warnings.warn(f"{_label(self)} was never submitted", RuntimeWarning, stacklevel=2)
             except Exception:
@@ -1030,7 +1023,7 @@ class Task(_Selectable):
         in errors, notices, and repr.
 
         A task that an Expand expands into takes the settings of the Expand that it was not given itself."""
-        if self._record is not None:
+        if self._flags & _LIVE:
             raise RuntimeError(f"{self!r} was submitted, so its settings are fixed; call set() before the task is "
                                f"submitted")
         given = 0
@@ -1104,9 +1097,10 @@ class Task(_Selectable):
     def outputs(self):
         """The files the task declared, by set(outputs=...) or file(), as relative paths in its sandbox. A file asked
         for after the task was submitted is not among them."""
-        if self._record is not None:
-            return self._record.outputs
-        return tuple(self._outputs) if self._outputs else ()
+        files = self._outputs
+        if not files:
+            return ()
+        return _written(self) if self._flags & _LIVE else tuple(files)
 
     @property
     def cache(self):
@@ -1145,25 +1139,22 @@ class Task(_Selectable):
 
     def done(self):
         """Return whether the task finished: it completed, failed, or was cancelled."""
-        return self._poll() >= _COMPLETED
+        return self._state() >= _COMPLETED
 
     def failed(self):
         """Return whether the task failed, or could not run because a task it reads failed."""
-        return self._poll() == _FAILED
+        return self._state() == _FAILED
 
     def cancelled(self):
         """Return whether cancel() cancelled the task, or a task it reads."""
-        return self._poll() == _CANCELLED
+        return self._state() == _CANCELLED
 
     def cancel(self):
         """Cancel the task unless it finished, and the tasks that read it: those not started never run, and running
         ones are stopped. Return True when this call cancelled the task, and False when it had finished or has not been
         submitted: a completed task stays completed, a failed task failed, a cancelled task cancelled, and a task not
         submitted runs once it is submitted."""
-        record = self._record
-        if record is None or record.state != _RUNNING:
-            return False
-        return self._executor._cancel(self)
+        return bool(self._flags & _LIVE) and self._executor._cancel(self)
 
     def file(self, name):
         """Return the file this task writes at name, a relative path in its sandbox. Asking for the same name again
@@ -1178,18 +1169,13 @@ class Task(_Selectable):
             file = outputs[normalized] = TaskFile(self, normalized)
         return file
 
-    def _poll(self):
-        """Return the state of the task, brought up to date when it is live and did not finish."""
-        record = self._record
-        if record is None:
-            return _NEW
-        if record.state == _RUNNING:
-            self._executor._poll()
-        return record.state
+    def _state(self):
+        """Return the state of the task at this moment."""
+        return self._executor._state(self) if self._flags & _LIVE else _NEW
 
     def _live(self):
         """Return the Executor of a live task, or raise for a task not submitted yet."""
-        if self._record is None:
+        if not self._flags & _LIVE:
             raise RuntimeError(f"{self!r} has not been submitted; give it to Executor.submit() or Executor.run()")
         return self._executor
 
@@ -1231,8 +1217,14 @@ def _make(task, func, args, kwargs):
     task._outputs = None  # {sandbox path: TaskFile} of the files it declared, or None
     # The reference that the arguments of its readers store for its whole result, made for the first of them.
     task._ref = None
-    task._record = None  # the Executor's record of the task, from when it is live, which holds its number and state
     task._executor = None  # the Executor that took the task
+    task._node = 0  # its node in the C executor, which numbers the tasks of an Executor, from shortly before it is live
+    task._held = None  # what it passes that the runner shares between tasks (_Staged), or None
+    # {selection key: (output of the node, steps, sandbox path)} of the selections of its result that it writes to files
+    # of their own for the tasks submitted with it, or None
+    task._chains = None
+    task._children = None  # the Tasks that an Expand expanded into
+    task._store = None  # (key, directory of its entry or None) of a task of cache=True that has a key in the store
     task._value = _UNREAD  # the result, once the Executor returned it
     # Arguments of leaf types, the common case of calls made in bulk, hold no symbol and need no scan. Tasks without
     # keyword arguments share one empty dictionary.
@@ -1319,8 +1311,7 @@ def _read_arguments(task, args, kwargs):
             return symbol
         if kind is TaskFile:
             parent = symbol.task
-            record = parent._record
-            if record is not None and symbol.name not in record.outputs:
+            if parent._flags & _LIVE and symbol.output is None:
                 raise ValueError(_undeclared(parent, symbol.name))
             parent._flags |= _READ
             parents.setdefault(parent, None)
@@ -1515,32 +1506,6 @@ def _inherit(task, options, name, cache):
         task._flags = flags | _CACHE
 
 
-def _revive(record, executor, owner=None):
-    """Return a Task for the record of a live task whose own Task is not at hand: a task that an Expand expanded into,
-    which has a Task only when something asks for one, as the TaskError of a task that it made fail does. It tells how
-    the task ended and reads its result, and has none of its arguments."""
-    task = object.__new__(record.kind)
-    task.key = next(_keys)
-    task._func = record.func
-    task._args = ()
-    task._kwargs = _NO_KWARGS
-    task._parents = ()
-    task._results = task._reads = task._shared = task._selections = None
-    task._outputs = None
-    if record.outputs:
-        task._outputs = {name: TaskFile(task, name) for name in record.outputs}
-    task._options = record.options
-    task._name = record.name
-    task._ref = None
-    task._record = record
-    task._executor = executor
-    task._value = _UNREAD
-    task._flags = _READ | _GUEST
-    # The Task that lets go of the record, which lives while this one does.
-    task._owner = owner
-    return task
-
-
 def _undeclared(task, name):
     """Return the message for a file of a task that was not declared before the task was submitted."""
     return (f"the file {name!r} of {task!r} was asked for after the task was submitted, so it was not kept; ask for "
@@ -1551,21 +1516,30 @@ def _undeclared(task, name):
 def _label(task):
     """Return how messages name a task: its number and the name of its function, or the start of its command, or its
     key for a task not submitted yet."""
-    record = task._record
-    if record is None:
-        return _name_task(task.key, task._func, task._name, ", not submitted")
-    return _name_task(record.number, record.func, record.name)
+    # A task that is still being made has no flags.
+    return _live_label(task) if getattr(task, "_flags", 0) & _LIVE else f"Task({task.key}, {_name_of(task)}, not submitted)"
 
 
-def _name_task(number, func, name=None, suffix=""):
-    """Return the name of a task with a number, of func, a function, a builder, or a command line, labelled name."""
+def _live_label(task):
+    """Return how messages name a task that has a node."""
+    return f"Task({task._node}, {_name_of(task)})"
+
+
+def _name_of(task):
+    """Return the label of a task, or the name of its function or the first word of its command."""
+    func, name = task._func, task._name
     if name is None:
         if type(func) is str:
             words = func.split()
             name = words[0] if words else "command"
         else:
             name = getattr(func, "__name__", None) or type(func).__name__
-    return f"Task({number!r}, {name}{suffix})"
+    return name
+
+
+def _written(task):
+    """Return the sandbox paths of the files that a task declared before it was submitted."""
+    return tuple(name for name, file in task._outputs.items() if file.output is not None) if task._outputs else ()
 
 
 def _check_command_value(name, value):

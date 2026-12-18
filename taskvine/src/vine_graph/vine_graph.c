@@ -69,14 +69,14 @@ struct vine_graph_node *vine_graph_get_node(const struct vine_graph *g, uint64_t
 	return itable_lookup(g->nodes, node_id);
 }
 
-/* Add a mount of a file to a node. */
-static struct vine_graph_mount *vine_graph_mount_file(struct vine_graph_node *node, struct vine_file *file, const char *task_path, struct vine_graph_array *mounts)
+/* Add a mount of a file that producer writes, if any, to the mounts of a node. */
+static struct vine_graph_mount *vine_graph_mount_file(struct vine_file *file, struct vine_graph_node *producer, const char *task_path, struct vine_graph_array *mounts)
 {
 	size_t length = strlen(task_path) + 1;
 	struct vine_graph_mount *mount = xxcalloc(1, sizeof(*mount) + length);
-	mount->file = vine_file_addref(file);
+	mount->file = file ? vine_file_addref(file) : NULL;
 	memcpy(mount->task_path, task_path, length);
-	mount->node = node;
+	mount->node = producer;
 	mount->index = mounts->count;
 	vine_graph_array_push(mounts, mount);
 	return mount;
@@ -87,17 +87,17 @@ struct vine_graph_mount *vine_graph_add_output(struct vine_graph *g, struct vine
 	if (node->state != VINE_GRAPH_NODE_NEW || itable_lookup(g->producers, (uint64_t)(uintptr_t)file)) {
 		return NULL;
 	}
-	struct vine_graph_mount *mount = vine_graph_mount_file(node, file, task_path, &node->outputs);
+	struct vine_graph_mount *mount = vine_graph_mount_file(file, node, task_path, &node->outputs);
 	itable_insert(g->producers, (uint64_t)(uintptr_t)file, mount);
 	return mount;
 }
 
-struct vine_graph_mount *vine_graph_add_input(struct vine_graph_node *node, struct vine_file *file, const char *task_path)
+struct vine_graph_mount *vine_graph_add_input(struct vine_graph_node *node, struct vine_file *file, struct vine_graph_node *producer, const char *task_path)
 {
 	if (node->state != VINE_GRAPH_NODE_NEW && !node->open) {
 		return NULL;
 	}
-	return vine_graph_mount_file(node, file, task_path, &node->inputs);
+	return vine_graph_mount_file(file, producer, task_path, &node->inputs);
 }
 
 struct vine_graph_mount *vine_graph_find_output(const struct vine_graph *g, struct vine_file *file)
@@ -107,7 +107,7 @@ struct vine_graph_mount *vine_graph_find_output(const struct vine_graph *g, stru
 
 int vine_graph_set_command(struct vine_graph *g, struct vine_graph_node *node, const char *command)
 {
-	if (node->state != VINE_GRAPH_NODE_NEW) {
+	if (node->state != VINE_GRAPH_NODE_NEW && !node->open) {
 		return -1;
 	}
 	char *copy = strdup(command);
@@ -145,7 +145,7 @@ static void vine_graph_link_parent(struct vine_graph_node *node, struct vine_gra
 	}
 }
 
-int vine_graph_link_node(struct vine_graph *g, struct vine_graph_node *node)
+int vine_graph_link_node(struct vine_graph_node *node)
 {
 	/* Collect each producer once, however many of its files the node reads, with one lookup per mount. A node that
 	 * reads an output of a node not submitted is left as it was. */
@@ -156,7 +156,7 @@ int vine_graph_link_node(struct vine_graph *g, struct vine_graph_node *node)
 	}
 	for (int i = node->linked_inputs; i < node->inputs.count; i++) {
 		struct vine_graph_mount *mount = node->inputs.items[i];
-		struct vine_graph_node *parent = vine_graph_get_producer(g, mount->file);
+		struct vine_graph_node *parent = mount->node;
 		if (!parent || set_lookup(linked, parent)) {
 			continue;
 		}
@@ -181,16 +181,29 @@ static void vine_graph_mounts_delete(struct vine_graph_array *mounts)
 {
 	for (int i = 0; i < mounts->count; i++) {
 		struct vine_graph_mount *mount = mounts->items[i];
-		vine_file_delete(mount->file);
+		if (mount->file) {
+			vine_file_delete(mount->file);
+		}
 		free(mount);
 	}
 	vine_graph_array_clear(mounts);
 }
 
+/* Free what a node publishes to the frontend, and the node. */
+static void vine_graph_node_delete(struct vine_graph_node *node)
+{
+	if (node->own) {
+		free(node->own->history);
+		free(node->own);
+	}
+	free(node->name);
+	free(node);
+}
+
 void vine_graph_node_unref(struct vine_graph_node *node)
 {
 	if (--node->refs == 0 && node->state == VINE_GRAPH_NODE_REMOVED) {
-		free(node);
+		vine_graph_node_delete(node);
 	}
 }
 
@@ -207,13 +220,11 @@ static void vine_graph_node_drop_removed_children(struct vine_graph_node *node)
 	vine_graph_array_clear(&node->children);
 }
 
-/* Free what a node owns. Its children array must hold no entry for a removed child anymore. */
+/* Free what only the run thread uses of a node. Its children array must hold no entry for a removed child anymore. */
 static void vine_graph_node_clear(struct vine_graph_node *node)
 {
 	vine_task_delete(node->task);
 	node->task = NULL;
-	free(node->error);
-	node->error = NULL;
 	vine_graph_mounts_delete(&node->inputs);
 	vine_graph_mounts_delete(&node->outputs);
 	vine_graph_array_clear(&node->children);
@@ -231,37 +242,42 @@ void vine_graph_remove_node(struct vine_graph *g, struct vine_graph_node *node)
 	vine_graph_node_drop_removed_children(node);
 	vine_graph_node_clear(node);
 	if (node->refs == 0) {
-		free(node);
+		vine_graph_node_delete(node);
 	}
 }
 
-void vine_graph_delete(struct vine_graph *g)
+void vine_graph_clear(struct vine_graph *g)
 {
-	if (!g) {
-		return;
-	}
-	/* Removed nodes are freed while every node that remains still exists, and then the nodes that remain. */
-	struct list *nodes = list_create();
+	/* Removed nodes are freed while every node that remains still exists. */
 	uint64_t node_id;
 	struct vine_graph_node *node;
 	ITABLE_ITERATE(g->nodes, node_id, node)
 	{
-		list_push_tail(nodes, node);
 		vine_graph_node_drop_removed_children(node);
 	}
-	while ((node = list_pop_head(nodes))) {
+	ITABLE_ITERATE(g->nodes, node_id, node)
+	{
 		vine_graph_node_clear(node);
-		free(node);
 	}
-	list_delete(nodes);
-	itable_delete(g->nodes);
-	itable_delete(g->producers);
-	uint64_t command_node_id;
 	char *command;
-	ITABLE_ITERATE(g->commands, command_node_id, command)
+	ITABLE_ITERATE(g->commands, node_id, command)
 	{
 		free(command);
 	}
+	itable_clear(g->commands, NULL);
+	itable_clear(g->producers, NULL);
+}
+
+void vine_graph_delete(struct vine_graph *g)
+{
+	uint64_t node_id;
+	struct vine_graph_node *node;
+	ITABLE_ITERATE(g->nodes, node_id, node)
+	{
+		vine_graph_node_delete(node);
+	}
+	itable_delete(g->nodes);
+	itable_delete(g->producers);
 	itable_delete(g->commands);
 	free(g);
 }

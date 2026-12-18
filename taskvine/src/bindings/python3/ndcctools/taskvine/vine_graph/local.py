@@ -2,8 +2,8 @@
 # This software is distributed under the GNU General Public License.
 # See the file COPYING for details.
 
-"""The runner of an Executor in this process (_Local), for debugging without TaskVine. A thread of its own runs the
-tasks one at a time and publishes what finished as the runner on Workers does."""
+"""The runner of an Executor in this process (_Local), for debugging without TaskVine. Every task is a step that the C
+executor hands out once what it reads completed, and one thread does them one at a time."""
 
 import collections
 import contextlib
@@ -13,20 +13,15 @@ import shlex
 import shutil
 import signal
 import subprocess
-import _signal
 import sys
-import threading
+import tempfile
 import time
-import weakref
 
 import cloudpickle
 
 from . import graph as _graph_module, library, store as _store_module
-from .graph import Command, Expand, _FAILED, _place
-from .runner import (
-    _COMPLETED_ENTRY, _ExpandState, _HISTORY_END, _INTERRUPT, _Lock, _Pickler, _Runner, _block_interrupts,
-    _check_params, _check_task, _expansion, _load_result, _read_file,
-)
+from .graph import Command, Expand, _COMPLETED, _RUNNING, _kind, _label
+from .runner import _Lock, _Pickler, _Runner, _Watch, _check_task, _references, capi
 
 # Held while a local runner executes a task, so the local tasks of every Executor run one at a time. A local task
 # changes the working directory of its thread, which has a working directory of its own (_own_working_directory()).
@@ -39,8 +34,7 @@ _LOCAL_TASKS = _Lock()
 def _local_tasks_released():
     """Let other local tasks run while a local task waits for a local runner, as a task that runs tasks on a local
     Executor of its own does, whose thread needs _LOCAL_TASKS to run the tasks it waits for. The waiting task runs no
-    code meanwhile, so local tasks still run one at a time, and each restores the working directory it changed. The
-    lock is taken back outside the runner's lock, so the two are never waited for in the opposite order."""
+    code meanwhile, so local tasks still run one at a time, and each restores the working directory it changed."""
     if not _LOCAL_TASKS._is_owned():
         yield
         return
@@ -55,342 +49,226 @@ class _InputUnavailable(Exception):
     """A local Executor could not fetch an input of a task, which fails the task with reason "input"."""
 
 
+class _Written:
+    """What a task wrote: the local path of its result, those of its files by their sandbox paths, and whether the store
+    keeps them."""
+
+    __slots__ = ("result", "files", "stored")
+
+    def __init__(self, result, files, stored=False):
+        self.result = result
+        self.files = files
+        self.stored = stored
+
+
+class _Gather:
+    """The second step of an Expand, which gathers the results of the tasks that its builder returned."""
+
+    __slots__ = ("node", "tasks")
+
+    def __init__(self, node, tasks):
+        self.node = node
+        self.tasks = tasks
+
+
 class _Local(_Runner):
     """The runner of an Executor in this process, for debugging without TaskVine. A thread of its own runs the submitted
-    tasks one at a time, in the order they were submitted, so a task runs after the tasks it reads while the program
-    goes on, as with Workers. Each task runs in a sandbox directory of its own, and its function and arguments are
+    tasks one at a time, in the order they were submitted as far as what they read completed, while the program goes
+    on, as with Workers. Each task runs in a sandbox directory of its own, and its function and arguments are
     serialized as on Workers, so it gets copies of them. Commands run with /bin/sh in the sandbox, which holds links to
     the files and results they read. The local tasks of every Executor run one at a time (_LOCAL_TASKS)."""
 
-    port = None
-    name = None
+    _step_role = "vine-graph-local"
 
     def __init__(self, *, output_dir="./outputs", shared=None, store=None):
         super().__init__(output_dir, shared, store)
-        self._queue = collections.deque()  # (record, Task) of submitted tasks that did not run yet, in submission order
-        self._local_paths = {}  # (number of a record, sandbox path) -> local path of a file its task wrote
-        self._results = {}  # number of a record -> local path of its task's result file
+        self._written = {}  # node -> _Written of a task that completed and whose Task exists
+        self._dropped = collections.deque()  # nodes of Tasks that were collected, whose files are removed
         self._downloads = {}  # URL -> local path of its copy in the run directory
         self._seconds = 0.0
-        self._task_pickler = None  # of the runner's thread, which serializes the arguments of the tasks it runs
-        self._thread = threading.Thread(target=_run_locally, args=(weakref.ref(self),), name="vine-graph-local",
-                                        daemon=True)
-        self._thread.start()
+        self._task_pickler = None  # of the thread of the steps, which serializes the arguments of the tasks it runs
+        self._executor = capi._vine_graph_capi.vine_graph_executor_create(None, None, 0, 0)
+        if not self._executor:
+            raise MemoryError("could not create the graph executor")
+        self._run()
 
-    def _close(self, remove_all):
-        """Close, after the task that runs finished, and remove the run directory, keeping the paths that
-        TaskFile.path returned unless remove_all is set."""
-        with self._lock:
-            if self._closed:
-                return
-            self._closed = True
-            self._changed.notify_all()
-        if self._thread is not threading.current_thread():
-            self._thread.join()
-        if self._store is not None:
-            print(self._store.summary(), file=sys.stderr, flush=True)
-        self._remove_run_dir(remove_all)
+    @staticmethod
+    def _set_up_steps():
+        _own_working_directory()
 
-    def set_params(self, params):
-        """Check settings as a runner on Workers does. A local runner has no Manager, so it applies none of them."""
-        _check_params(params)
+    def waiting(self):
+        return _local_tasks_released()
 
-    def submit(self, task, record, readers, commit):
-        self._check_open()
+    # Submission. A node writes nothing that C knows, and only waits for the tasks it reads.
+
+    def _outputs(self, task):
+        return ()
+
+    def _plan(self, task, readers):
         _check_task(task, self._shared)
         # The function and its arguments are serialized as a runner on Workers serializes them, so one that cannot be
         # serialized fails alike. The builder of an Expand runs here and is not serialized.
-        kind = record.kind
-        if kind is Expand:
-            record.expand = _ExpandState(task)
-        elif kind is not Command:
-            self._pickler.dumps(task._func)
-            self._pickler.dumps((task._args, task._kwargs))
+        kind = _kind(task)
+        if kind is not Expand:
+            if kind is not Command:
+                self._pickler.dumps(task._func)
+                self._pickler.dumps((task._args, task._kwargs))
+            self._look_up(task)
         # The names of its files are checked as a runner on Workers checks them.
         if task._reads:
             self._file_task_paths(task, {library.file_identity(ref): None for ref in task._reads})
-        if self._store is not None and kind is not Expand:
-            self._look_up(task, record)
-        restore_interrupts = _block_interrupts()
-        try:
-            with self._lock:
-                self._check_open()
-                self._queue.append((record, task))
-                self._unfinished += 1
-                commit(task, record)
-                self._changed.notify_all()
-        finally:
-            restore_interrupts()
+        return None, capi.VINE_GRAPH_TASK_CLIENT, self._after(task._parents), None, None
 
-    def cancel(self, records):
-        """Report tasks that did not finish as cancelled: one that did not run never runs, and the outcome of one that
-        runs is ignored. A task that reads a cancelled task is cancelled when its turn comes."""
-        with self._lock:
-            for record in records:
-                self._finish(record, (_FAILED, record, "it was cancelled", "cancelled", None))
+    def _after(self, tasks):
+        """Return the inputs of a node that waits for tasks."""
+        return [(task._node, 0, 0, None, None) for task in tasks]
 
-    def _finish(self, record, entry):
-        """Publish that a task finished, unless it did before. Called with the lock held."""
-        if record.finished is None:
-            record.finished = entry
-            self._events.append((record, entry))
-            self._unfinished -= 1
-            self._changed.notify_all()
+    def _plan_gather(self, task, tasks):
+        self._steps[task._node] = _Gather(task._node, tasks)
+        return capi.VINE_GRAPH_TASK_CLIENT, self._after(tasks)
 
-    def _forget(self, record):
-        """Let go of a record that nothing can ask for anymore, and remove what its task wrote unless a path of it was
-        given out. A task that did not finish runs first, as on Workers. Called by the runner's thread, between tasks,
-        with the lock held."""
-        if record.abandoned:
-            return
-        if record.finished is None:
-            record.dropped = True
-            return
-        record.abandoned = True
-        if type(record.expand) is list:
-            # The tasks that an Expand expanded into are let go with it.
-            self._dropped.extend(record.expand)
-        record.expand = None
-        result = self._results.pop(record.number, None)
-        paths = [self._local_paths.pop((record.number, path), None) for path in record.outputs]
-        if result is None or any(path in self._keep_paths for path in paths):
-            return
-        if record.store is not None and record.store[1] is not None:
-            # A hit read its result and files from the store, which keeps them.
-            return
-        if record.kind is not Command:
+    # Steps.
+
+    def _between_steps(self):
+        """Remove what the tasks wrote whose Tasks were collected, unless a path of it was given out."""
+        while self._dropped:
+            node = self._dropped.popleft()
+            written = self._written.pop(node, None)
+            if written is None or written.stored or self._keep_paths.intersection(written.files.values()):
+                continue
             try:
-                os.unlink(result)
+                os.unlink(written.result)
             except OSError:
                 pass
-        shutil.rmtree(os.path.join(self._run_dir, ".tasks", f"task-{record.number}"), ignore_errors=True)
+            shutil.rmtree(self._task_directory(node), ignore_errors=True)
 
-    def _step(self):
-        """Run the next submitted task, or wait up to a second for one. Return False once the runner closed. Only the
-        runner's thread calls this."""
-        with self._lock:
-            dropped = self._dropped
-            while dropped:
-                self._forget(dropped.popleft())
-            while True:
-                if self._closed:
-                    return False
-                if not self._queue:
-                    self._changed.wait(1)
-                    return True
-                record, task = self._queue.popleft()
-                if record.finished is None:
-                    break
-                self._forgotten(record)
-        if self._task_pickler is None:
-            self._task_pickler = _Pickler()
-        entry = self._run(record, task)
-        del task
-        with self._lock:
-            self._finish(record, entry)
-            self._forgotten(record)
-        return True
+    def _forget(self, node, held):
+        self._dropped.append(node)
 
-    def _forgotten(self, record):
-        """Let go of a finished record that was let go before its task finished. Called with the lock held."""
-        if record.dropped:
-            self._notice_failure(record.finished)
-            self._forget(record)
+    def _do(self, node, step):
+        if type(step) is _Gather:
+            path = os.path.join(self._output_directory(), f"result-{node}")
+            library.save_result(path, [self._load(task) for task in step.tasks])
+            self._written[node] = _Written(path, {})
+            self._end_step(node)
+        elif _kind(step) is Expand:
+            sources = _references(step)
+            self._expand(step, lambda key: self._load(sources[key]),
+                         lambda identity: self._written[sources[identity[1]]._node].files[identity[2]]
+                         if identity[0] == "output" else identity[1], _LOCAL_TASKS)
+        elif step._store is not None and step._store[1] is not None:
+            entry = step._store[1]
+            self._written[node] = _Written(os.path.join(entry, _store_module.RESULT), {
+                path: os.path.join(entry, _store_module.FILES, path) for path in step._outputs or ()}, True)
+            self._end_step(node)
+        else:
+            self._run_task(node, step)
 
-    def _run(self, record, task):
-        """Run a task, and return its entry."""
-        for parent in task._parents:
-            entry = parent._record.finished
-            if entry is not None and entry[0] == _FAILED:
-                # As in C, a task that reads a failed or cancelled task does not run, and names its source.
-                return (_FAILED, entry[1], None, entry[3], None)
-        if record.kind is Expand:
-            return self._expand(record)
-        if record.store is not None and record.store[1] is not None:
-            entry = record.store[1]
-            self._results[record.number] = os.path.join(entry, _store_module.RESULT)
-            for path in record.outputs:
-                self._local_paths[(record.number, path)] = os.path.join(entry, _store_module.FILES, path)
-            return _COMPLETED_ENTRY
-        entry = self._run_attempts(record, task)
-        if entry is _COMPLETED_ENTRY and record.store is not None:
-            items = [(_store_module.RESULT, self._results[record.number])]
-            items.extend((os.path.join(_store_module.FILES, path), self._local_paths[(record.number, path)])
-                         for path in record.outputs)
-            try:
-                self._store.write(record.store[0], items)
-            except Exception as error:
-                print(f"vine_graph: the store could not keep the result of {record.label}: {error}", file=sys.stderr,
-                      flush=True)
-        return entry
+    def _load(self, task):
+        """Load the result of a completed task for a task that reads it: a command's text or a Python task's object."""
+        path = self._written[task._node].result
+        return library.load_text_result(path) if _kind(task) is Command else library.load_result(path)
 
-    def _expand(self, record):
-        """Run the builder of an Expand, then the tasks it expands into, in order, in this thread, and gather their
-        results as the Expand's result, as on Workers. Its tasks read results where they were written."""
-        state, record.expand = record.expand, None
-        sources = state.sources
+    def _task_directory(self, node):
+        return os.path.join(self._output_directory(), ".tasks", f"task-{node}")
 
-        def load_task_result(key):
-            return self._load_parent(sources[key])
-
-        def file_path(identity):
-            if identity[0] != "output":
-                return identity[1]
-            return self._local_paths[(sources[identity[1]].number, identity[2])]
-
-        outcome = _expansion(self, record, state, load_task_result, file_path, _LOCAL_TASKS)
-        if isinstance(outcome, str):
-            return (_FAILED, record, outcome, "expand", None)
-        tasks, gather = outcome
-        children = [child for _, child, _ in tasks]
-        with self._lock:
-            self._unfinished += len(tasks)
-            self._spawned += len(tasks)
-            record.expand = children
-        for child_task, child, _ in tasks:
-            try:
-                _check_task(child_task, self._shared)
-                if child.kind is Expand:
-                    child.expand = _ExpandState(child_task, state.owner)
-                elif self._store is not None:
-                    self._look_up(child_task, child)
-            except Exception as error:
-                # As on Workers, a task that cannot be submitted fails the expansion before any of its tasks runs.
-                with self._lock:
-                    for unrun in children:
-                        self._finish(unrun, (_FAILED, record, "it was cancelled", "cancelled", None))
-                return (_FAILED, record, f"a task that its builder returned could not be submitted: {error}", "expand",
-                        None)
-        for child_task, child, _ in tasks:
-            if record.finished is not None:
-                # The Expand was cancelled while it ran its tasks.
-                entry = (_FAILED, record, "it was cancelled", "cancelled", None)
-            else:
-                entry = self._run(child, child_task)
-            with self._lock:
-                self._finish(child, entry)
-        values = []
-        # The arguments, not the tasks read: a builder may return a task at several places.
-        for parent in gather.args:
-            source = parent._record
-            entry = source.finished
-            if entry[0] == _FAILED:
-                return (_FAILED, entry[1], None, entry[3], None)
-            values.append(self._load_parent(source))
-        result_path = os.path.join(self._output_directory(), f"result-{record.number}")
-        library.save_result(result_path, values)
-        self._results[record.number] = result_path
-        return _COMPLETED_ENTRY
-
-    def _load_parent(self, source):
-        """Load the result of a finished task for a task that reads it: a command's text or a Python task's object."""
-        path = self._results[source.number]
-        return library.load_text_result(path) if source.kind is Command else library.load_result(path)
-
-    def _run_attempts(self, record, task):
-        """Run a task until it completes or fails for good, and return its entry."""
-        options = record.options
-        # Failures of the task itself are tried again as on Workers, each seen as the exception that stands for it.
-        history = []
-        while True:
-            entry, error_class = self._run_once(record, task, len(history))
-            if entry[0] != _FAILED or len(history) >= options.retries or error_class is None or \
-                    not options.retries_cover(error_class):
-                break
-            history.append(entry[3])
-        if history and entry[0] == _FAILED:
-            history.append(entry[3])
-            entry = (_FAILED, record, f"it failed {len(history)} times: {', '.join(history)}{_HISTORY_END}{entry[2]}",
-                     *entry[3:])
-        return entry
-
-    def _run_once(self, record, task, attempt):
-        """Run one attempt of a task in a new sandbox, and return its entry and the class of exception that stands for
-        its failure, or None."""
-        task_dir = os.path.join(self._output_directory(), ".tasks", f"task-{record.number}")
-        if os.path.lexists(task_dir):
+    def _run_task(self, node, task):
+        """Run one attempt of a task in a new sandbox, and tell C how it ended, which decides whether another follows."""
+        directory = self._task_directory(node)
+        if os.path.lexists(directory):
             # Moved aside first, since a process that the earlier attempt left may still write to it.
-            aside = f"{task_dir}.attempt-{attempt}"
-            os.rename(task_dir, aside)
+            aside = tempfile.mkdtemp(dir=os.path.dirname(directory))
+            os.rename(directory, aside)
             shutil.rmtree(aside, ignore_errors=True)
-        os.makedirs(task_dir)
-        # A task makes the directories of the files it writes, as on a Worker.
+        os.makedirs(directory)
         started = time.time()
         try:
-            if record.kind is Command:
-                return self._run_command(task, record, task_dir)
-            return self._run_function(task, record, task_dir)
+            result, failure = self._run_command(task, directory) if _kind(task) is Command else \
+                self._run_function(task, directory)
         except _InputUnavailable as error:
-            return (_FAILED, record, str(error), "input", None), None
+            failure = (capi.VINE_GRAPH_FAILURE_INPUT, str(error))
         finally:
             self._seconds += time.time() - started
+        if failure is not None:
+            self._end_step(node, *failure)
+            return
+        written = self._written[node] = _Written(result, {
+            path: os.path.abspath(os.path.join(directory, path)) for path in task._outputs or ()})
+        if task._store is not None:
+            items = [(_store_module.RESULT, result)]
+            items.extend((os.path.join(_store_module.FILES, path), local) for path, local in written.files.items())
+            try:
+                self._store.write(task._store[0], items)
+            except Exception as error:
+                print(f"vine_graph: the store could not keep the result of {_label(task)}: {error}", file=sys.stderr,
+                      flush=True)
+        self._end_step(node)
 
-    def _run_function(self, task, record, task_dir):
+    def _run_function(self, task, directory):
+        """Run a function in directory, and return the path of its result and None, or None and the arguments of
+        _end_step() that tell how it failed."""
         # The process runs one call at a time, so a Function's cores change nothing here.
-        func, args, kwargs = task._func, task._args, task._kwargs
-        serialized = self._task_pickler.dumps((args, kwargs))
-        sources = {parent.key: parent._record for parent in task._parents}
-
-        def load_parent(key):
-            return self._load_parent(sources[key])
+        if self._task_pickler is None:
+            self._task_pickler = _Pickler()
+        serialized = self._task_pickler.dumps((task._args, task._kwargs))
+        sources = _references(task)
 
         def file_path(identity):
-            if identity[0] == "input" or identity[0] == "url":
-                local = identity[1] if identity[0] == "input" else self._download(identity[1])
-                if identity[2] is None:
-                    return local
-                # A File with a name is reached under that name, as in a Worker's sandbox.
-                link = os.path.join(task_dir, identity[2])
-                if not os.path.lexists(link):
-                    os.symlink(local, link)
-                return link
-            return self._local_paths[(sources[identity[1]].number, identity[2])]
+            if identity[0] == "output":
+                return self._written[sources[identity[1]]._node].files[identity[2]]
+            local = identity[1] if identity[0] == "input" else self._download(identity[1])
+            if identity[2] is None:
+                return local
+            # A File with a name is reached under that name, as in a Worker's sandbox.
+            link = os.path.join(directory, identity[2])
+            if not os.path.lexists(link):
+                os.symlink(local, link)
+            return link
 
         with _LOCAL_TASKS:
             previous_cwd = os.getcwd()
-            os.chdir(task_dir)
+            os.chdir(directory)
             try:
                 args, kwargs = cloudpickle.loads(serialized)
-                output = library.run_task(func, args, kwargs, load_parent, file_path,
+                output = library.run_task(task._func, args, kwargs, lambda key: self._load(sources[key]), file_path,
                                           lambda name: cloudpickle.loads(self._shared[name]), task._selections or ())
-                for task_path in record.outputs:
-                    local_path = os.path.abspath(os.path.join(task_dir, task_path))
-                    if not os.path.lexists(local_path):
-                        raise FileNotFoundError(f"the function did not write its output {task_path!r}")
-                    self._local_paths[(record.number, task_path)] = local_path
-                result_path = os.path.join(self._run_dir, f"result-{record.number}")
-                library.save_result(result_path, output)
-                self._results[record.number] = result_path
-                return _COMPLETED_ENTRY, None
+                for path in task._outputs or ():
+                    if not os.path.lexists(os.path.join(directory, path)):
+                        raise FileNotFoundError(f"the function did not write its output {path!r}")
+                result = os.path.join(self._output_directory(), f"result-{task._node}")
+                library.save_result(result, output)
+                return result, None
             except _InputUnavailable:
                 raise
             except BaseException as error:
                 # As on a Worker, anything the function raises, including an exit, fails the task.
-                return (_FAILED, record, library.failure_report(error, __file__, library.__file__), "function",
-                        None), type(error)
+                report = library.failure_report(error, __file__, library.__file__)
+                return None, (capi.VINE_GRAPH_FAILURE_FUNCTION, report,
+                              capi.VINE_GRAPH_RETRY_STATUS if task._options.retries_cover(type(error)) else 1)
             finally:
                 os.chdir(previous_cwd)
 
-    def _run_command(self, task, record, task_dir):
+    def _run_command(self, task, directory):
+        """Run a command in directory, and return as _run_function() does."""
         line, results, files = self._command_line(task, shlex.quote(sys.executable))
-        for path, parent, _ in results:
-            os.symlink(self._results[parent.number], os.path.join(task_dir, path))
+        for path, source, _ in results:
+            os.symlink(self._written[source._node].result, os.path.join(directory, path))
         for identity, path, source in files:
             if identity[0] == "url":
                 local = self._download(identity[1])
             else:
-                local = identity[1] if source is None else self._local_paths[(source.number, identity[2])]
-            os.symlink(local, os.path.join(task_dir, path))
+                local = identity[1] if source is None else self._written[source._node].files[identity[2]]
+            os.symlink(local, os.path.join(directory, path))
         # A Worker tells a command the cores and memory it requested in CORES and MEMORY, and a command that requested
         # no GPUs sees none.
-        options = record.options
+        options = task._options
         env = dict(os.environ, CORES=str(options.cores))
         if options.memory is not None:
             env["MEMORY"] = str(options.memory)
         if not options.gpus:
             env["CUDA_VISIBLE_DEVICES"] = ""
         # The command runs in a session of its own, so a time limit stops every process it started, as on a Worker.
-        process = subprocess.Popen(["/bin/sh", "-c", line], cwd=task_dir, stdin=subprocess.DEVNULL,
+        process = subprocess.Popen(["/bin/sh", "-c", line], cwd=directory, stdin=subprocess.DEVNULL,
                                    stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, env=env, start_new_session=True)
         try:
             _, stderr = process.communicate(timeout=options.time_limit)
@@ -400,16 +278,13 @@ class _Local(_Runner):
             except ProcessLookupError:
                 pass
             process.communicate()
-            return (_FAILED, record, f"it ran longer than its time limit of {options.time_limit} s", "timeout",
-                    None), TimeoutError
+            return None, (capi.VINE_GRAPH_FAILURE_TIMEOUT, f"it ran longer than its time limit of {options.time_limit} s")
         if process.returncode != 0:
-            error = stderr.decode("utf-8", "replace")
-            return (_FAILED, record, f"its command exited with status {process.returncode}:\n{error}", "command",
-                    process.returncode), subprocess.CalledProcessError
-        for task_path in record.outputs:
-            self._local_paths[(record.number, task_path)] = os.path.abspath(os.path.join(task_dir, task_path))
-        self._results[record.number] = os.path.join(task_dir, library.RESULT)
-        return _COMPLETED_ENTRY, None
+            # A shell that a signal killed counts as the shell counts such a command.
+            status = process.returncode if process.returncode > 0 else 128 - process.returncode
+            error = stderr.decode("utf-8", "replace").replace("\0", "\N{REPLACEMENT CHARACTER}")
+            return None, (capi.VINE_GRAPH_FAILURE_COMMAND, f"its command exited with status {status}:\n{error}", status)
+        return os.path.join(directory, library.RESULT), None
 
     def _download(self, url):
         """Return the local path of a URL, downloaded once into the run directory, as a Worker fetches it once. A URL
@@ -433,34 +308,23 @@ class _Local(_Runner):
             self._downloads[url] = path
         return path
 
-    # Published state, read by the threads that use the Executor. A local task that waits for a local runner lets
-    # other local tasks run meanwhile (_local_tasks_released()).
+    # Results.
 
-    def wait_events(self, timeout, pokes=None):
-        with _local_tasks_released():
-            _Runner.wait_events(self, timeout, pokes)
+    def fetch(self, task, output, timeout):
+        """Return the local path of an output of a task, or None when the task did not complete within timeout
+        milliseconds."""
+        if self.state(task) == _RUNNING:
+            watch = _Watch(self)
+            watch.add(task)
+            watch.next(None, timeout)
+        if self.state(task) != _COMPLETED:
+            return None
+        written = self._written[task._node]
+        return written.result if output == 0 else written.files[task.outputs[output - 1]]
 
-    def take_events(self, timeout=0):
-        with _local_tasks_released():
-            return _Runner.take_events(self, timeout)
-
-    def drain(self):
-        with _local_tasks_released():
-            _Runner.drain(self)
-
-    def result(self, record, timeout=None):
-        return _load_result(record, self._results[record.number])
-
-    def file_bytes(self, record, path, limit):
-        return _read_file(self._local_paths[(record.number, path)], path, limit)
-
-    def file_path(self, record, path):
-        local = self._local_paths[(record.number, path)]
-        self._keep_paths.add(local)
-        return local
-
-    def save_file(self, record, path, destination):
-        _place(self._local_paths[(record.number, path)], destination)
+    def keep_file(self, task, name, fetched):
+        self._keep_paths.add(fetched)
+        return fetched
 
     def capacity(self):
         return (1, 1, None, None)
@@ -483,16 +347,3 @@ def _own_working_directory():
     except (OSError, AttributeError):
         pass
     _graph_module._working_directory_lock = _LOCAL_TASKS
-
-
-def _run_locally(runner_reference):
-    """Run the tasks of a local runner until it closes. The thread holds the runner only while it runs a step, so a
-    runner that nothing else refers to can still be collected and closed. It blocks SIGINT, as the background thread
-    of a runner on Workers does (_drive())."""
-    _signal.pthread_sigmask(_signal.SIG_BLOCK, _INTERRUPT)
-    _own_working_directory()
-    while True:
-        runner = runner_reference()
-        if runner is None or not runner._step():
-            return
-        del runner
