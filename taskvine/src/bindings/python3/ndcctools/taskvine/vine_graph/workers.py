@@ -1035,7 +1035,7 @@ class _Workers(_Runner):
             self._dropped.extend(children)
             return
         record.expand = children
-        if _capi.vine_graph_executor_get_node_state(executor, record.node) != capi.VINE_GRAPH_NODE_WAITING:
+        if _capi.vine_graph_executor_get_node_state(executor, record.node) != capi.VINE_GRAPH_STATE_WAITING:
             self._cancel_nodes(children)
             return
         mounts = list(zip(map(_RESULT_FILE, result_records), result_paths))
@@ -1413,7 +1413,7 @@ class _Workers(_Runner):
             record = records.get(node)
             if record is None:
                 continue
-            if get_node_state(executor, node) == capi.VINE_GRAPH_NODE_FAILED:
+            if get_node_state(executor, node) == capi.VINE_GRAPH_STATE_FAILED:
                 source = records.get(capi.vine_graph_executor_get_failure_source(executor, node)) or record
                 reason = _FAILURE_REASONS.get(capi.vine_graph_executor_get_node_failure(executor, node))
                 if reason == "function" and source.kind is Command:

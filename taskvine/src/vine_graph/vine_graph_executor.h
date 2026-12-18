@@ -53,10 +53,10 @@ typedef enum {
 
 /* State of a node, returned by vine_graph_executor_get_node_state. */
 typedef enum {
-	VINE_GRAPH_NODE_WAITING = 0, /* Not submitted, or submitted and not finished. */
-	VINE_GRAPH_NODE_COMPLETED,   /* Its function succeeded, and its outputs exist or can be recomputed. */
-	VINE_GRAPH_NODE_FAILED	     /* It cannot complete, or its outputs cannot be restored. */
-} vine_graph_node_state_t;
+	VINE_GRAPH_STATE_WAITING = 0, /* Not submitted, or submitted and not finished. */
+	VINE_GRAPH_STATE_COMPLETED,   /* Its function succeeded, and its outputs exist or can be recomputed. */
+	VINE_GRAPH_STATE_FAILED	      /* It cannot complete, or its outputs cannot be restored. */
+} vine_graph_state_t;
 
 /* Why a node that is a failure source failed. */
 typedef enum {
@@ -367,7 +367,7 @@ uint64_t vine_graph_executor_next_released(struct vine_graph_executor *e);
 uint64_t vine_graph_executor_next_kept(struct vine_graph_executor *e);
 int vine_graph_executor_unkeep_node(struct vine_graph_executor *e, uint64_t node_id);
 /* Return the state of a node. */
-vine_graph_node_state_t vine_graph_executor_get_node_state(const struct vine_graph_executor *e, uint64_t node_id);
+vine_graph_state_t vine_graph_executor_get_node_state(const struct vine_graph_executor *e, uint64_t node_id);
 /* Return the node whose own failure made this node fail, which is the node itself or one it depends on, or zero
  * when the node did not fail. */
 uint64_t vine_graph_executor_get_failure_source(const struct vine_graph_executor *e, uint64_t node_id);

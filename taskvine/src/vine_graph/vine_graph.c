@@ -100,9 +100,9 @@ static struct vine_graph_mount *vine_graph_mount_file(struct vine_graph *g, stru
 		return NULL;
 	}
 	struct vine_graph_node *parent = NULL;
-	if (node->submitted && !is_output) {
+	if (node->state != VINE_GRAPH_NODE_NEW && !is_output) {
 		parent = vine_graph_get_producer(g, file);
-		if (parent && (!parent->submitted || parent == node)) {
+		if (parent && (parent->state == VINE_GRAPH_NODE_NEW || parent == node)) {
 			debug(D_ERROR, "open node %" PRIu64 " reads an output of node %" PRIu64 ", which is not submitted", node->node_id, parent->node_id);
 			return NULL;
 		}
@@ -129,7 +129,7 @@ struct vine_graph_mount *vine_graph_add_mount(struct vine_graph *g, uint64_t nod
 {
 	struct vine_graph_node *node = vine_graph_get_node(g, node_id);
 	struct vine_file *file = vine_graph_get_file(g, file_id);
-	if (!node || (node->submitted && (!node->open || is_output)) || !file) {
+	if (!node || (node->state != VINE_GRAPH_NODE_NEW && (!node->open || is_output)) || !file) {
 		debug(D_ERROR, "mount of file %" PRIu64 " on node %" PRIu64 " names an unknown file or an unknown or submitted node", file_id, node_id);
 		return NULL;
 	}
@@ -139,7 +139,7 @@ struct vine_graph_mount *vine_graph_add_mount(struct vine_graph *g, uint64_t nod
 int vine_graph_add_owned_input(struct vine_graph *g, uint64_t node_id, struct vine_file *file, const char *task_path)
 {
 	struct vine_graph_node *node = vine_graph_get_node(g, node_id);
-	if (!node || (node->submitted && !node->open) || !file) {
+	if (!node || (node->state != VINE_GRAPH_NODE_NEW && !node->open) || !file) {
 		debug(D_ERROR, "an owned input of node %" PRIu64 " names an unknown or submitted node", node_id);
 		return -1;
 	}
@@ -154,7 +154,7 @@ struct vine_graph_mount *vine_graph_find_output(const struct vine_graph *g, stru
 int vine_graph_set_command(struct vine_graph *g, uint64_t node_id, const char *command)
 {
 	struct vine_graph_node *node = vine_graph_get_node(g, node_id);
-	if (!node || node->submitted || !command) {
+	if (!node || node->state != VINE_GRAPH_NODE_NEW || !command) {
 		return -1;
 	}
 	char *copy = strdup(command);
@@ -192,7 +192,7 @@ static int vine_graph_link_parent(struct vine_graph_node *node, struct vine_grap
 	if (node->depth < parent->depth + 1) {
 		node->depth = parent->depth + 1;
 	}
-	if (!parent->completed || parent->sync_wait) {
+	if (!vine_graph_node_completed(parent) || parent->sync_wait) {
 		node->remaining_parents++;
 	}
 	return 0;
@@ -201,7 +201,7 @@ static int vine_graph_link_parent(struct vine_graph_node *node, struct vine_grap
 int vine_graph_link_node(struct vine_graph *g, uint64_t node_id)
 {
 	struct vine_graph_node *node = vine_graph_get_node(g, node_id);
-	if (!node || node->submitted) {
+	if (!node || node->state != VINE_GRAPH_NODE_NEW) {
 		debug(D_ERROR, "node %" PRIu64 " is unknown or already submitted", node_id);
 		return -1;
 	}
@@ -214,7 +214,7 @@ int vine_graph_link_node(struct vine_graph *g, uint64_t node_id)
 		if (!parent || set_lookup(linked, parent)) {
 			continue;
 		}
-		if (!parent->submitted) {
+		if (parent->state == VINE_GRAPH_NODE_NEW) {
 			debug(D_ERROR, "node %" PRIu64 " reads an output of node %" PRIu64 ", which is not submitted", node_id, parent->node_id);
 			set_delete(linked);
 			vine_graph_array_clear(&node->parents);
@@ -227,7 +227,6 @@ int vine_graph_link_node(struct vine_graph *g, uint64_t node_id)
 		vine_graph_link_parent(node, node->parents.items[i]);
 	}
 	set_delete(linked);
-	node->submitted = 1;
 	return 0;
 }
 
@@ -243,7 +242,7 @@ static void vine_graph_mounts_delete(struct vine_graph_array *mounts)
 
 void vine_graph_node_unref(struct vine_graph_node *node)
 {
-	if (--node->refs == 0 && node->removed) {
+	if (--node->refs == 0 && node->state == VINE_GRAPH_NODE_REMOVED) {
 		free(node);
 	}
 }
@@ -254,7 +253,7 @@ static void vine_graph_node_drop_removed_children(struct vine_graph_node *node)
 {
 	for (int i = 0; i < node->children.count; i++) {
 		struct vine_graph_node *child = node->children.items[i];
-		if (child->removed) {
+		if (child->state == VINE_GRAPH_NODE_REMOVED) {
 			vine_graph_node_unref(child);
 		}
 	}
@@ -285,7 +284,6 @@ void vine_graph_remove_node(struct vine_graph *g, struct vine_graph_node *node)
 	/* Every child was removed before the node, so every entry of its children array points to a removed child. */
 	vine_graph_node_drop_removed_children(node);
 	vine_graph_node_clear(node);
-	node->removed = 1;
 	if (node->refs == 0) {
 		free(node);
 	}
