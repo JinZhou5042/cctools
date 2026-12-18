@@ -36,7 +36,7 @@ import types
 
 import cloudpickle
 
-from .task import Command, Expand, _Packed, _Symbol, _references
+from .task import Command, _Packed, _Symbol, _references
 from . import library
 
 # What the key covers besides the task: the format of the key, and the Python and cloudpickle that serialize it.
@@ -348,7 +348,7 @@ class Digests(Keys):
         except (NotCacheable, OSError) as error:
             self.notice(task, "run again in a later run", error)
             return None
-        return hashlib.sha256(repr((key, type(task).__name__, tuple(task._chains or ()))).encode()).hexdigest()
+        return hashlib.sha256(repr((key, type(task).__name__)).encode()).hexdigest()
 
     def value_key(self, value, read):
         staged = None if isinstance(value, (_Symbol, _Packed)) else self._staged(value)
@@ -365,8 +365,7 @@ class Digests(Keys):
         return staged.digest
 
     def file_key(self, task, path, name):
-        # A builder reads its files in this process, so C does not see them.
-        return super().file_key(task, path, name) if isinstance(task, Expand) else (path, name)
+        return (path, name)
 
     def url_key(self, url, name):
         return _Read("url", None, (url, name))

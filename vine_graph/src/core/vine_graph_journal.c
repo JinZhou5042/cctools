@@ -9,7 +9,6 @@ See the file COPYING for details.
 #include "debug.h"
 #include "full_io.h"
 #include "hash_table.h"
-#include "md5.h"
 #include "stringtools.h"
 #include "xxmalloc.h"
 
@@ -17,7 +16,6 @@ See the file COPYING for details.
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
-#include <limits.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
@@ -262,59 +260,4 @@ char *vine_graph_journal_take(struct vine_graph_journal *j, const char *name, in
 int vine_graph_journal_size(struct vine_graph_journal *j)
 {
 	return hash_table_size(j->keys);
-}
-
-static int compare_names(const struct dirent **a, const struct dirent **b)
-{
-	return strcmp((*a)->d_name, (*b)->d_name);
-}
-
-/* Add what changes with a file to a digest: its size and time of change, where it links to, and the files of a
- * directory. A link to a directory is not followed, since it may lead back. */
-
-static void stamp_tree(md5_context_t *context, const char *path, const char *name, int top)
-{
-	struct stat info;
-	char link[PATH_MAX];
-	if (lstat(path, &info) != 0) {
-		return;
-	}
-	int linked = S_ISLNK(info.st_mode);
-	if (linked && !top) {
-		ssize_t length = readlink(path, link, sizeof(link));
-		md5_update(context, link, length > 0 ? length : 0);
-	}
-	if (linked && stat(path, &info) != 0) {
-		return;
-	}
-	int directory = S_ISDIR(info.st_mode);
-	char *text = string_format("%s %" PRId64 " %" PRId64 ".%09ld", directory ? "directory" : "file", directory ? 0 : (int64_t)info.st_size, directory ? 0 : (int64_t)info.st_mtim.tv_sec, directory ? 0 : info.st_mtim.tv_nsec);
-	md5_update(context, name, strlen(name) + 1);
-	md5_update(context, text, strlen(text) + 1);
-	free(text);
-	if (!directory || (linked && !top)) {
-		return;
-	}
-	struct dirent **entries = NULL;
-	int count = scandir(path, &entries, NULL, compare_names);
-	for (int i = 0; i < count; i++) {
-		if (strcmp(entries[i]->d_name, ".") && strcmp(entries[i]->d_name, "..")) {
-			char *entry = string_format("%s/%s", path, entries[i]->d_name);
-			stamp_tree(context, entry, entries[i]->d_name, 0);
-			free(entry);
-		}
-		free(entries[i]);
-	}
-	free(entries);
-	md5_update(context, "", 1);
-}
-
-char *vine_graph_journal_stamp(const char *path)
-{
-	unsigned char digest[MD5_DIGEST_LENGTH];
-	md5_context_t context;
-	md5_init(&context);
-	stamp_tree(&context, path, path, 1);
-	md5_final(digest, &context);
-	return xxstrdup(md5_to_string(digest));
 }

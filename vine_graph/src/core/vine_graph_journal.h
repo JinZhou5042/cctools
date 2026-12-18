@@ -40,9 +40,6 @@ void vine_graph_journal_add(struct vine_graph_journal *j, const char *key);
 /* Return true if an earlier run added the key. */
 int vine_graph_journal_contains(struct vine_graph_journal *j, const char *key);
 
-/* Return an owned text that changes when a local file changes, or any file of a directory. */
-char *vine_graph_journal_stamp(const char *path);
-
 /* Return how many nodes earlier runs added. */
 int vine_graph_journal_size(struct vine_graph_journal *j);
 

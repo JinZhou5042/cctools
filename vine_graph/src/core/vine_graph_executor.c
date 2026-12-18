@@ -25,7 +25,6 @@ See the file COPYING for details.
 
 #include "debug.h"
 #include "macros.h"
-#include "md5.h"
 #include "mkdir_recursive.h"
 #include "path_disk_size_info.h"
 #include "stringtools.h"
@@ -330,7 +329,6 @@ static char *vine_graph_executor_open_journal(struct vine_graph_executor *e, con
 	if (!e->journal) {
 		return problem;
 	}
-	e->saved = itable_create(0);
 	e->equal = itable_create(0);
 	int done = vine_graph_journal_size(e->journal);
 	if (done > 0) {
@@ -481,8 +479,6 @@ static void vine_graph_executor_clear(struct vine_graph_executor *e)
 	if (e->journal) {
 		vine_graph_journal_close(e->journal);
 		e->journal = NULL;
-		itable_clear(e->saved, free);
-		itable_delete(e->saved);
 		itable_delete(e->equal);
 	}
 	uint64_t file_id;
@@ -727,31 +723,12 @@ const char *vine_graph_check_setting(const char *name, const char *value)
 /* Files of the frontend, and what a node requests */
 /*************************************************************/
 
-/* Return the owned text that tells a later run whether a file is the same one: the address of a URL, the path of a
- * local file with what changes when it does, and nothing for a file of this run, which the digest of a node covers. */
-static char *vine_graph_stamp_source(const struct vine_graph_source *source)
-{
-	if (source->url) {
-		return xxstrdup(source->path);
-	}
-	if (source->own) {
-		return xxstrdup("");
-	}
-	char *changes = vine_graph_journal_stamp(source->path);
-	char *stamp = string_format("%s %s", source->path, changes);
-	free(changes);
-	return stamp;
-}
-
 /* Declare the file of a source, for the first node that reads it. Return zero, or -1 when the Manager does not take
  * it. */
 static int vine_graph_executor_declare_source(struct vine_graph_executor *e, struct vine_graph_source *source)
 {
 	if (source->file) {
 		return 0;
-	}
-	if (e->journal && !source->stamp) {
-		source->stamp = vine_graph_stamp_source(source);
 	}
 	if (source->url) {
 		/* TaskVine finds the X509 proxy of an XRootD input itself (X509_USER_PROXY). */
@@ -1251,7 +1228,7 @@ static char *vine_graph_executor_mount_inputs(struct vine_graph_executor *e, str
 				continue;
 			}
 			file = source->file;
-		} else if (e->manager) {
+		} else if (e->manager && input->data) {
 			/* Below the worker cache level a buffer gets a random cache name, not a hash of its content, so nodes with
 			 * equal data never share a file whose undeclaration or removal at the end of one task would affect
 			 * another. */
@@ -1295,100 +1272,15 @@ static int vine_graph_executor_adopt_outputs(struct vine_graph_executor *e, stru
 	return 1;
 }
 
-struct vine_graph_saved *vine_graph_executor_get_saved(struct vine_graph_executor *e, const struct vine_graph_node *node)
-{
-	return e->journal ? itable_lookup(e->saved, node->node_id) : NULL;
-}
-
-static void vine_graph_hash_string(md5_context_t *context, const char *string)
-{
-	md5_update(context, string, strlen(string) + 1);
-}
-
-static void vine_graph_hash_number(md5_context_t *context, int number)
-{
-	char text[16];
-	snprintf(text, sizeof(text), "%d", number);
-	vine_graph_hash_string(context, text);
-}
-
-static void vine_graph_end_hash(md5_context_t *context, char key[VINE_GRAPH_KEY_LENGTH + 1])
-{
-	unsigned char digest[MD5_DIGEST_LENGTH];
-	md5_final(digest, context);
-	memcpy(key, md5_to_string(digest), VINE_GRAPH_KEY_LENGTH + 1);
-}
-
-/* Give a node the key by which a later run knows it, from what its submission says and the inputs from first on, which
- * it mounted. It has none when the submission has no digest or it reads a node without a key. A node of a step counts
- * with the key of the client node, and equal nodes are told apart by a number, in the order they were submitted. A
- * second submission makes a new key from the one that the node had. */
-static void vine_graph_executor_make_key(struct vine_graph_executor *e, struct vine_graph_node *node, const struct vine_graph_task *t, int first, int again)
-{
-	if (!e->journal) {
-		return;
-	}
-	struct vine_graph_saved *saved = vine_graph_executor_get_saved(e, node);
-	int known = t->digest && (saved || !again);
-	struct vine_graph_node *step = t->step && !again ? vine_graph_executor_get_node(e, t->step) : NULL;
-	const struct vine_graph_saved *before = step ? vine_graph_executor_get_saved(e, step) : saved;
-	md5_context_t context;
-	md5_init(&context);
-	vine_graph_hash_string(&context, known ? t->digest : "");
-	vine_graph_hash_string(&context, before ? before->key : "");
-	vine_graph_hash_number(&context, node->outputs.count);
-	for (int i = 0; i < node->outputs.count; i++) {
-		const struct vine_graph_mount *mount = node->outputs.items[i];
-		vine_graph_hash_string(&context, mount->task_path);
-	}
-	for (int i = first; known && i < node->inputs.count; i++) {
-		const struct vine_graph_mount *mount = node->inputs.items[i];
-		if (mount->node) {
-			const struct vine_graph_saved *parent = vine_graph_executor_get_saved(e, mount->node);
-			known = parent != NULL;
-			vine_graph_hash_string(&context, parent ? parent->key : "");
-			vine_graph_hash_number(&context, mount->after ? -1 : vine_graph_find_output(e->graph, mount->file)->index);
-		} else if (mount->source) {
-			vine_graph_hash_string(&context, mount->source->stamp);
-		}
-	}
-	if (!known) {
-		free(itable_remove(e->saved, node->node_id));
-		node->keyed = 0;
-		node->read_again = 0;
-		return;
-	}
-	if (!saved) {
-		saved = xxcalloc(1, sizeof(*saved));
-		itable_insert(e->saved, node->node_id, saved);
-		node->keyed = 1;
-	}
-	vine_graph_end_hash(&context, saved->key);
-	if (!again) {
-		char start[17];
-		snprintf(start, sizeof(start), "%.16s", saved->key);
-		uint64_t id = strtoull(start, NULL, 16);
-		uintptr_t count = (uintptr_t)itable_remove(e->equal, id);
-		itable_insert(e->equal, id, (void *)(count + 1));
-		if (count > 0) {
-			md5_init(&context);
-			vine_graph_hash_string(&context, saved->key);
-			vine_graph_hash_number(&context, (int)count);
-			vine_graph_end_hash(&context, saved->key);
-		}
-	}
-}
-
 /* Complete a node that an earlier run completed, and return zero if none did. The vault takes the outputs that the run
  * left, which are kept until the program lets go of the node, since their readers may still be submitted. A node that
  * lacks one counts as released, so it runs again only if something reads it. */
 static int vine_graph_executor_inherit(struct vine_graph_executor *e, struct vine_graph_node *node)
 {
-	struct vine_graph_saved *saved = vine_graph_executor_get_saved(e, node);
-	if (!saved || !vine_graph_journal_contains(e->journal, saved->key)) {
+	if (!node->keyed || !vine_graph_journal_contains(e->journal, node->keys->run)) {
 		return 0;
 	}
-	saved->logged = 1;
+	node->keys->logged = 1;
 	int found = 1;
 	for (int i = 0; i < node->outputs.count; i++) {
 		struct vine_graph_mount *mount = node->outputs.items[i];
@@ -1449,7 +1341,6 @@ static void vine_graph_executor_link_submission(struct vine_graph_executor *e, s
 	int again = node->state != VINE_GRAPH_NODE_NEW;
 	char *error = NULL;
 	int adopted = 0;
-	int first = node->inputs.count;
 	if (!again) {
 		int profile = vine_graph_executor_intern_profile(e, &t->profile);
 		if (profile < 0) {
@@ -1486,9 +1377,8 @@ static void vine_graph_executor_link_submission(struct vine_graph_executor *e, s
 	if (vine_graph_link_node(node) != 0 && !error) {
 		error = xxstrdup("it reads an output of a node that was not submitted before it");
 	}
-	if (!error) {
-		vine_graph_executor_make_key(e, node, t, first, again);
-	}
+	node->keyed = !error && node->keys && node->keys->run[0];
+	node->read_again &= node->keyed;
 	if (!again) {
 		adopted = !error && t->adopt && !node->open && e->manager && vine_graph_executor_adopt_outputs(e, node, t);
 		vine_graph_executor_set_state(e, node, VINE_GRAPH_NODE_WAITING);
@@ -1496,7 +1386,7 @@ static void vine_graph_executor_link_submission(struct vine_graph_executor *e, s
 		node->open = (t->flags & VINE_GRAPH_TASK_CLIENT) != 0;
 		node->stepped = 0;
 	}
-	if (node->open || !vine_graph_executor_get_saved(e, node)) {
+	if (node->open || !node->keyed) {
 		/* A later run does the step again, and runs the node again. */
 		vine_graph_output_parents_read_again(&e->outputs, node);
 	}
@@ -1714,9 +1604,6 @@ static void vine_graph_executor_remove_node(struct vine_graph_executor *e, struc
 	if (attempts) {
 		free(attempts->history);
 		free(attempts);
-	}
-	if (e->journal) {
-		free(itable_remove(e->saved, node->node_id));
 	}
 	for (int i = 0; i < node->parents.count; i++) {
 		struct vine_graph_node *parent = node->parents.items[i];

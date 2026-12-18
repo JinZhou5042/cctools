@@ -9,8 +9,8 @@ See the file COPYING for details.
 
 /* What the parts of the executor share, which nothing else includes. The executor is one object in three files:
  * vine_graph_executor.c runs the graph, vine_graph_frontend.c stands between it and the threads of the frontend, and
- * vine_graph_recovery.c keeps its results, as vine_graph_output.h decides. The comment of each function is at its
- * definition, with who may call it. */
+ * vine_graph_recovery.c keeps its results, as vine_graph_output.h decides. vine_graph_key.c says by what others know a
+ * node. The comment of each function is at its definition, with who may call it. */
 
 #include <pthread.h>
 #include <stdint.h>
@@ -131,10 +131,11 @@ struct vine_graph_call {
 	struct vine_graph_source **sources; // for each input of the task the file that its path names, or NULL
 };
 
-/* What the executor knows of a node with a key while it keeps a journal. */
-struct vine_graph_saved {
-	char key[VINE_GRAPH_KEY_LENGTH + 1];
-	unsigned logged : 1; // the journal has the key
+/* By what others know a node. A second submission changes the key of an open client node, which the run thread does not
+ * use meanwhile. */
+struct vine_graph_keys {
+	char run[VINE_GRAPH_KEY_LENGTH + 1]; // the same in every run of the program, for the journal, or empty
+	char logged;			     // the journal has that key, which only the run thread uses
 };
 
 /* One run of a graph on a Manager, or without one. The run thread, which calls vine_graph_executor_run(), owns
@@ -164,6 +165,7 @@ struct vine_graph_executor {
 	struct vine_graph_source *unneeded;	 // sources that left the tables, which the run thread undeclares
 	int library_taken;			 // the frontend gave a library already
 	int ended_well;				 // vine_graph_executor_finish() was called
+	struct itable *equal;			 // with a journal, the start of a key before it got a number -> how many nodes had it
 
 	/* Of the run thread. */
 	struct vine_graph_call *taken; // calls taken from the queue and not handled yet
@@ -235,10 +237,8 @@ struct vine_graph_executor {
 
 	struct itable *attempts; // node id -> owned vine_graph_attempts of a node whose own failures were retried
 
-	/* For a run that a later one may go on with (see vine_graph_executor_make_key()). */
+	/* For a run that a later one may go on with. */
 	struct vine_graph_journal *journal; // NULL without resume_path
-	struct itable *saved;		    // node id -> owned vine_graph_saved of a node with a key
-	struct itable *equal;		    // the start of a key before it got a number -> how many nodes had it
 	int node_failed;		    // a node failed by itself that was not cancelled
 
 	int tasks_cancelled; // the tasks of a run that failed as a whole were cancelled
@@ -256,13 +256,14 @@ const char *vine_graph_node_name(const struct vine_graph_node *node);
 void vine_graph_executor_set_state(struct vine_graph_executor *e, struct vine_graph_node *node, vine_graph_node_state_t state);
 void vine_graph_executor_submit_task(struct vine_graph_executor *e, struct vine_graph_node *node);
 void vine_graph_executor_submit_children(struct vine_graph_executor *e, struct vine_graph_node *node);
-struct vine_graph_saved *vine_graph_executor_get_saved(struct vine_graph_executor *e, const struct vine_graph_node *node);
 const char *vine_graph_check_setting(const char *name, const char *value);
 
 /* vine_graph_frontend.c */
 
 void vine_graph_pipes_delete(struct vine_graph_pipe *p);
 void vine_graph_waiter_finish(struct vine_graph_waiter *w);
+int vine_graph_input_is_file(const struct vine_graph_input *input);
+int vine_graph_executor_owns(const struct vine_graph_executor *e, const char *path);
 int vine_graph_executor_settle(struct vine_graph_executor *e, struct vine_graph_node *node, vine_graph_state_t shown);
 struct vine_graph_own_failure *vine_graph_describe_failure(vine_graph_failure_t kind, const char *text);
 void vine_graph_own_failure_delete(struct vine_graph_own_failure *own);
@@ -287,6 +288,12 @@ static inline const char *vine_graph_given(const char *string)
 {
 	return string && *string ? string : NULL;
 }
+
+/* vine_graph_key.c */
+
+char **vine_graph_executor_stamp_inputs(struct vine_graph_executor *e, const struct vine_graph_task *t);
+void vine_graph_stamps_delete(char **stamps, int count);
+void vine_graph_executor_make_keys(struct vine_graph_executor *e, struct vine_graph_node *node, const struct vine_graph_task *t, char **stamps, int again);
 
 /* vine_graph_recovery.c */
 

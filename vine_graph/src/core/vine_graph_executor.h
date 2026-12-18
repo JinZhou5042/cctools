@@ -111,7 +111,8 @@
  * long as the node runs the same, and different otherwise. It covers the command, or the code of the function and its
  * arguments, every input that is given as bytes, every file in vine_graph_executor_get_directory(), and for a client
  * node all that its step reads besides its inputs. It says where each input is used, as in "the second argument is the
- * third input", but not what the input holds, since the executor takes care of that. A local file counts as the same
+ * third input", and which part of it, but not what the input holds, since the executor takes care of that. A file that
+ * no task reads but that decides what a client node does is an input without a task path. A local file counts as the same
  * while its path, size, and time of change are, a directory while those of its files are, and a URL while its address
  * is. The name and the profile of a node do not count. Equal nodes, such as ten simulations without a seed, are told
  * apart by the order in which they are submitted, so a frontend submits in the same order in every run as far as it
@@ -214,7 +215,8 @@ struct vine_graph_input {
 	const char *data;      /* bytes that go to the Worker with the task, or NULL */
 	size_t length;	       /* how many */
 	const char *path;      /* a file or URL, or beside a node or data only what vine_graph_name_files() names it after */
-	const char *task_path; /* the name in the sandbox, or NULL to only wait until the node completed */
+	const char *task_path; /* the name in the sandbox, or NULL to only wait until the node completed, or for a file that the
+				* digest counts on and no task reads */
 };
 
 /* Flags of a task. */
@@ -233,6 +235,8 @@ struct vine_graph_task {
 	size_t print_limit;		   /* bytes to which the first output of a command is cut, or 0 for all */
 	int output_count;		   /* files or directories that it writes */
 	const char *const *outputs;	   /* their names in the sandbox */
+	int parts;			   /* how many outputs after the first one only repeat parts of it for tasks that need no
+					    * more, each under a name that says which part */
 	int input_count;		   /* what it reads */
 	const struct vine_graph_input *inputs;
 	const char *const *adopt; /* for each output a local file that is the output already, so nothing runs, or NULL;

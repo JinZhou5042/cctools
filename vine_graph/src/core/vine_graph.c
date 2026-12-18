@@ -198,6 +198,7 @@ static void vine_graph_node_delete(struct vine_graph_node *node)
 		free(node->own);
 	}
 	free(node->name);
+	free(node->keys);
 	free(node);
 }
 

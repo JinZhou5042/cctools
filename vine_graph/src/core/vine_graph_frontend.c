@@ -114,7 +114,7 @@ static char *vine_graph_pack_string(char **space, const char *string)
 }
 
 /* Return whether an input is a file or URL of the frontend. */
-static int vine_graph_input_is_file(const struct vine_graph_input *input)
+int vine_graph_input_is_file(const struct vine_graph_input *input)
 {
 	return !input->node && !input->data && vine_graph_given(input->path);
 }
@@ -124,30 +124,40 @@ static int vine_graph_path_is_relative(const char *path)
 	return path[0] != '/' && !vine_graph_path_is_url(path);
 }
 
+/* Return non-zero for a file in the directory of the run. */
+int vine_graph_executor_owns(const struct vine_graph_executor *e, const char *path)
+{
+	size_t length = e->work_directory ? strlen(e->work_directory) : 0;
+	return length > 0 && !strncmp(path, e->work_directory, length) && path[length] == '/';
+}
+
 /* Return the file with an absolute path or URL, which is added when it is new. Called with the lock held. */
 static struct vine_graph_source *vine_graph_executor_get_source(struct vine_graph_executor *e, const char *path)
 {
 	struct vine_graph_source *source = hash_table_lookup(e->sources, path);
 	if (!source) {
-		size_t length = e->work_directory ? strlen(e->work_directory) : 0;
 		source = xxcalloc(1, sizeof(*source));
 		source->id = ++e->last_source_id;
 		source->path = xxstrdup(path);
 		source->url = vine_graph_path_is_url(path);
-		source->own = length > 0 && !strncmp(path, e->work_directory, length) && path[length] == '/';
+		source->own = vine_graph_executor_owns(e, path);
 		hash_table_insert(e->sources, path, source);
 	}
 	return source;
 }
 
-/* Add the files that the task of a call reads, and count it as their reader. Called with the lock held. */
-static void vine_graph_executor_hold_sources(struct vine_graph_executor *e, struct vine_graph_call *call)
+/* Add the files that the task of a call reads, with their stamps if there are any, and count it as their reader. Called
+ * with the lock held. */
+static void vine_graph_executor_hold_sources(struct vine_graph_executor *e, struct vine_graph_call *call, char **stamps)
 {
 	for (int i = 0; i < call->task.input_count; i++) {
-		if (vine_graph_input_is_file(&call->task.inputs[i])) {
-			call->sources[i] = vine_graph_executor_get_source(e, call->task.inputs[i].path);
-			call->sources[i]->readers++;
-			call->sources[i]->held = 1;
+		if (vine_graph_input_is_file(&call->task.inputs[i]) && call->task.inputs[i].task_path) {
+			struct vine_graph_source *source = call->sources[i] = vine_graph_executor_get_source(e, call->task.inputs[i].path);
+			source->readers++;
+			source->held = 1;
+			if (stamps && stamps[i] && !source->stamp) {
+				source->stamp = xxstrdup(stamps[i]);
+			}
 		}
 	}
 }
@@ -520,6 +530,7 @@ static void vine_graph_executor_accept(struct vine_graph_executor *e, struct vin
 {
 	node->submitted = 1;
 	node->output_count = t->output_count;
+	node->parts = t->parts;
 	node->hidden = (t->flags & VINE_GRAPH_TASK_HIDDEN) != 0;
 	node->shown = VINE_GRAPH_STATE_RUNNING;
 	node->closing = (t->flags & VINE_GRAPH_TASK_CLIENT) != 0;
@@ -543,16 +554,30 @@ static void vine_graph_executor_accept(struct vine_graph_executor *e, struct vin
 	}
 }
 
+/* Return non-zero when a submission makes keys. */
+static int vine_graph_executor_needs_keys(struct vine_graph_executor *e)
+{
+	if (!vine_graph_executor_enter(e)) {
+		return 0;
+	}
+	int needed = e->journal != NULL;
+	vine_graph_executor_unlock(e);
+	return needed;
+}
+
 int vine_graph_executor_submit(struct vine_graph_executor *e, uint64_t node_id, const struct vine_graph_task *t)
 {
-	if (!t || t->input_count < 0 || t->output_count < 0) {
+	if (!t || t->input_count < 0 || t->output_count < 0 || t->parts < 0 || (t->parts && t->parts >= t->output_count)) {
 		return -1;
 	}
 	struct vine_graph_call *call = vine_graph_pack_task(t, NULL);
 	const char *error = vine_graph_given(t->error);
 	char *name = vine_graph_given(t->name) ? strdup(t->name) : NULL;
 	struct vine_graph_own_failure *own = error ? vine_graph_describe_failure(VINE_GRAPH_FAILURE_SUBMIT, error) : NULL;
+	/* The files are looked at before the lock is taken. */
+	char **stamps = call && call->task.digest && vine_graph_executor_needs_keys(e) ? vine_graph_executor_stamp_inputs(e, &call->task) : NULL;
 	if (!call || (call->task.name && !name) || (error && !own) || !vine_graph_executor_enter(e)) {
+		vine_graph_stamps_delete(stamps, t->input_count);
 		vine_graph_own_failure_delete(own);
 		free(name);
 		free(call);
@@ -565,8 +590,9 @@ int vine_graph_executor_submit(struct vine_graph_executor *e, uint64_t node_id, 
 	int known = node && node->submitted && !node->closing;
 	int result = known ? 0 : vine_graph_executor_check_submission(e, node, &call->task);
 	if (!known && result == 0) {
-		vine_graph_executor_hold_sources(e, call);
-		if (!node->submitted) {
+		vine_graph_executor_hold_sources(e, call, stamps);
+		int again = node->submitted;
+		if (!again) {
 			node->name = name;
 			node->own = own;
 			name = NULL;
@@ -575,10 +601,14 @@ int vine_graph_executor_submit(struct vine_graph_executor *e, uint64_t node_id, 
 		} else {
 			node->closing = (t->flags & VINE_GRAPH_TASK_CLIENT) != 0;
 		}
+		if (e->journal) {
+			vine_graph_executor_make_keys(e, node, &call->task, stamps, again);
+		}
 		vine_graph_executor_append(e, call);
 		call = NULL;
 	}
 	vine_graph_executor_unlock(e);
+	vine_graph_stamps_delete(stamps, t->input_count);
 	vine_graph_own_failure_delete(own);
 	free(name);
 	free(call);
@@ -1061,7 +1091,7 @@ int vine_graph_executor_set_library(struct vine_graph_executor *e, const char *f
 	}
 	if (known) {
 		e->library_taken = 1;
-		vine_graph_executor_hold_sources(e, call);
+		vine_graph_executor_hold_sources(e, call, NULL);
 		call->type = VINE_GRAPH_CALL_LIBRARY;
 		vine_graph_executor_append(e, call);
 		call = NULL;

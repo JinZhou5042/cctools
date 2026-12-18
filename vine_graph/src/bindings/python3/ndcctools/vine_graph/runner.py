@@ -451,11 +451,13 @@ class _Runner:
             self._expect(task._node, task)
         self._submit_node(task._node, (_label(task), command, self._profile(task._settings), flags,
                                        self._outputs(task), inputs, adopt, error,
-                                       self._digest(task) if error is None else None, step, COMMAND_RESULT_LIMIT))
+                                       self._digest(task) if error is None else None, step, COMMAND_RESULT_LIMIT,
+                                       len(task._chains or ())))
         task._flags |= _LIVE
 
     def _submit_node(self, node, specification):
-        if _capi.vine_graph_executor_submit(self._executor, node, specification) != 0:
+        submit = _capi.vine_graph_executor_submit_files if self._digests else _capi.vine_graph_executor_submit
+        if submit(self._executor, node, specification) != 0:
             self.check_open()
             raise RuntimeError("could not submit a task")
 

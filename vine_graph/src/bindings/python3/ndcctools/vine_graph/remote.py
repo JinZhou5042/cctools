@@ -7,6 +7,7 @@ runs Python tasks on Workers. What is left to do here is to turn tasks into comm
 serialized objects that several tasks pass, and to run builders of Expands and write entries of the store."""
 
 import collections
+import hashlib
 import itertools
 import os
 import sys
@@ -176,7 +177,8 @@ class _Remote(_Runner):
             entry = (reader._selections or {}).get(task.key)
             if entry is not None and entry[0] is not None and entry[0] not in chains:
                 number = len(chains) + 1
-                chains[entry[0]] = (number, entry[1], f"vine-graph-selection-output-{number}")
+                name = hashlib.sha256(repr(entry[0]).encode()).hexdigest()[:32]
+                chains[entry[0]] = (number, entry[1], f"vine-graph-selection-output-{name}")
         return chains or None
 
     def _plan(self, task, readers):
@@ -185,7 +187,9 @@ class _Remote(_Runner):
             # Its builder runs here once C brought what it reads, and finds local files where they are.
             reads = [(parent._node, 0) for parent in task._results]
             reads.extend((file.task._node, file.output) for wire, file in task._reads.items() if wire[0] == "output")
-            return None, capi.VINE_GRAPH_TASK_CLIENT, _step_inputs(reads), None, None
+            inputs = _step_inputs(reads)
+            inputs.extend((0, 0, wire[1], None, None) for wire in task._reads if wire[0] == "input")
+            return None, capi.VINE_GRAPH_TASK_CLIENT, inputs, None, None
         names = self._file_names(task)
         inputs = [(file.task._node, file.output, None, None, names[wire]) if wire[0] == "output" else
                   (0, 0, wire[1], None, names[wire]) for wire, file in task._reads.items()]

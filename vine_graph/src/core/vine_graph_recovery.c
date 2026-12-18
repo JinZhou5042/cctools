@@ -62,17 +62,15 @@ static void vine_graph_executor_sync_release(struct vine_graph_executor *e, stru
 char *vine_graph_executor_saved_name(struct vine_graph_executor *e, struct vine_file *file)
 {
 	const struct vine_graph_mount *mount = e->journal ? vine_graph_find_output(e->graph, file) : NULL;
-	const struct vine_graph_saved *saved = mount ? vine_graph_executor_get_saved(e, mount->node) : NULL;
-	return saved ? string_format("%s.%d", saved->key, mount->index) : NULL;
+	return mount && mount->node->keyed ? string_format("%s.%d", mount->node->keys->run, mount->index) : NULL;
 }
 
 /* Tell the journal that a node is done for a later run too. */
 static void vine_graph_executor_log_node(struct vine_graph_executor *e, const struct vine_graph_node *node)
 {
-	struct vine_graph_saved *saved = vine_graph_executor_get_saved(e, node);
-	if (saved && !saved->logged) {
-		saved->logged = 1;
-		vine_graph_journal_add(e->journal, saved->key);
+	if (node->keyed && !node->keys->logged) {
+		node->keys->logged = 1;
+		vine_graph_journal_add(e->journal, node->keys->run);
 	}
 }
 

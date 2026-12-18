@@ -98,10 +98,12 @@ struct vine_graph_node {
 	char hidden;			    // not one of the tasks of the program, so progress does not count it
 	char shown;			    // what the frontend sees, a vine_graph_state_t, which never changes again once the node ended
 	int output_count;		    // outputs that the submission named
+	int parts;			    // how many of them after the first one are only parts of it
 	char *name;			    // owned name for messages, or NULL
 	uint64_t failure_source_id;	    // the node whose own failure made this one fail, or 0
 	struct vine_graph_own_failure *own; // why the node failed or cannot send an output, set only on a failure source
 	struct vine_graph_waiter *waiters;  // watches that wait for the node to end
+	struct vine_graph_keys *keys;	    // owned keys by which others know the node, or NULL; the run thread reads them freely
 
 	/* Of the run thread. */
 	struct vine_task *task; // latest attempt until the Manager returns it, then NULL
@@ -136,13 +138,12 @@ struct vine_graph_node {
 	int settled_children;	    // the release rule's check: every child before this index was settled when checked
 	int readers;		    // submitted children that have not finished, before which large checkpoints wait
 	int exit_code;		    // exit status of the last attempt of its command, or 0
+	int refs;		    // entries that point to the node in its parents' children arrays and in the executor's lists
 	uint64_t execution_time_us; // latest successful execution time on a Worker
 
 	struct vine_graph_request *requests; // reads that wait for an output of the node
 	int missing_inputs;		     // inputs of a ready client node that did not reach the Manager yet
-
-	int live_children; // children not removed yet
-	int refs;	   // entries that point to the node in its parents' children arrays and in the executor's lists
+	int live_children;		     // children not removed yet
 };
 
 /* Nodes, and the producer of each output file. */
