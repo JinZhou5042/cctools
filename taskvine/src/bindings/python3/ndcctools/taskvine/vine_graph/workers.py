@@ -7,8 +7,8 @@ runs Python tasks on Workers. What is left to do here is to turn tasks into comm
 serialized objects that several tasks pass, and to run builders of Expands and write entries of the store."""
 
 import collections
+import itertools
 import os
-import shutil
 import sys
 import time
 import types
@@ -18,7 +18,7 @@ import cloudpickle
 from . import install, library, store as _store_module
 from .graph import (
     _LEAF_TYPE_SET, Command, Expand, File, Function, Shared, TaskError, URL, _COMPLETED, _EachRef, _FileRef, _READ,
-    _RUNNING, _Ref, _Executable, _kind, _label, _link_or_copy, _place, _plain,
+    _RUNNING, _Ref, _Executable, _kind, _label, _plain,
 )
 from .runner import (
     EDATA_CACHE, _capi, _check_task, _load_result, _Lock, _NO_CONTEXT, _open_lock, _open_runners,
@@ -120,6 +120,7 @@ class _Workers(_Runner):
                  run_info_path="vine-run-info", run_info_template=None, store=None):
         super().__init__(output_dir, shared, store)
         self.name = name  # the name of the Manager in the catalog, or None
+        self._numbers = itertools.count(1)  # of staged objects, which names them in sandboxes
         self._claimed = False  # it is the one runner on Workers of the process, until it is closed
         self._work_dir = None  # what the runner writes for itself, which goes with the run
         params = dict(params or {})
@@ -338,7 +339,7 @@ class _Workers(_Runner):
         if task._reads:
             parents = _references(task)
             identities = {library.file_identity(ref): ref for ref in task._reads}
-            sandbox_names = self._file_task_paths(task, identities)
+            sandbox_names = self._file_names(task, identities)
             for identity, ref in identities.items():
                 files[identity] = path = sandbox_names[identity]
                 source = parents[ref.key] if type(ref) is _FileRef else None
@@ -451,9 +452,7 @@ class _Workers(_Runner):
             staged = self._find_staged(value, held, gone)
         gone.clear()
         if staged is None:
-            with self._lock:
-                self._last_number += 1
-                name = f"vine-graph-edata-{self._last_number}"
+            name = f"vine-graph-edata-{next(self._numbers)}"
             target = _Serialized(os.path.join(self._work_dir, name), INLINE_LIMIT)
             try:
                 self._pickler.dump(value, target)
@@ -552,7 +551,7 @@ class _Workers(_Runner):
             if not isinstance(fetched, bytes):
                 return fetched
             path = os.path.join(self._work_dir, f"expand-{source._node}-{os.path.basename(identity[2])}")
-            _place(fetched, path)
+            self.save(fetched, path)
             return path
 
         self._expand(step, load_task_result, file_path, _NO_CONTEXT)
@@ -601,26 +600,10 @@ class _Workers(_Runner):
             return None
         if status == capi.VINE_GRAPH_READ_FAILED:
             raise task._executor._lost_error(task)
-        what = "result" if output == 0 else f"output file {task.outputs[output - len(task._outputs)]!r}"
+        what = "result" if output == 0 else f"output file {task.outputs[output - 1]!r}"
         raise TaskError(f"task {_label(task)} completed, but its Worker cannot send its {what}, which is or holds a "
                         f"file that the Worker cannot read, a dangling link, or a FIFO, socket, or device", task, task,
                         "result")
-
-    def keep_file(self, task, name, fetched):
-        """Return a local path that stays after close of a file that a task wrote, linked or copied out of the vault."""
-        # The node tells the file apart from those of the other tasks that the Executor runs.
-        local = os.path.join(self._output_directory(),
-                             self._file_task_path(("fetched", task._node, name), os.path.basename(name)))
-        if not os.path.lexists(local):
-            if isinstance(fetched, bytes):
-                _place(fetched, local)
-            elif os.path.isdir(fetched):
-                shutil.copytree(fetched, local, symlinks=True, copy_function=_link_or_copy)
-            else:
-                _link_or_copy(fetched, local)
-        local = os.path.abspath(local)
-        self._keep_paths.add(local)
-        return local
 
     # The run.
 

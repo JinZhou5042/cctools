@@ -21,7 +21,7 @@ import cloudpickle
 
 from . import graph as _graph_module, library, store as _store_module
 from .graph import Command, Expand, _COMPLETED, _RUNNING, _kind, _label
-from .runner import _Lock, _Pickler, _Runner, _Watch, _check_task, _references, capi
+from .runner import _Lock, _WORK, _Pickler, _Runner, _Watch, _check_task, _references, capi
 
 # Held while a local runner executes a task, so the local tasks of every Executor run one at a time. A local task
 # changes the working directory of its thread, which has a working directory of its own (_own_working_directory()).
@@ -113,7 +113,7 @@ class _Local(_Runner):
             self._look_up(task)
         # The names of its files are checked as a runner on Workers checks them.
         if task._reads:
-            self._file_task_paths(task, {library.file_identity(ref): None for ref in task._reads})
+            self._file_names(task, {library.file_identity(ref): None for ref in task._reads})
         return None, capi.VINE_GRAPH_TASK_CLIENT, self._after(task._parents), None, None
 
     def _after(self, tasks):
@@ -127,11 +127,11 @@ class _Local(_Runner):
     # Steps.
 
     def _between_steps(self):
-        """Remove what the tasks wrote whose Tasks were collected, unless a path of it was given out."""
+        """Remove what the tasks wrote whose Tasks were collected."""
         while self._dropped:
             node = self._dropped.popleft()
             written = self._written.pop(node, None)
-            if written is None or written.stored or self._keep_paths.intersection(written.files.values()):
+            if written is None or written.stored:
                 continue
             try:
                 os.unlink(written.result)
@@ -144,7 +144,7 @@ class _Local(_Runner):
 
     def _do(self, node, step):
         if type(step) is _Gather:
-            path = os.path.join(self._output_directory(), f"result-{node}")
+            path = os.path.join(self._work_directory(), f"result-{node}")
             library.save_result(path, [self._load(task) for task in step.tasks])
             self._written[node] = _Written(path, {})
             self._end_step(node)
@@ -166,8 +166,14 @@ class _Local(_Runner):
         path = self._written[task._node].result
         return library.load_text_result(path) if _kind(task) is Command else library.load_result(path)
 
+    def _work_directory(self):
+        """Return the directory for what the tasks write, which goes when the runner closes."""
+        directory = os.path.join(self._output_directory(), _WORK)
+        os.makedirs(directory, exist_ok=True)
+        return directory
+
     def _task_directory(self, node):
-        return os.path.join(self._output_directory(), ".tasks", f"task-{node}")
+        return os.path.join(self._work_directory(), f"task-{node}")
 
     def _run_task(self, node, task):
         """Run one attempt of a task in a new sandbox, and tell C how it ended, which decides whether another follows."""
@@ -232,7 +238,7 @@ class _Local(_Runner):
                 for path in task._outputs or ():
                     if not os.path.lexists(os.path.join(directory, path)):
                         raise FileNotFoundError(f"the function did not write its output {path!r}")
-                result = os.path.join(self._output_directory(), f"result-{task._node}")
+                result = os.path.join(self._work_directory(), f"result-{task._node}")
                 library.save_result(result, output)
                 return result, None
             except _InputUnavailable:
@@ -288,7 +294,7 @@ class _Local(_Runner):
         that cannot be fetched raises, which fails the task."""
         path = self._downloads.get(url)
         if path is None:
-            directory = os.path.join(self._output_directory(), ".urls")
+            directory = os.path.join(self._work_directory(), "urls")
             os.makedirs(directory, exist_ok=True)
             path = os.path.join(directory, str(len(self._downloads) + 1))
             try:
@@ -318,10 +324,6 @@ class _Local(_Runner):
             return None
         written = self._written[task._node]
         return written.result if output == 0 else written.files[task.outputs[output - 1]]
-
-    def keep_file(self, task, name, fetched):
-        self._keep_paths.add(fetched)
-        return fetched
 
     def capacity(self):
         return (1, 1, None, None)

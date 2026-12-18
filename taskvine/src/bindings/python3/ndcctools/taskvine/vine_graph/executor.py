@@ -17,7 +17,7 @@ import weakref
 from . import library, store as _store_module
 from .graph import (
     CONTENT_LIMIT, CancelledError, Each, Task, TaskError, _CACHE, _CANCELLED, _FAILED, _LIVE, _NoSuchItem,
-    _RUNNING, _Selection, _Symbol, TaskFile, _a, _label, _place, _undeclared,
+    _RUNNING, _Selection, _Symbol, TaskFile, _a, _label, _undeclared,
 )
 from .local import _Local
 from .runner import (
@@ -438,9 +438,9 @@ class Executor:
 
         def use(fetched):
             if what == "path":
-                return self._runner.keep_file(task, name, fetched)
+                return self._runner.keep_file(task, file.output, name, fetched)
             if what == "save":
-                return _place(fetched, destination)
+                return self._runner.save(fetched, destination)
             if not isinstance(fetched, bytes):
                 return _read_file(fetched, name, CONTENT_LIMIT)
             return bytes(fetched)

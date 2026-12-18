@@ -14,7 +14,6 @@ import dataclasses
 import itertools
 import os
 import re
-import shutil
 import string
 import threading
 import warnings
@@ -842,10 +841,10 @@ class TaskFile(_Symbol):
         if task._flags & _LIVE and task._executor._runner.closed:
             # What was read before the Executor closed is what is left of the file.
             if self._path is not None and os.path.lexists(self._path):
-                _place(self._path, destination)
+                task._executor._runner.save(self._path, destination)
                 return destination
             if self._content is not None:
-                _place(self._content, destination)
+                task._executor._runner.save(self._content, destination)
                 return destination
         task._live()._file(self, "save", destination)
         return destination
@@ -860,46 +859,8 @@ class TaskFile(_Symbol):
         return f"{self.task!r}.file({self.name!r})"
 
 
-def _link_or_copy(source, destination):
-    """Hard-link source to destination, or copy it where links fail, such as across file systems."""
-    try:
-        os.link(source, destination)
-    except OSError:
-        shutil.copy(source, destination)
-
-
 class _Executable(bytes):
     """The bytes of an executable file."""
-
-
-def _place(source, destination):
-    """Put a file that a task wrote at destination, replacing a file there: source is its bytes, or a local path, which
-    is linked where the file system allows it and copied otherwise. A directory is copied to a destination that does
-    not exist yet."""
-    os.makedirs(os.path.dirname(destination), exist_ok=True)
-    if not isinstance(source, bytes) and os.path.isdir(source):
-        shutil.copytree(source, destination, symlinks=True, copy_function=_link_or_copy)
-        return
-    # The file appears at destination whole, under a name of this thread first, which is short since that of the file
-    # may have the greatest length.
-    temporary = os.path.join(os.path.dirname(destination), f".vine-graph-{os.getpid()}-{threading.get_ident()}")
-    try:
-        if os.path.lexists(temporary):
-            os.unlink(temporary)
-        if isinstance(source, bytes):
-            with open(temporary, "wb") as stream:
-                stream.write(source)
-            if isinstance(source, _Executable):
-                os.chmod(temporary, 0o755)
-        else:
-            _link_or_copy(source, temporary)
-        os.replace(temporary, destination)
-    finally:
-        # A rename onto another link to the same file leaves the name, and so does a failure.
-        try:
-            os.unlink(temporary)
-        except FileNotFoundError:
-            pass
 
 
 # The keys of tasks, which tell the tasks of this process apart in the references that arguments and manifests hold.

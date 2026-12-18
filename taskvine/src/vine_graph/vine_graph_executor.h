@@ -488,8 +488,31 @@ uint64_t vine_graph_executor_drain(struct vine_graph_executor *e, int timeout_ms
  * vine_graph_data_free(), and d is empty otherwise. */
 vine_graph_read_t vine_graph_executor_read(struct vine_graph_executor *e, uint64_t node, int output, int keep, int timeout_ms, struct vine_graph_data *d);
 
+/* Put what a read returned at a local path of the caller's choice, and return zero or an errno. Directories on the way
+ * are made. A file is linked where that works and copied otherwise, and replaces a file that is there. A directory takes a
+ * path that does not exist yet. */
+int vine_graph_data_save(const struct vine_graph_data *saved, const char *path);
+
 /* Free what a read returned, and empty it. */
 void vine_graph_data_free(struct vine_graph_data *d);
+
+/* A file that a node reads, for which a name in the sandbox is chosen. */
+struct vine_graph_file {
+	const char *path;    /* where it comes from, of which only the last part counts for the name */
+	const char *name;    /* the name that the user gave it, or NULL */
+	char task_path[256]; /* filled with the name to mount it under */
+};
+
+/* Choose the names of all the files that a node reads, which depend on no other node. A file keeps the name that it was
+ * given, or else its own, so a tool finds an index next to its data. A name that several files have, that the runtime
+ * uses, that the node writes, or that a command would take for an option becomes a numbered one. Return NULL, or the
+ * owned end of a message that starts with the node, when a name that was given cannot be used. */
+char *vine_graph_name_files(struct vine_graph_file *files, int count, const char *const *outputs, int output_count);
+
+/* Return the owned command line of a node that runs the command of a user, which is a shell script. Standard output goes to
+ * the first output, cut to limit bytes unless that is zero, and a command that succeeds without writing the other
+ * outputs fails and says so. Text that is put into a command is quoted by the frontend. */
+char *vine_graph_command_text(const char *command, const char *const *outputs, int output_count, size_t limit);
 
 /* Fill s with what the executor measures. Return zero, or -1 when the run thread did not answer in time, as while it
  * receives a file from a Worker that hangs. */

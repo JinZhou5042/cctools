@@ -28,7 +28,6 @@ import threading
 import time
 import traceback
 import weakref
-from pathlib import Path
 
 import cloudpickle
 
@@ -43,9 +42,9 @@ ctypes.CDLL(_taskvine, mode=os.RTLD_NOW | os.RTLD_GLOBAL)
 from . import vine_graph_capi as capi  # noqa: E402
 from . import graph as _graph_module, library, store as _store_module  # noqa: E402
 from .graph import (  # noqa: E402
-    COMMAND_RESULT_LIMIT, URL, Command, File, Task, TaskError, _CACHE, _DEFAULT_OPTIONS, _FileRef,
-    _LIVE, _NEW, _RUNNING, _Ref, _builder_runs, _clashes_with_output, _inherit, _kind, _label, _live_label,
-    reserved_name, selection_key,
+    COMMAND_RESULT_LIMIT, URL, Command, File, Task, TaskError, _CACHE, _DEFAULT_OPTIONS, _Executable, _FileRef,
+    _LIVE, _NEW, _RUNNING, _Ref, _builder_runs, _inherit, _kind, _label, _live_label,
+    selection_key,
 )
 
 # The C functions themselves, without the generated Python wrappers, for the calls of every task.
@@ -64,8 +63,8 @@ WAIT_SLICE = 500
 COMMAND_ERROR_TAIL = 4096
 
 
-# Bytes of the longest file name, without its directory, that Linux file systems take (NAME_MAX).
-_NAME_MAX = 255
+# The directory in the run directory for what goes at close in any case, which a local runner has.
+_WORK = ".tasks"
 
 # The Python code that the shell of a command task runs to read str() of a Python task's result, which the result file
 # holds serialized. Workers run it with the python3 of their environment, and local runs with this interpreter.
@@ -352,10 +351,7 @@ class _Runner:
         self._store = store
         self._shared = _serialize_shared(shared)  # name -> serialized shared object
         self._profiles = {_DEFAULT_OPTIONS: None}  # _Options -> its vine_graph_profile, one per distinct value
-        self._last_number = 0  # the number of the latest file or staged object, which names it in sandboxes
-        self._file_numbers = {}  # file identity -> number that names the file in sandboxes
-        self._lock = _Lock()  # of the two above
-        self._keep_paths = set()  # local paths that TaskFile.path returned, which stay after close
+        self._kept = False  # TaskFile.path returned a path in the run directory, which stays after close
         self._pickler = _Pickler()  # of the thread that creates the runner, which serializes submitted tasks
         # The output directory and the run directory in it, which holds the file paths that TaskFile.path returns, are
         # made when the first path is asked for (_output_directory()).
@@ -469,7 +465,8 @@ class _Runner:
         and the output directory when this runner made it and it is empty."""
         if self._run_dir is None:
             return
-        _remove_run_data(self._run_dir, self._keep_paths, remove_all or not self._keep_paths)
+        path = self._run_dir if remove_all or not self._kept else os.path.join(self._run_dir, _WORK)
+        shutil.rmtree(path, ignore_errors=True)
         self._run_dir = None
         if self._created_output_root:
             # Removes it only when empty, and it may be gone already.
@@ -760,59 +757,38 @@ class _Runner:
             store.add_selections(entry, task._chains)
         task._store = (key, entry)
 
-    def _file_task_path(self, identity, name):
-        """Return a numbered name of a file: a number of its own followed by the end of its name, which holds its
-        extension, as much of it as fits in the longest file name a file system takes."""
-        if identity not in self._file_numbers:
-            # The thread of an expansion names files too.
-            with self._lock:
-                self._last_number += 1
-                self._file_numbers[identity] = self._last_number
-        prefix = f"vine-graph-file-{self._file_numbers[identity]}-"
-        excess = len(os.fsencode(prefix + name)) - _NAME_MAX
-        start = 0
-        while excess > 0:
-            excess -= len(os.fsencode(name[start]))
-            start += 1
-        return prefix + name[start:]
+    def save(self, fetched, path):
+        """Put an output that fetch() returned at a local path, replacing a file there."""
+        data = (fetched, isinstance(fetched, _Executable), None) if isinstance(fetched, bytes) else (None, False, fetched)
+        error = _capi.vine_graph_data_save(data, path)
+        if error:
+            raise OSError(error, os.strerror(error), path)
 
-    def _file_task_paths(self, task, identities):
-        """Return {file identity: sandbox name} of the files a task reads, given by identity. A File with a name takes
-        it. Any other file takes its own name, its basename, when no other input of the task has that name and the name
-        is not reserved for the runtime, not a file the task writes, and does not start with "-", so a tool that looks
-        for an index file next to its data, such as x.bam.bai next to x.bam, finds it. Every other file, every member of
-        a group of files with one name included, takes a numbered name, so the outcome does not depend on the order of
-        the arguments. A name that a File was given and that the task writes raises ValueError."""
-        outputs = task._outputs or ()
-        chosen = []
-        counts = {}
+    def keep_file(self, task, output, name, fetched):
+        """Return a local path that stays after close of an output of a task, linked or copied into the run directory."""
+        path = os.path.join(self._output_directory(), f"task-{task._node}-{output}", os.path.basename(name))
+        self._kept = True
+        if not os.path.lexists(path):
+            try:
+                self.save(fetched, path)
+            except FileExistsError:
+                pass  # another thread put it there
+        return path
+
+    @staticmethod
+    def _file_names(task, identities):
+        """Return {file identity: sandbox name} of the files a task reads, given by identity."""
+        files = []
         for identity in identities:
-            if identity[0] == "input" or identity[0] == "url":
-                explicit = identity[2] is not None
-                if explicit:
-                    name = identity[2]
-                else:
-                    name = os.path.basename(identity[1]) if identity[0] == "input" else URL(identity[1]).basename
+            if identity[0] == "output":
+                files.append((identity[2], None))
             else:
-                explicit = False
-                name = os.path.basename(identity[2])
-            chosen.append((identity, name, explicit))
-            counts[name] = counts.get(name, 0) + 1
-        names = {}
-        for identity, name, explicit in chosen:
-            if explicit:
-                if counts[name] > 1 and any(other[2] and other[1] == name and other[0] != identity for other in chosen):
-                    raise ValueError(f"{task!r} reads two files named {name!r}")
-                if _clashes_with_output(name, outputs):
-                    raise ValueError(f"{task!r} reads the file {identity[1]} under the name {name!r} of a file it "
-                                     f"writes")
-                names[identity] = name
-            elif not name or counts[name] > 1 or name.startswith("-") or reserved_name(name) or \
-                    (outputs and _clashes_with_output(name, outputs)):
-                names[identity] = self._file_task_path(identity, name)
-            else:
-                names[identity] = name
-        return names
+                files.append((identity[1] if identity[0] == "input" else URL(identity[1]).basename, identity[2]))
+        try:
+            names = _capi.vine_graph_name_files(files, tuple(task._outputs or ()))
+        except ValueError as error:
+            raise ValueError(f"{task!r} {error}") from None
+        return dict(zip(identities, names))
 
     def _command_line(self, task, python, selection_files=False):
         """Return the shell command line of a Command task and what it mounts: (sandbox path of each result it reads,
@@ -836,7 +812,7 @@ class _Runner:
                 kind = type(element)
                 if kind is File or kind is _FileRef or kind is URL:
                     identities.setdefault(library.file_identity(element), None)
-        names = self._file_task_paths(task, identities) if identities else None
+        names = self._file_names(task, identities) if identities else None
         prelude = []
         # (node of a task whose result the task reads, selection key or () for the whole result) -> the shell
         # variable of its text
@@ -898,17 +874,8 @@ class _Runner:
                 values[name] = render(value)
         results = [(path, source, chain) for path, (source, chain) in results.items()]
         files = list(files.values())
-        checks = "".join(f'if [ ! -e {shlex.quote(path)} ]; then echo {shlex.quote(f"vine_graph: the command did not write its output {path}")} >&2; vine_graph_status=1; fi\n'
-                         for path in (task._outputs or ()))
-        line = "\n".join(prelude + [
-            "(",
-            task._func.format_map(values),
-            f") > {library.RESULT}",
-            "vine_graph_status=$?",
-            f"truncate -s '<{COMMAND_RESULT_LIMIT}' {library.RESULT} 2>/dev/null",
-            f"if [ $vine_graph_status -eq 0 ]; then\n{checks}:\nfi",
-            "exit $vine_graph_status",
-        ])
+        line = _capi.vine_graph_command_text("\n".join([*prelude, task._func.format_map(values)]),
+                                             (library.RESULT, *(task._outputs or ())), COMMAND_RESULT_LIMIT)
         return line, results, files
 
 
@@ -943,35 +910,6 @@ def _read_file(local, path, limit):
 def _too_large(path, limit):
     return (f"the file {path!r} holds more than {limit >> 20} MiB, more than TaskFile.content reads; pass the file to a "
             f"task instead, or use TaskFile.path")
-
-
-def _remove_run_data(run_dir, keep_paths, remove_all):
-    """Remove a run directory, keeping the paths that TaskFile.path returned unless remove_all is set."""
-    if remove_all:
-        shutil.rmtree(run_dir, ignore_errors=True)
-        return
-
-    def kept(path):
-        while path != run_dir:
-            if path in keep_paths:
-                return True
-            path = os.path.dirname(path)
-        return False
-
-    for directory, dirs, files in os.walk(run_dir, topdown=False):
-        if kept(directory):
-            continue
-        for name in files:
-            path = os.path.join(directory, name)
-            if path not in keep_paths:
-                os.unlink(path)
-        for name in dirs:
-            path = Path(directory) / name
-            if path.is_symlink():
-                if str(path) not in keep_paths:
-                    path.unlink()
-            elif str(path) not in keep_paths and not any(path.iterdir()):
-                path.rmdir()
 
 
 def _check_task(task, shared):

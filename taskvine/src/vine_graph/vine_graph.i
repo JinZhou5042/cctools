@@ -20,6 +20,7 @@
 %thread vine_graph_executor_drain;
 %thread vine_graph_executor_read;
 %thread vine_graph_executor_get_stats;
+%thread vine_graph_data_save;
 %thread vine_graph_watch_next;
 
 /* A task is a tuple of its name, command, profile, flags, outputs, inputs, adopted files, and error, as in struct
@@ -153,6 +154,75 @@ static struct vine_graph_input *vine_graph_inputs_of(PyObject *list, int *count)
 		SWIG_fail;
 	}
 }
+/* What a save takes is a tuple of the bytes, whether the owner may execute them, and the path, as a read returns. Its name keeps the
+ * typemap of a read away, which matches whatever is const. */
+%typemap(in) const struct vine_graph_data *saved (struct vine_graph_data data = {0})
+{
+	Py_ssize_t length = 0;
+	if (!PyTuple_Check($input) || !PyArg_ParseTuple($input, "z#iz", &data.bytes, &length, &data.executable, &data.path)) {
+		SWIG_fail;
+	}
+	data.length = (size_t)length;
+	$1 = &data;
+}
+
+/* A command text is made of a tuple of outputs. */
+%typemap(in) (const char *const *outputs, int output_count) (const char **names = NULL)
+{
+	names = vine_graph_strings_of($input, &$2);
+	if (!names) {
+		SWIG_fail;
+	}
+	$1 = (char **)names;
+}
+%typemap(freearg) (const char *const *outputs, int output_count)
+{
+	free(names$argnum);
+}
+%newobject vine_graph_command_text;
+
+/* Files are a list of tuples of a path and the given name or None. Their names in the sandbox come back as a list, and a
+ * name that cannot be used raises ValueError. */
+%typemap(in) (struct vine_graph_file *files, int count)
+{
+	$2 = PyList_Check($input) ? (int)PyList_GET_SIZE($input) : 0;
+	$1 = calloc($2 + 1, sizeof(*$1));
+	for (int i = 0; $1 && i < $2; i++) {
+		if (!PyArg_ParseTuple(PyList_GET_ITEM($input, i), "sz", &$1[i].path, &$1[i].name)) {
+			SWIG_fail;
+		}
+	}
+	if (!$1) {
+		PyErr_NoMemory();
+		SWIG_fail;
+	}
+}
+%typemap(freearg) (struct vine_graph_file *files, int count)
+{
+	free($1);
+}
+%typemap(out) char *vine_graph_name_files
+{
+	if ($1) {
+		PyErr_SetString(PyExc_ValueError, $1);
+		free($1);
+		SWIG_fail;
+	}
+	$result = PyList_New(0);
+}
+%typemap(argout) (struct vine_graph_file *files, int count)
+{
+	for (int i = 0; $result && i < $2; i++) {
+		PyObject *name = PyUnicode_FromString($1[i].task_path);
+		if (!name || PyList_Append($result, name) != 0) {
+			Py_CLEAR($result);
+		}
+		Py_XDECREF(name);
+	}
+	if (!$result) {
+		SWIG_fail;
+	}
+}
 %apply int *OUTPUT { int *ended };
 %immutable vine_graph_failure::name;
 %immutable vine_graph_failure::history;
@@ -167,4 +237,5 @@ static struct vine_graph_input *vine_graph_inputs_of(PyObject *list, int *count)
 /* The typemap of a task takes their place. */
 %ignore vine_graph_input;
 %ignore vine_graph_task;
+%ignore vine_graph_file;
 %include "vine_graph_executor.h"

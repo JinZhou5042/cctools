@@ -4,7 +4,7 @@ include ../../../rules.mk
 SOURCE_DIR := $(CCTOOLS_HOME)/taskvine/src/vine_graph
 
 # The executor is a C library like that of TaskVine, which a frontend links with libtaskvine.a and libdttools.a.
-SOURCES := vine_graph.c vine_graph_executor.c vine_graph_vault.c
+SOURCES := vine_graph.c vine_graph_executor.c vine_graph_files.c vine_graph_vault.c
 PUBLIC_HEADERS := vine_graph_executor.h
 HEADERS := vine_graph.h vine_graph_vault.h $(PUBLIC_HEADERS)
 OBJECTS := $(SOURCES:%.c=%.o)
