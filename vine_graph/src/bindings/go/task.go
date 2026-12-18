@@ -249,14 +249,18 @@ func (ex *Executor) AsCompleted(ctx context.Context, tasks ...*Task) iter.Seq2[*
 			}
 			t := waiting[node]
 			delete(waiting, node)
-			if !yield(t, t.failure()) {
+			var failed error
+			if C.vine_graph_executor_get_state(ex.e, node) != C.VINE_GRAPH_STATE_COMPLETED {
+				failed = t.failure()
+			}
+			if !yield(t, failed) {
 				return
 			}
 		}
 	}
 }
 
-// failure returns why a task that ended did not complete or its output cannot be read, or nil.
+// failure returns why a task did not complete, or why an output of a completed one cannot be read, or nil.
 func (t *Task) failure() error {
 	defer runtime.KeepAlive(t)
 	var f C.struct_vine_graph_failure
@@ -316,7 +320,7 @@ func (o *Output) fetch(ctx context.Context, flags C.int, use func(*C.struct_vine
 		case C.VINE_GRAPH_WAIT_FAILED:
 			return t.failure()
 		}
-		// C brings the output once the task ended, so only that takes a thread.
+		// The read goes on in C while this waits for the task without a thread.
 		if err := cmp.Or(t.Wait(ctx), ctx.Err()); err != nil {
 			return err
 		}

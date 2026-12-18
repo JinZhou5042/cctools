@@ -507,8 +507,8 @@ int vine_graph_executor_end_step(struct vine_graph_executor *e, uint64_t node, v
 /* Return what is known of a node at this moment. */
 vine_graph_state_t vine_graph_executor_get_state(struct vine_graph_executor *e, uint64_t node);
 
-/* Fill f with why a node did not complete, or why its outputs cannot be read. Return zero, or -1 when nothing
- * failed. */
+/* Fill f with why a node did not complete, or, once a read of it failed, why an output of a completed node cannot be
+ * read. Return zero, or -1 when nothing failed. */
 int vine_graph_executor_get_failure(struct vine_graph_executor *e, uint64_t node, struct vine_graph_failure *f);
 
 /* Return how far the nodes are, at O(1). */
