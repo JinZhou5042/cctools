@@ -64,7 +64,7 @@ struct copy {
 	char *path;	   /* Copy on disk, or NULL for one in memory. */
 	int adopted;	   /* The path belongs to the caller. */
 	int64_t size;	   /* Reserved from the request on. */
-	int attempts;	   /* How often a worker was asked. */
+	int attempts;	   /* How often a worker was asked, or zero if no request for the copy is open. */
 	int mode;	   /* Unix mode bits that the worker named, or zero. */
 	int error;	   /* Why a thread failed, or zero. */
 	int removed;	   /* The manager thread forgot it, so the receiving thread passes it on to be deleted. */
@@ -465,6 +465,19 @@ static int copy_publish(struct vine_graph_vault *v, struct copy *c, copy_state_t
 	return 1;
 }
 
+/* Take back the url of a copy, unless a thread received it meanwhile. */
+
+static int copy_withdraw(struct vine_graph_vault *v, struct copy *c)
+{
+	pthread_mutex_lock(&v->lock);
+	int result = c->state == COPY_ASKED;
+	if (result) {
+		hash_table_remove(v->tokens, c->token);
+	}
+	pthread_mutex_unlock(&v->lock);
+	return result;
+}
+
 static int64_t room_in_use(struct vine_graph_vault *v)
 {
 	pthread_mutex_lock(&v->lock);
@@ -530,6 +543,7 @@ vine_graph_vault_answer_t vine_graph_vault_request(struct vine_graph_vault *v, s
 	c->attempts = 1;
 	list_push_tail(small ? v->fetching : v->asked, c);
 	v->stats.requests++;
+	v->stats.admitted++;
 	debug(D_VINE, "vault asks for %s of %" PRId64 " bytes%s", vine_file_cached_name(f), size, required ? ", which the program reads" : "");
 
 	return VINE_GRAPH_VAULT_ADMITTED;
@@ -540,6 +554,9 @@ vine_graph_vault_answer_t vine_graph_vault_request(struct vine_graph_vault *v, s
 static struct vine_file *end_request(struct vine_graph_vault *v, struct copy *c, vine_graph_vault_result_t outcome, vine_graph_vault_result_t *result)
 {
 	struct vine_file *f = c->file;
+
+	c->attempts = 0;
+	v->stats.requests--;
 
 	if (outcome == VINE_GRAPH_VAULT_STORED && c->path && !vine_temp_set_source(v->manager, f, c->url)) {
 		outcome = VINE_GRAPH_VAULT_FAILED;
@@ -552,11 +569,12 @@ static struct vine_file *end_request(struct vine_graph_vault *v, struct copy *c,
 		pthread_mutex_lock(&v->lock);
 		c->state = COPY_STORED;
 		pthread_mutex_unlock(&v->lock);
-		v->stats.requests--;
+		v->stats.stored++;
 		reserve(v, -c->size);
 		count_stored(v, c, 1);
 		debug(D_VINE, "vault stored %s", vine_file_cached_name(f));
 	} else {
+		v->stats.failed++;
 		debug(D_VINE, "vault did not get %s", vine_file_cached_name(f));
 		vine_graph_vault_remove(v, f);
 	}
@@ -622,7 +640,7 @@ struct vine_file *vine_graph_vault_next(struct vine_graph_vault *v, vine_graph_v
 				break;
 			}
 		}
-		if (silent) {
+		if (silent && copy_withdraw(v, silent)) {
 			list_remove(v->asked, silent);
 			return end_request(v, silent, outcome, result);
 		}
@@ -688,44 +706,43 @@ void vine_graph_vault_remove(struct vine_graph_vault *v, struct vine_file *f)
 		return;
 	}
 
+	int on_disk = c->path != NULL;
+	if (c->attempts) {
+		debug(D_VINE, "vault gives up %s", vine_file_cached_name(f));
+		v->stats.requests--;
+		v->stats.removed++;
+		list_remove(on_disk ? v->asked : v->fetching, c);
+	}
+
+	/* One section decides who deletes the copy, because a thread can end its receive at any time. Without the token no
+	 * thread begins to use the copy. */
 	pthread_mutex_lock(&v->lock);
-	copy_state_t state = c->state;
-	if (c->path) {
+	if (on_disk) {
 		hash_table_remove(v->tokens, c->token);
 	}
-	list_remove(v->ended, c);
-	pthread_mutex_unlock(&v->lock);
-
-	if (state == COPY_STORED) {
-		count_stored(v, c, -1);
-		if (!c->adopted) {
-			reserve(v, c->size);
-		}
-		if (c->path) {
-			vine_temp_set_source(v->manager, f, NULL);
-		}
-	} else if (c->attempts) {
-		v->stats.requests--;
-		list_remove(state == COPY_FETCHING ? v->fetching : v->asked, c);
-	}
-	if (!c->path) {
-		vine_file_drop_contents(f);
-	}
-
-	/* Without the token no thread can begin to use the copy now, but one may still receive it. */
-	pthread_mutex_lock(&v->lock);
 	if (c->state == COPY_RECEIVING) {
 		c->removed = 1;
 		shutdown(link_fd(c->link), SHUT_RDWR);
-	} else if (c->path && !c->adopted && c->state != COPY_ASKED) {
-		delete_later(v, c);
 	} else {
-		if (!c->adopted) {
-			v->reserved -= c->size;
+		list_remove(v->ended, c);
+		if (c->state == COPY_STORED) {
+			count_stored(v, c, -1);
+			v->reserved += c->adopted ? 0 : c->size;
 		}
-		copy_delete(c);
+		if (on_disk && !c->adopted && c->state != COPY_ASKED) {
+			delete_later(v, c);
+		} else {
+			v->reserved -= c->adopted ? 0 : c->size;
+			copy_delete(c);
+		}
 	}
 	pthread_mutex_unlock(&v->lock);
+
+	if (on_disk) {
+		vine_temp_set_source(v->manager, f, NULL);
+	} else {
+		vine_file_drop_contents(f);
+	}
 }
 
 struct vine_graph_vault_stats vine_graph_vault_get_stats(struct vine_graph_vault *v)

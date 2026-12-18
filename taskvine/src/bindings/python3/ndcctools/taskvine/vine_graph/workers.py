@@ -1675,7 +1675,8 @@ def _selections_read_from(task, readers):
 def _vault(stats):
     """Return the fields of a C vine_graph_vault_stats as a dictionary."""
     return {field: getattr(stats, field)
-            for field in ("bytes", "memory_bytes", "reserved", "entries", "memory_entries", "requests")}
+            for field in ("bytes", "memory_bytes", "reserved", "entries", "memory_entries", "requests", "admitted",
+                          "stored", "failed", "removed")}
 
 
 def _durability(durability):

@@ -48,6 +48,12 @@ struct vine_graph_vault_stats {
 	int64_t entries;
 	int64_t memory_entries;
 	int64_t requests; /* Copies on their way. */
+
+	/* Totals. Each admitted request ends as one of the others, so admitted = requests + stored + failed + removed. */
+	int64_t admitted;
+	int64_t stored;
+	int64_t failed;	 /* With unsendable files. */
+	int64_t removed; /* The file was removed before its request ended. */
 };
 
 /* Create a vault in an existing directory, on a free port from low to high, or of the default range if they are zero. If
@@ -70,6 +76,9 @@ struct vine_file *vine_graph_vault_next(struct vine_graph_vault *v, vine_graph_v
 /* Use a local file as the copy of a temporary file that no task writes. The vault never deletes it. Return true on success. */
 int vine_graph_vault_adopt(struct vine_graph_vault *v, struct vine_file *f, const char *path);
 
+/* Return true if the vault has a complete copy. Only the manager knows whether tasks can read it: it forgets a url that
+ * fails three times in a row, and vine_temp_exists_somewhere() is false once no worker has the file either. Then the
+ * task that wrote the file runs again, and the copy is removed. */
 int vine_graph_vault_contains(struct vine_graph_vault *v, struct vine_file *f);
 
 /* Return the path of a copy on disk, or NULL. vine_file_contents() gives a copy in memory. */

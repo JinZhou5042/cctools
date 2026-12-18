@@ -103,6 +103,10 @@ struct vine_graph_vault_stats {
 	int64_t entries;
 	int64_t memory_entries;
 	int64_t requests;
+	int64_t admitted;
+	int64_t stored;
+	int64_t failed;
+	int64_t removed;
 };
 %include "vine_graph_executor.h"
 
