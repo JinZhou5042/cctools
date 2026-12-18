@@ -1323,7 +1323,7 @@ class _Workers(_Runner):
                 with lock:
                     commands.extend(self._commands)
                     self._commands = commands
-                    pending = bool(commands)
+                    pending = self._wake_pending = bool(commands)
                 break
         if self._closed:
             return False
