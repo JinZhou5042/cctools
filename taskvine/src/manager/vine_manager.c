@@ -4974,6 +4974,9 @@ int vine_submit(struct vine_manager *q, struct vine_task *t)
 
 	change_task_state(q, t, VINE_TASK_READY);
 
+	/* The new task may be dispatched at once, so the next wait should not sleep first. */
+	q->nothing_happened_last_wait_cycle = 0;
+
 	t->time_when_submitted = timestamp_get();
 	q->stats->tasks_submitted++;
 
