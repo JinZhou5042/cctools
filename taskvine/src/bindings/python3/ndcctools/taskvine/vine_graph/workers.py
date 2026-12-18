@@ -239,8 +239,8 @@ class _Workers(_Runner):
         # data key -> readable local path of a held output, or its bytes when the Manager holds them in memory. A data
         # key is the number of a record for its result, and (number, sandbox path) for a file its task writes.
         self._paths = {}
-        # data keys of held outputs that their Workers cannot send, such as a directory that holds an entry its Worker
-        # cannot read, published by the background thread until the next fetch of the key
+        # data keys of held outputs that cannot be fetched, such as a directory that holds an entry its Worker cannot
+        # read, published by the background thread until the next fetch of the key
         self._unsendable = set()
         # C file id -> (data key, record) of a fetch not yet reported readable; background thread only
         self._fetches = {}
@@ -900,10 +900,10 @@ class _Workers(_Runner):
                 self._queue_expansion(record)
 
     def _expand_unfetchable(self, file):
-        """Fail the Expands that wait for a file that its Worker cannot send."""
+        """Fail the Expands that wait for a file that cannot be fetched."""
         for record, _ in self._expand_fetches.pop(file, ()):
             if type(record.expand) is _ExpandState and record.expand.phase == 0:
-                self._fail_expansion(record, "a result that its builder reads cannot be sent by its Worker")
+                self._fail_expansion(record, "a result that its builder reads was lost, or its Worker cannot send it")
 
     def _end_expansion(self, record):
         """Unpin what the builder of an Expand read, once it ran or never will. Called in the background thread."""
@@ -1353,11 +1353,9 @@ class _Workers(_Runner):
             key, record = fetches.pop(file, (None, None))
             if record is None or record.abandoned:
                 continue
-            path = self._local_data(file)
-            if path is not None:
-                if fetched is None:
-                    fetched = {}
-                fetched[key] = path
+            if fetched is None:
+                fetched = {}
+            fetched[key] = self._local_data(file)
         unsendable = []
         while file := capi.vine_graph_executor_next_fetch_failed(self._executor):
             if self._expand_fetches and file in self._expand_fetches:
@@ -1538,14 +1536,13 @@ class _Workers(_Runner):
         them in memory. A timeout in seconds that expires first raises TimeoutError."""
         self.hold(record, path)
         key = record.number if path is None else (record.number, path)
-        # A completed task whose lost output had to be recreated fails when a task it reads failed and that task's
-        # output exists nowhere, and C reports it again, as failed.
-        self._wait_until(lambda: key in self._paths or key in self._unsendable or _lost(record),
-                         timeout, "the result did not reach the Manager")
+        self._wait_until(lambda: key in self._paths or key in self._unsendable, timeout,
+                         "the result did not reach the Manager")
         with self._lock:
             fetched = self._paths.get(key)
         if fetched is not None:
             return fetched
+        # A completed task whose output was lost fails when it cannot run again, and C reports it again, as failed.
         if _lost(record):
             source = record.finished[1]
             raise TaskError(f"task {record.label} completed, but its output was lost, and it cannot be recreated because "

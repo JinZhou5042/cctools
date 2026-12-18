@@ -303,16 +303,16 @@ int vine_graph_executor_unpin_file(struct vine_graph_executor *e, uint64_t file_
  * Return zero, or -1 for a file that is not a pinned output of a submitted node. */
 int vine_graph_executor_fetch_file(struct vine_graph_executor *e, uint64_t file_id);
 
-/* Return the next file whose fetch made it readable since the last call, or zero when none did. Each call of
- * vine_graph_executor_fetch_file() is reported once, at once when the file is already readable, unless its producer
- * fails. Its bytes, when the Manager holds them in memory, are then available from vine_graph_executor_get_local_data(),
- * and its path from vine_graph_executor_get_local_path(), while the output stays pinned. */
+/* Return the next file whose fetch made it readable since the last call, or zero when none did. A requested file is
+ * always reported, here or by vine_graph_executor_next_fetch_failed(), unless its last pin is taken back before. Its
+ * bytes, when the Manager holds them in memory, are then available from vine_graph_executor_get_local_data(), and its
+ * path from vine_graph_executor_get_local_path(), while the output stays pinned. */
 uint64_t vine_graph_executor_next_fetched(struct vine_graph_executor *e);
 
-/* Return the next file whose fetch failed because its Worker cannot send it, such as a directory that holds an entry
- * the Worker cannot read, or zero when none did. Such a fetch is not tried again: another call of
- * vine_graph_executor_fetch_file() tries again, which succeeds once the producer has run again and written a file its
- * Worker can send. */
+/* Return the next file whose fetch failed, or zero when none did: its Worker cannot send it, such as a directory that
+ * holds an entry the Worker cannot read, or its producer failed and the file exists nowhere.
+ * Such a fetch is not tried again: another call of vine_graph_executor_fetch_file() tries again, which succeeds once
+ * the producer has run again and written a file its Worker can send. */
 uint64_t vine_graph_executor_next_fetch_failed(struct vine_graph_executor *e);
 
 /* Return the next node that waits because its profile requests more cores, memory, or GPUs than the largest connected

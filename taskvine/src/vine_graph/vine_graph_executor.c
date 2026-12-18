@@ -147,7 +147,7 @@ struct vine_graph_executor {
 	struct itable *copy_tasks;		    // id of a task that makes such a copy -> its vine_graph_copy
 	uint64_t next_copy;			    // number in the name of the next such copy
 	struct list *fetched;			    // ids of requested files that became readable and were not reported yet
-	struct list *fetch_failed;		    // ids of requested files that their Workers cannot send, not reported yet
+	struct list *fetch_failed;		    // ids of requested files that cannot be had, not reported yet
 	struct list *unfit;			    // ids of nodes that wait for a Worker larger than every connected one, not reported yet
 	struct list *finished;			    // nodes that completed or failed and were not reported yet, counted in their refs
 	struct list *released;			    // nodes whose outputs were released and were not reported yet, counted in their refs
@@ -1843,7 +1843,7 @@ static void vine_graph_executor_mark_failed(struct vine_graph_executor *e, struc
 	vine_graph_executor_cancel_task(e, node->task_id);
 	for (int i = 0; i < node->outputs.count; i++) {
 		struct vine_graph_mount *mount = node->outputs.items[i];
-		set_remove(e->fetch_pending, mount->file);
+		vine_graph_executor_fetch_ready(e, mount->file);
 	}
 	vine_graph_executor_report(e->finished, node);
 	if (node->let_go) {
@@ -2425,9 +2425,6 @@ int vine_graph_executor_fetch_file(struct vine_graph_executor *e, uint64_t file_
 		debug(D_ERROR, "file %" PRIu64 " is not a pinned output of a submitted node", file_id);
 		return -1;
 	}
-	if (producer->failed) {
-		return 0;
-	}
 	if (vine_graph_executor_has_copy(e, mount->file)) {
 		vine_graph_executor_report_fetched(e, mount->file);
 	} else {
@@ -2445,7 +2442,7 @@ typedef enum {
 } vine_graph_fetch_result_t;
 
 /* Try one pending fetch: receive it from a Worker replica, or run its completed producer again when no replica
- * exists. */
+ * exists. A failed producer does not run again, but what it wrote before may still exist. */
 static vine_graph_fetch_result_t vine_graph_executor_fetch_one(struct vine_graph_executor *e, struct vine_file *file)
 {
 	if (!set_lookup(e->fetch_pending, file)) {
@@ -2457,7 +2454,12 @@ static vine_graph_fetch_result_t vine_graph_executor_fetch_one(struct vine_graph
 		return VINE_GRAPH_FETCH_DONE;
 	}
 	struct vine_graph_node *producer = vine_graph_get_producer(e->graph, file);
-	if (!producer->completed || producer->restoring) {
+	if (producer->failed && vine_graph_executor_output_lost(e, producer, file)) {
+		set_remove(e->fetch_pending, file);
+		list_push_tail(e->fetch_failed, (void *)(uintptr_t)vine_graph_find_output(e->graph, file)->file_id);
+		return VINE_GRAPH_FETCH_DONE;
+	}
+	if (!producer->failed && (!producer->completed || producer->restoring)) {
 		return VINE_GRAPH_FETCH_DONE;
 	}
 	if (vine_graph_find_output(e->graph, file)->unsendable && vine_temp_exists_somewhere(e->manager, file)) {
@@ -2845,7 +2847,15 @@ uint64_t vine_graph_executor_next_removed(struct vine_graph_executor *e)
 
 uint64_t vine_graph_executor_next_fetched(struct vine_graph_executor *e)
 {
-	return e ? (uint64_t)(uintptr_t)list_pop_head(e->fetched) : 0;
+	uint64_t file_id;
+	while (e && (file_id = (uint64_t)(uintptr_t)list_pop_head(e->fetched))) {
+		/* An output unpinned since may be gone, and a request made after that has an answer of its own. */
+		struct vine_graph_mount *mount = vine_graph_get_output(e->graph, file_id);
+		if (mount && vine_graph_executor_has_copy(e, mount->file)) {
+			return file_id;
+		}
+	}
+	return 0;
 }
 
 uint64_t vine_graph_executor_next_fetch_failed(struct vine_graph_executor *e)
