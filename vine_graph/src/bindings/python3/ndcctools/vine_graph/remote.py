@@ -574,9 +574,9 @@ class _Remote(_Runner):
         """Return an output that the step of a node reads, which C brought before it handed the step out."""
         while True:
             fetched, status = self._read(node, output, 0, 1000)
-            if status == capi.VINE_GRAPH_READ_DONE:
+            if status == capi.VINE_GRAPH_WAIT_DONE:
                 return fetched
-            if status != capi.VINE_GRAPH_READ_WAITING:
+            if status != capi.VINE_GRAPH_WAIT_TIMEOUT:
                 self.check_running()
                 raise RuntimeError("a result that it reads was lost")
 
@@ -593,7 +593,7 @@ class _Remote(_Runner):
     # Results.
 
     def _read(self, node, output, keep, timeout):
-        """Return an output as its bytes, when it is small, or a local path, and the vine_graph_read_t of the call."""
+        """Return an output as its bytes, when it is small, or a local path, and the vine_graph_wait_t of the call."""
         status, fetched, executable, lasting = _capi.vine_graph_executor_read(self._executor, node, output, keep, timeout)
         if executable:
             fetched = _Executable(fetched)
@@ -605,13 +605,14 @@ class _Remote(_Runner):
         """Return an output of a task as bytes or a local path, or None when it did not come within timeout milliseconds,
         or when the task turns out not to have completed."""
         fetched, status = self._read(task._node, output, 1, timeout)
-        if status == capi.VINE_GRAPH_READ_DONE:
+        if status == capi.VINE_GRAPH_WAIT_DONE:
             return fetched
-        if status == capi.VINE_GRAPH_READ_STOPPED:
+        if status == capi.VINE_GRAPH_WAIT_STOPPED:
             self.check_running()
-        if status == capi.VINE_GRAPH_READ_WAITING or self.state(task) != _COMPLETED:
+        if status != capi.VINE_GRAPH_WAIT_FAILED or self.state(task) != _COMPLETED:
             return None
-        if status == capi.VINE_GRAPH_READ_FAILED:
+        failure = self.failure(task)
+        if failure is None or failure.kind != capi.VINE_GRAPH_FAILURE_OUTPUT:
             raise task._executor._lost_error(task)
         what = "result" if output == 0 else f"output file {self._outputs(task)[output]!r}"
         raise TaskError(f"task {_label(task)} completed, but its Worker cannot send its {what}, which is or holds a "
@@ -623,7 +624,7 @@ class _Remote(_Runner):
     def _stats(self):
         """Return the vine_graph_stats of the run, which the thread that runs it reads when it comes around."""
         stats = capi.vine_graph_stats()
-        while capi.vine_graph_executor_get_stats(self._executor, 500, stats) != 0:
+        while capi.vine_graph_executor_get_stats(self._executor, 500, stats) != capi.VINE_GRAPH_WAIT_DONE:
             self.check_running()
         return stats
 

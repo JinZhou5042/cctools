@@ -296,8 +296,8 @@ class _Watch:
         """Return the node of the next task that ended, or 0 when none did in one slice of waiting. A run that ended raises
         instead of waiting for what never comes."""
         with self._runner.waiting():
-            node = _capi.vine_graph_watch_next(self._watch, _milliseconds(deadline, longest))
-        if not node:
+            status, node = _capi.vine_graph_watch_next(self._watch, _milliseconds(deadline, longest))
+        if status == capi.VINE_GRAPH_WAIT_STOPPED:
             self._runner.check_running()
         return node
 
@@ -502,10 +502,11 @@ class _Runner:
         """Wait until every task that was submitted finished, and the store has the results that it keeps."""
         while True:
             with self.waiting():
-                left = _capi.vine_graph_executor_drain(self._executor, WAIT_SLICE)
-            if not left:
+                status = _capi.vine_graph_executor_drain(self._executor, WAIT_SLICE)
+            if status == capi.VINE_GRAPH_WAIT_DONE:
                 return
-            self.check_running()
+            if status == capi.VINE_GRAPH_WAIT_STOPPED:
+                self.check_running()
 
     # Submission, under the lock of the Executor.
 
@@ -1092,9 +1093,9 @@ def _serve_steps(runner_reference, executor, set_up):
     if set_up is not None:
         set_up()
     while True:
-        node, ended = _capi.vine_graph_executor_next_step(executor, 1000)
+        status, node, ended = _capi.vine_graph_executor_next_step(executor, 1000)
         runner = runner_reference()
-        if runner is None or runner._closed:
+        if runner is None or runner._closed or status == capi.VINE_GRAPH_WAIT_STOPPED:
             return
         if node:
             runner._step(node, ended)

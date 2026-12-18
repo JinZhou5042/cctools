@@ -1546,7 +1546,7 @@ static void vine_graph_executor_answer_stats(struct vine_graph_executor *e, stru
 		request->stats = s;
 		vine_graph_executor_unlock(e);
 	}
-	vine_graph_executor_answer(e, request, 0, NULL);
+	vine_graph_executor_answer(e, request, VINE_GRAPH_WAIT_DONE, NULL);
 }
 
 /* End one hold of the release rule. A node whose children so far were all durable may have had a reader among the nodes
@@ -1631,7 +1631,7 @@ static int vine_graph_executor_handle_calls(struct vine_graph_executor *e)
 		if (call->node_id && !node) {
 			/* It was dropped and removed. */
 			if (call->request) {
-				vine_graph_executor_answer(e, call->request, VINE_GRAPH_READ_FAILED, NULL);
+				vine_graph_executor_answer(e, call->request, VINE_GRAPH_WAIT_FAILED, NULL);
 			}
 			vine_graph_executor_end_call(e, call);
 			continue;

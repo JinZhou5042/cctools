@@ -139,17 +139,15 @@ func (ex *Executor) Progress() Progress {
 // With returns an Executor of the same run that submits tasks with these settings.
 func (ex *Executor) With(s Settings) *Executor { return &Executor{ex.run, s} }
 
-// err returns why no wait can succeed anymore, or nil.
-func (r *run) err(ctx context.Context) error {
+// err returns why a wait that ended so cannot go on, or nil.
+func (r *run) err(ctx context.Context, how C.vine_graph_wait_t) error {
+	if how != C.VINE_GRAPH_WAIT_STOPPED {
+		return ctx.Err()
+	}
 	if why := C.vine_graph_executor_get_error(r.e); why != nil {
 		return errors.New(C.GoString(why))
 	}
-	select {
-	case <-r.ended:
-		return ErrClosed
-	default:
-		return ctx.Err()
-	}
+	return ErrClosed
 }
 
 // pin returns the address of a slice for C, which may keep it until p is unpinned.

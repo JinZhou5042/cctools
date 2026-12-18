@@ -721,7 +721,7 @@ void vine_graph_executor_process_vault(struct vine_graph_executor *e)
 		if (result == VINE_GRAPH_VAULT_STORED) {
 			vine_graph_executor_count_local(e, file);
 			if (set_remove(e->fetch_pending, file)) {
-				vine_graph_executor_answer_output(e, vine_graph_find_output(e->graph, file), VINE_GRAPH_READ_DONE);
+				vine_graph_executor_answer_output(e, vine_graph_find_output(e->graph, file), VINE_GRAPH_WAIT_DONE);
 			}
 			if (checkpoint) {
 				/* A copy anchors its node, which may let its ancestors be released, and the node too when a later run

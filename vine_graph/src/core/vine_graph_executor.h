@@ -17,10 +17,10 @@
  *     vine_graph_executor_submit(e, node, &task);
  *     w = vine_graph_executor_watch(e, 0);
  *     vine_graph_watch_add(w, node);
- *     while (!vine_graph_watch_next(w, 1000)) look whether to stop;
- *     if (vine_graph_executor_get_state(e, node) == VINE_GRAPH_STATE_COMPLETED)
- *         while (vine_graph_executor_read(e, node, 0, 1, 1000, &data) == VINE_GRAPH_READ_WAITING) look whether to stop;
- *     vine_graph_data_free(&data);
+ *     while (vine_graph_watch_next(w, 1000, &node) == VINE_GRAPH_WAIT_TIMEOUT) look whether to stop;
+ *     while ((how = vine_graph_executor_read(e, node, 0, 1, 1000, &data)) == VINE_GRAPH_WAIT_TIMEOUT) look whether to stop;
+ *     if (how == VINE_GRAPH_WAIT_DONE) use data and call vine_graph_data_free(&data);
+ *     if (how == VINE_GRAPH_WAIT_FAILED) vine_graph_executor_get_failure(e, node, &failure);
  *     vine_graph_watch_delete(w);
  *     vine_graph_executor_drop(e, node);
  *     vine_graph_executor_stop(e);
@@ -33,9 +33,9 @@
  * timeout takes a few microseconds and never waits for the Manager.
  *
  * Waiting. A call with a timeout in milliseconds ends when what it waits for happened, when the time passed, when the
- * executor was stopped, or when its thread got a signal. It then says that nothing happened yet, and the frontend calls
- * it again, or looks first at whatever its runtime wants it to look at. A runtime that cannot interrupt a thread in C
- * waits in slices as short as it wants to react. The timeout 0 only looks. The executor handles no signal, installs no
+ * run is over, or when its thread got a signal, and says which (vine_graph_wait_t). At a timeout or a signal the frontend
+ * looks at whatever its runtime wants it to look at and calls again. A runtime that cannot interrupt a thread in C waits
+ * in slices as short as it wants to react. The timeout 0 only looks. The executor handles no signal, installs no
  * handler, and never ends the process. The child of a fork shares nothing with the run, so there every call does
  * nothing and returns failure at once.
  *
@@ -150,7 +150,9 @@ typedef enum {
 				       * out of memory killer, or TaskVine reported that it exhausted its resources or its
 				       * sandbox. */
 	VINE_GRAPH_FAILURE_TIMEOUT,   /* It ran longer than the time limit of its profile. */
-	VINE_GRAPH_FAILURE_STEP	      /* The step of a client node failed, or a result that it reads could not be brought. */
+	VINE_GRAPH_FAILURE_STEP,      /* The step of a client node failed, or a result that it reads could not be brought. */
+	VINE_GRAPH_FAILURE_OUTPUT     /* It completed, but its Worker cannot send an output, such as a directory with an entry that nobody
+				       * can read. */
 } vine_graph_failure_t;
 
 /* Failures of a node's own task that the retries of its profile cover, as bits of vine_graph_profile.retry, besides a
@@ -164,6 +166,14 @@ typedef enum {
 #define VINE_GRAPH_RETRY_STATUS 75
 #define VINE_GRAPH_FAILURE_DATA "vine-graph-exception "
 #define VINE_GRAPH_RUNNER_BROKEN "vine-graph-library-could-not-start "
+
+/* How a call with a timeout ended. */
+typedef enum {
+	VINE_GRAPH_WAIT_TIMEOUT = 0, /* Nothing yet: the time passed, or a signal came. Call again. */
+	VINE_GRAPH_WAIT_DONE,	     /* It happened. */
+	VINE_GRAPH_WAIT_FAILED,	     /* It never will. Only a read ends so, and vine_graph_executor_get_failure() says why. */
+	VINE_GRAPH_WAIT_STOPPED	     /* The run is over: vine_graph_executor_get_error() says why it failed, or returns NULL after a stop. */
+} vine_graph_wait_t;
 
 /* A Manager of TaskVine, as taskvine.h declares it. */
 struct vine_manager;
@@ -243,15 +253,6 @@ struct vine_graph_progress {
 	uint64_t failed;
 	uint64_t cancelled;
 };
-
-/* What became of a read. */
-typedef enum {
-	VINE_GRAPH_READ_WAITING = 0, /* It is on its way. Read it again. */
-	VINE_GRAPH_READ_DONE,	     /* The data is there. */
-	VINE_GRAPH_READ_FAILED,	     /* The node failed or was cancelled, or the output was lost and cannot be computed again. */
-	VINE_GRAPH_READ_UNSENDABLE,  /* Its Worker cannot send it, such as a directory with an entry that nobody can read. */
-	VINE_GRAPH_READ_STOPPED	     /* The executor was stopped, the run failed as a whole, or the node or output is unknown. */
-} vine_graph_read_t;
 
 /* An output at the Manager: a small one as bytes, and a larger one or a directory as a path. */
 struct vine_graph_data {
@@ -482,9 +483,8 @@ void vine_graph_executor_drop_file(struct vine_graph_executor *e, const char *pa
  * A client node is handed out one last time, with ended set, once it completed, failed, or was cancelled, so the
  * frontend can forget what it keeps for it. A node that a second submission turned into a task is not. Steps that were
  * ended are taken in before the next is handed out, so one thread that does every step does them in the order of their
- * ids as far as they are ready. Return zero when no step was ready in time. This wait alone does not end early at a
- * signal. */
-uint64_t vine_graph_executor_next_step(struct vine_graph_executor *e, int timeout_ms, int *ended);
+ * ids as far as they are ready. This wait alone does not end early at a signal. */
+vine_graph_wait_t vine_graph_executor_next_step(struct vine_graph_executor *e, int timeout_ms, uint64_t *node, int *ended);
 
 /* End the step of a client node. With VINE_GRAPH_FAILURE_NONE the node completes, unless it has outputs, which only a
  * task can write. Otherwise it failed as the kind says, with a message as a runner would write it, its exit code with
@@ -518,21 +518,22 @@ struct vine_graph_watch *vine_graph_executor_watch(struct vine_graph_executor *e
  * handed out twice. Return zero, or -1 for an unknown node. */
 int vine_graph_watch_add(struct vine_graph_watch *w, uint64_t node);
 
-/* Return the next node of a watch that ended, in the order they ended, once each, or zero when none did in time. */
-uint64_t vine_graph_watch_next(struct vine_graph_watch *w, int timeout_ms);
+/* Hand out the next node of a watch that ended, in the order they ended, once each. After the end of the run it first
+ * hands out those that ended before. Node is zero unless the call returns DONE. */
+vine_graph_wait_t vine_graph_watch_next(struct vine_graph_watch *w, int timeout_ms, uint64_t *node);
 
 /* Free a watch, before its executor is deleted. */
 void vine_graph_watch_delete(struct vine_graph_watch *w);
 
-/* Wait until every submitted node ended, hidden ones included. Return how many did not. */
-uint64_t vine_graph_executor_drain(struct vine_graph_executor *e, int timeout_ms);
+/* Wait until every submitted node ended, hidden ones included. */
+vine_graph_wait_t vine_graph_executor_drain(struct vine_graph_executor *e, int timeout_ms);
 
 /* Bring an output of a node to the Manager and return it, also of a node that did not end yet. It goes ahead of every
  * other copy and beyond the limits of the vault, and the node runs again when the output was released or lost. A read
  * that did not wait long enough goes on, and the next one finds what it brought. keep says whether the outputs of the
  * node are kept until it is dropped, which a frontend wants that may be asked for them again. The caller frees what
  * DONE returns in d with vine_graph_data_free(), and d is empty otherwise. */
-vine_graph_read_t vine_graph_executor_read(struct vine_graph_executor *e, uint64_t node, int output, int keep, int timeout_ms, struct vine_graph_data *d);
+vine_graph_wait_t vine_graph_executor_read(struct vine_graph_executor *e, uint64_t node, int output, int keep, int timeout_ms, struct vine_graph_data *d);
 
 /* Put what a read returned at a local path of the caller's choice, and return zero or an errno. Directories on the way
  * are made. A file is linked where that works and copied otherwise, as a lasting one is, and replaces a file that is
@@ -556,9 +557,9 @@ int vine_graph_name_files(struct vine_graph_input *inputs, int count, const char
  * other outputs fails and says so. Text that is put into a command is quoted by the frontend. */
 char *vine_graph_command_text(const char *command, const char *const *outputs, int output_count, size_t limit);
 
-/* Fill s with what the executor measures. Return zero, or -1 when the run thread did not answer in time, as while it
- * receives a file from a Worker that hangs. */
-int vine_graph_executor_get_stats(struct vine_graph_executor *e, int timeout_ms, struct vine_graph_stats *s);
+/* Fill s with what the executor measures, which may take long while the run thread receives a file from a Worker that
+ * hangs. */
+vine_graph_wait_t vine_graph_executor_get_stats(struct vine_graph_executor *e, int timeout_ms, struct vine_graph_stats *s);
 
 #ifdef __cplusplus
 }

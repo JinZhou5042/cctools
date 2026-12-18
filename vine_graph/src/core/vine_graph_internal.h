@@ -107,7 +107,7 @@ struct vine_graph_request {
 	uint64_t step;			 // the client node that waits for the output, or 0 for a caller
 	int output;			 // which output
 	int answered;
-	int result; // a vine_graph_read_t, or what applying a setting returned
+	int result; // a vine_graph_wait_t
 	struct vine_graph_data data;
 	struct vine_graph_stats stats;
 };

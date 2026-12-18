@@ -100,7 +100,7 @@ struct vine_graph_node {
 	int output_count;		    // outputs that the submission named
 	char *name;			    // owned name for messages, or NULL
 	uint64_t failure_source_id;	    // the node whose own failure made this one fail, or 0
-	struct vine_graph_own_failure *own; // why the node failed, set only on a failure source
+	struct vine_graph_own_failure *own; // why the node failed or cannot send an output, set only on a failure source
 	struct vine_graph_waiter *waiters;  // watches that wait for the node to end
 
 	/* Of the run thread. */

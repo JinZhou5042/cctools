@@ -9,7 +9,6 @@ package vg
 import "C"
 
 import (
-	"cmp"
 	"context"
 	"encoding/json/jsontext"
 	"encoding/json/v2"
@@ -231,14 +230,15 @@ func (ex *Executor) AsCompleted(ctx context.Context, tasks ...*Task) iter.Seq2[*
 			C.vine_graph_watch_add(w, node)
 		}
 		for len(waiting) > 0 {
-			node := C.vine_graph_watch_next(w, slice)
-			if node != 0 {
+			var node C.uint64_t
+			how := C.vine_graph_watch_next(w, slice, &node)
+			if how == C.VINE_GRAPH_WAIT_DONE {
 				t := waiting[node]
 				delete(waiting, node)
 				if !yield(t, t.failure()) {
 					return
 				}
-			} else if err := ex.err(ctx); err != nil {
+			} else if err := ex.err(ctx, how); err != nil {
 				yield(nil, err)
 				return
 			}
@@ -300,18 +300,16 @@ func (o *Output) fetch(ctx context.Context, use func(*C.struct_vine_graph_data) 
 	t := o.task
 	for {
 		var d C.struct_vine_graph_data
-		switch C.vine_graph_executor_read(t.ex.e, t.node, C.int(o.index), 1, slice, &d) {
-		case C.VINE_GRAPH_READ_DONE:
+		switch how := C.vine_graph_executor_read(t.ex.e, t.node, C.int(o.index), 1, slice, &d); how {
+		case C.VINE_GRAPH_WAIT_DONE:
 			defer C.vine_graph_data_free(&d)
 			return use(&d)
-		case C.VINE_GRAPH_READ_WAITING:
-			if err := t.ex.err(ctx); err != nil {
+		case C.VINE_GRAPH_WAIT_FAILED:
+			return t.failure()
+		default:
+			if err := t.ex.err(ctx, how); err != nil {
 				return err
 			}
-		case C.VINE_GRAPH_READ_UNSENDABLE:
-			return errors.New("the Worker cannot send the output")
-		default:
-			return cmp.Or(t.failure(), t.ex.err(ctx), ErrClosed)
 		}
 	}
 }

@@ -131,7 +131,7 @@ static struct vine_graph_input *vine_graph_inputs_of(PyObject *list, int *count)
 
 %apply const struct vine_graph_task *t { const struct vine_graph_task *library };
 
-/* A read returns a tuple of its vine_graph_read_t, the bytes or the path of the output or None, whether the owner may
+/* A read returns a tuple of its vine_graph_wait_t, the bytes or the path of the output or None, whether the owner may
  * execute it, and whether the path is lasting. */
 %typemap(in, numinputs=0) struct vine_graph_data *d (struct vine_graph_data data)
 {
@@ -230,6 +230,14 @@ static struct vine_graph_input *vine_graph_inputs_of(PyObject *list, int *count)
 	}
 }
 %apply int *OUTPUT { int *ended };
+%typemap(in, numinputs=0) uint64_t *node (uint64_t node)
+{
+	$1 = &node;
+}
+%typemap(argout) uint64_t *node
+{
+	%append_output(PyLong_FromUnsignedLongLong(*$1));
+}
 %immutable vine_graph_failure::name;
 %immutable vine_graph_failure::history;
 %immutable vine_graph_failure::message;
