@@ -325,6 +325,12 @@ With `vg.Executor(store="~/.cache/my-project")`, a task set to `cache=True`
 whose function, arguments, and input files are unchanged takes its earlier
 result instead of running. Delete the directory to forget the results.
 
+The function counts with everything it can reach, which is the code of the main
+program that it uses and the files of your own modules that it imports, directly
+or through others. A module that changed while the Executor was open is not
+trusted, so its tasks run. Tasks whose code imports modules by a computed name
+are never cached.
+
 ### How long results are kept
 
 Results that were read, and those of tasks nothing reads, are kept while the

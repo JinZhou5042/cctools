@@ -207,7 +207,7 @@ class Executor:
         self._lock = _Lock()  # held while tasks go live
         # node of a task whose failure an error named -> its Task, while it exists (_source_of())
         self._known = weakref.WeakValueDictionary()
-        store = None if store is None else _store_module.Store(store)
+        store = None if store is None else _store_module.Store(store, library_files)
         if local:
             # A local runner has no Manager, so it takes only what it uses.
             self._runner = _Local(output_dir=output_dir, shared=shared, store=store)
