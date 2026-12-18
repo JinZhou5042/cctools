@@ -30,6 +30,7 @@ import (
 	"errors"
 	"fmt"
 	"runtime"
+	"syscall"
 	"time"
 	"unsafe"
 )
@@ -55,6 +56,7 @@ type Options struct {
 	Port, LastPort int               // the range of ports to use, where a zero Port is any and a zero LastPort is Port
 	Name           string            // the name in the catalog of TaskVine, if any
 	SSL            bool              // whether to talk to Workers over SSL
+	Store          string            // a directory that keeps the outputs of tasks with Settings.Cache for every program
 	Tune           map[string]string // settings of the graph and of TaskVine, such as "max-retries"
 }
 
@@ -66,6 +68,7 @@ type Settings struct {
 	TimeLimit   time.Duration // in whole seconds
 	Retries     int           // new attempts after an error, a limit that was passed, or a lost Worker
 	Keep        bool          // keep the outputs while the program holds the Task, also after other tasks read them
+	Cache       bool          // take the outputs from Options.Store, or keep them there, if all that it reads is cached too
 }
 
 // Progress counts the tasks by how far they are.
@@ -104,6 +107,12 @@ func Open(o Options) (*Executor, error) {
 		close(r.ended)
 	}()
 	ex := &Executor{run: r}
+	if o.Store != "" {
+		if why := C.vine_graph_executor_set_store(r.e, text(&p, o.Store)); why != 0 {
+			ex.Close()
+			return nil, fmt.Errorf("store %s: %w", o.Store, syscall.Errno(why))
+		}
+	}
 	for name, value := range o.Tune {
 		if why := C.vine_graph_executor_tune(r.e, text(&p, name), text(&p, value)); why != nil {
 			ex.Close()
