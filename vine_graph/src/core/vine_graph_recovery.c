@@ -230,13 +230,13 @@ void vine_graph_executor_keep_parents(struct vine_graph_executor *e, struct vine
 	}
 }
 
-/* Return non-zero when the vault will not get an output of the node, so that it can never be anchored. */
+/* Return non-zero when the vault will not get an output of the node, which it refused or which was lost before. */
 static int vine_graph_executor_stays_exposed(struct vine_graph_executor *e, const struct vine_graph_node *node)
 {
 	int unsendable = !e->checkpoint_outputs;
 	for (int i = 0; i < node->outputs.count && !unsendable; i++) {
 		const struct vine_graph_mount *mount = node->outputs.items[i];
-		unsendable = mount->unsendable;
+		unsendable = mount->unsendable || (!mount->local && !vine_temp_exists_somewhere(e->manager, mount->file));
 	}
 	return unsendable;
 }
@@ -687,6 +687,9 @@ static int vine_graph_executor_admit_checkpoints(struct vine_graph_executor *e, 
 			if (producer && producer->sync_wait && producer->state != VINE_GRAPH_NODE_RERUNNING) {
 				vine_graph_executor_start_restore(e, producer, file, 0);
 				vine_graph_executor_submit_task(e, producer);
+			} else if (producer && e->journal) {
+				/* A node that only a later run needs waited for this copy. */
+				vine_graph_executor_release_from(e, producer, 1);
 			}
 		}
 		set_remove(e->yielded, file);

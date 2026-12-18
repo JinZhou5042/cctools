@@ -221,7 +221,7 @@ struct vine_graph_input {
 #define VINE_GRAPH_TASK_RUNNER 1 /* The command runs functions of the frontend (see the runners above). */
 #define VINE_GRAPH_TASK_CLIENT 2 /* The frontend does a step of its own for the node (see vine_graph_executor_next_step()). */
 #define VINE_GRAPH_TASK_WANTED 4 /* Keep its outputs until it is dropped, whatever reads them. */
-#define VINE_GRAPH_TASK_HIDDEN 8 /* It is no task of the program, so vine_graph_executor_get_progress() leaves it out. */
+#define VINE_GRAPH_TASK_HIDDEN 8 /* It is no task of the program: progress leaves it out, and its end releases nothing that nobody else read. */
 
 /* What a node runs. Zero is the default of every member, so a task of zeros calls the function of the library on one
  * core. */

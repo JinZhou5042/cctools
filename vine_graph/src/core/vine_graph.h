@@ -43,6 +43,7 @@ struct vine_graph_mount {
 	struct vine_graph_node *node;	  // borrowed node that writes the file, or NULL on an input that no node writes
 	unsigned local : 1;		  // on an output, a vault copy exists and is counted in the node's local_outputs
 	unsigned unsendable : 1;	  // on an output, the vault cannot take it, as it takes no directory
+	unsigned copying : 1;		  // on an output, a task copies it to the Manager for a read
 	unsigned after : 1;		  // on an input, it only orders the node after its producer: never sent to the task
 	unsigned owned : 1;		  // on an input, the node owns the declaration, which goes with it
 	int index;			  // on an output, its position among the outputs of the node
@@ -116,7 +117,7 @@ struct vine_graph_node {
 	unsigned asked : 1;	    // runs again because the frontend asked for it after its release
 	unsigned let_go : 1;	    // the frontend no longer needs the node, which is removed once every child was removed
 	unsigned wanted : 1;	    // the frontend asked for its outputs and may ask again, so they are kept until it lets go
-	unsigned has_reader : 1;    // a node that reads it was submitted at some time
+	unsigned has_reader : 1;    // a node that reads it and is not hidden was submitted at some time
 	unsigned reading : 1;	    // submitted and not finished, so counted in each parent's readers
 	unsigned unfit : 1;	    // waited for more than the largest Worker had at the last check
 	unsigned runner : 1;	    // its command runs a function of the frontend and reports as a call of the library does

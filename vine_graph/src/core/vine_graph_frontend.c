@@ -1240,6 +1240,7 @@ static void vine_graph_executor_start_copy(struct vine_graph_executor *e, struct
 	vine_task_set_cores(task, 1);
 	vine_task_set_priority(task, VINE_GRAPH_RESTORE_PRIORITY);
 	itable_insert(e->copy_tasks, (uint64_t)vine_submit(e->manager, task), copy);
+	vine_graph_find_output(e->graph, file)->copying = 1;
 }
 
 /* Say why the outputs of a completed node cannot be read, unless something else did before. */
@@ -1263,6 +1264,10 @@ void vine_graph_executor_handle_copy(struct vine_graph_executor *e, struct vine_
 {
 	/* The Manager reports success even if it could not write the target, and then the target is not available. */
 	int success = vine_task_get_result(task) == VINE_RESULT_SUCCESS && vine_task_get_exit_code(task) == 0 && copy->target->state == VINE_FILE_STATE_AVAILABLE;
+	struct vine_graph_mount *output = vine_graph_find_output(e->graph, copy->source);
+	if (output) {
+		output->copying = 0;
+	}
 	if (success && set_remove(e->fetch_pending, copy->source)) {
 		itable_insert(e->copies, (uint64_t)(uintptr_t)copy->source, xxstrdup(copy->path));
 		vine_graph_executor_answer_output(e, vine_graph_find_output(e->graph, copy->source), VINE_GRAPH_WAIT_DONE);
@@ -1379,7 +1384,10 @@ static vine_graph_fetch_result_t vine_graph_executor_fetch_one(struct vine_graph
 		return VINE_GRAPH_FETCH_DONE;
 	}
 	if (vine_graph_find_output(e->graph, file)->unsendable && vine_temp_exists_somewhere(e->manager, file)) {
-		vine_graph_executor_start_copy(e, file, 0);
+		/* A caller that waits in slices asks again while the copy is made. */
+		if (!vine_graph_find_output(e->graph, file)->copying) {
+			vine_graph_executor_start_copy(e, file, 0);
+		}
 		return VINE_GRAPH_FETCH_DONE;
 	}
 	char *name = vine_graph_executor_saved_name(e, file);
