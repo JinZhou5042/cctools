@@ -28,7 +28,7 @@ from .runner import (
 # The shell command line of a Python task that runs as a standard task, as a task of a Function with GPUs does
 # (library.run_standalone()). The shell does not exec Python, so a Python killed by signal N exits with 128 + N, which C
 # tells apart from an exit status.
-_STANDALONE_LINE = "python -c 'from ndcctools.taskvine.vine_graph import library; library.run_standalone()'; exit $?"
+_STANDALONE_LINE = "python -c 'from ndcctools.taskvine.vine_graph import library; library.run_standalone()'"
 
 
 # Bytes up to which a serialized function or argument travels inside the manifest of its task. Larger objects become

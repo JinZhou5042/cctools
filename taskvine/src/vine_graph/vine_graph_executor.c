@@ -19,6 +19,7 @@
 #include "hash_table.h"
 #include "macros.h"
 #include "mkdir_recursive.h"
+#include "path.h"
 #include "path_disk_size_info.h"
 #include "priority_queue.h"
 #include "progress_bar.h"
@@ -1289,10 +1290,15 @@ uint64_t vine_graph_executor_add_file(struct vine_graph_executor *e, const char 
 	if (!path) {
 		return 0;
 	}
-	char *key = string_format("%d:%s", flags, path);
+	/* A relative path counts from the directory of the caller at this moment. */
+	char *directory = (flags & VINE_GRAPH_FILE_URL) || path[0] == '/' ? NULL : path_getcwd();
+	char *full = directory ? string_format("%s/%s", directory, path) : xxstrdup(path);
+	free(directory);
+	char *key = string_format("%d:%s", flags, full);
 	struct vine_graph_source *made = calloc(1, sizeof(*made));
 	if (!made || !vine_graph_executor_enter(e)) {
 		free(made);
+		free(full);
 		free(key);
 		return 0;
 	}
@@ -1301,7 +1307,8 @@ uint64_t vine_graph_executor_add_file(struct vine_graph_executor *e, const char 
 		source = made;
 		made = NULL;
 		source->id = ++e->last_source_id;
-		source->path = xxstrdup(path);
+		source->path = full;
+		full = NULL;
 		source->flags = flags;
 		itable_insert(e->sources, source->id, source);
 		hash_table_insert(e->source_ids, key, source);
@@ -1310,6 +1317,7 @@ uint64_t vine_graph_executor_add_file(struct vine_graph_executor *e, const char 
 	uint64_t id = source->id;
 	vine_graph_executor_unlock(e);
 	free(made);
+	free(full);
 	free(key);
 	return id;
 }
@@ -3946,8 +3954,13 @@ static void vine_graph_executor_link_submission(struct vine_graph_executor *e, s
 	}
 	node->runner = (t->flags & VINE_GRAPH_TASK_RUNNER) != 0;
 	node->wanted |= (t->flags & VINE_GRAPH_TASK_WANTED) != 0;
-	if (t->command && vine_graph_set_command(e->graph, node, t->command) != 0 && !error) {
-		error = xxstrdup("its command could not be kept");
+	if (t->command) {
+		/* The shell has to outlive the last program of the command, since it is what reports a signal as 128 + N. */
+		char *command = string_format("%s\nexit $?", t->command);
+		if (vine_graph_set_command(e->graph, node, command) != 0 && !error) {
+			error = xxstrdup("its command could not be kept");
+		}
+		free(command);
 	}
 	char *unmounted = vine_graph_executor_mount_inputs(e, node, t);
 	if (error) {
