@@ -1640,6 +1640,9 @@ static int retrieve_ready_task(struct vine_manager *q, struct vine_task *t, doub
 	} else if (has_failed_origin_input(q, t)) {
 		debug(D_VINE, "task %d has an input that keeps failing at its origin", t->task_id);
 		result = VINE_RESULT_INPUT_MISSING;
+	} else if (t->max_retries > 0 && t->try_count > t->max_retries) {
+		debug(D_VINE, "task %d has used all its retries", t->task_id);
+		result = VINE_RESULT_MAX_RETRIES;
 	}
 	if (q->fixed_location_in_queue && t->has_fixed_locations) {
 		if (!vine_schedule_check_fixed_location(q, t)) {
