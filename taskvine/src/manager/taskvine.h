@@ -512,12 +512,6 @@ int vine_task_set_monitor_output(struct vine_task *t, const char *monitor_output
 
 const char *vine_task_get_state(struct vine_task *t);
 
-/** Return the original task id that a recovery task is restoring.
-@param t A task object.
-@return The source task id for a recovery task, or zero for non-recovery tasks.
-*/
-int vine_task_get_recovery_source_task_id(struct vine_task *t);
-
 /** Get the command line of the task.
 @param t A task object.
 @return The command line set by @ref vine_task_create.
@@ -776,12 +770,6 @@ vine_file_type_t vine_file_type(struct vine_file *f);
 @return The cached name, or null.
 */
 const char *vine_file_cached_name(struct vine_file *f);
-
-/** Return non-zero if a file is currently being recovered.
-@param f A file object.
-@return Non-zero if the file is currently being recovered.
-*/
-int vine_file_is_recovering(struct vine_file *f);
 
 /** Get the number of replicas of a file.
 @param m A manager object
@@ -1262,11 +1250,6 @@ int vine_enable_peer_transfers(struct vine_manager *m);
 
 /** Disable taskvine peer transfers to be scheduled by the manager **/
 int vine_disable_peer_transfers(struct vine_manager *m);
-
-/** Enable external recovery handling by returning recovery tasks from vine_wait.
-The application deletes each returned recovery task with @ref vine_task_delete.
-By default, recovery tasks are handled internally by the manager. **/
-int vine_enable_external_recovery_handling(struct vine_manager *m);
 
 /** Enable recovery tasks, which run again the tasks whose temporary files were lost. This is the default.
 Applies to tasks submitted from now on. **/

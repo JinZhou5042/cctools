@@ -57,9 +57,9 @@ struct vine_graph_node {
 
 	unsigned submitted : 1;	     // set once the node is linked, after which its mounts are fixed
 	unsigned completed : 1;	     // set once the node's own task succeeds
-	unsigned released : 1;	     // temporary outputs pruned; cleared when a recovery task restores them
+	unsigned released : 1;	     // temporary outputs pruned; cleared when a restore writes them again
 	unsigned restoring : 1;	     // a new task of this completed node is recomputing its outputs
-	unsigned rerun_waits : 1;    // its new task waits until the task that still writes its outputs returns
+	unsigned asked : 1;	     // restoring, because the frontend asked for it after its release
 	unsigned failed : 1;	     // the node cannot complete, or its outputs cannot be restored
 	unsigned let_go : 1;	     // the frontend no longer needs the node, which is removed once every child was removed
 	unsigned kept : 1;	     // ran again after its release, and kept until the frontend lets it go (never released meanwhile)

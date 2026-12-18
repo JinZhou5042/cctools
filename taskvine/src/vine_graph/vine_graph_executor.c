@@ -25,6 +25,7 @@
 #include "vine_file.h"
 #include "vine_manager.h"
 #include "vine_manager_data_service.h"
+#include "vine_task.h"
 #include "vine_temp.h"
 
 /* Dropped nodes removed per step of vine_graph_executor_wait(). A frontend that drops many nodes at once removes the
@@ -76,6 +77,10 @@ struct vine_graph_id_queue {
 /* Seconds of checkpoint-rate-limit that may be saved up while no checkpoint starts, which bounds the burst after it. */
 #define VINE_GRAPH_RATE_BURST_SECONDS 1
 
+/* Added to the priority of a task that restores lost outputs, so it goes ahead of every other task. It is above any
+ * input size, depth, or time that orders the others. */
+#define VINE_GRAPH_RESTORE_PRIORITY 1e18
+
 /* Counts of one durability measurement window. Large outputs are those above VINE_DATA_INLINE_BYTES, which the vault
  * receives over connections of their own. Small outputs come inline and are always anchored, because the inline
  * receive costs little and also delivers them with the tasks that read them. */
@@ -120,7 +125,6 @@ struct vine_graph_executor {
 	timestamp_t checkpoint_retry_time;	 // when failed files are requeued, so a lost source is not retried at once
 	struct set *checkpoint_pending;		 // queued or in-flight files; release withdraws them, and the queue drops
 						 // files that are no longer pending when they reach its head
-	struct set *checkpoint_parked;		 // pending files with no replica anywhere, queued again once recreated
 	uint64_t checkpoint_sequence;		 // completion order used to break equal checkpoint priorities
 
 	struct set *fetch_pending;		    // borrowed pinned outputs requested at the Manager and not in the vault yet
@@ -250,7 +254,6 @@ struct vine_graph_executor *vine_graph_executor_create(struct vine_manager *mana
 	e->checkpoint_completed = list_create();
 	e->checkpoint_failed = list_create();
 	e->checkpoint_pending = set_create(0);
-	e->checkpoint_parked = set_create(0);
 	e->yield_us = VINE_GRAPH_CHECKPOINT_YIELD_DEFAULT * 1000000ULL;
 	e->held = set_create(0);
 	e->yielded = set_create(0);
@@ -274,22 +277,14 @@ struct vine_graph_executor *vine_graph_executor_create(struct vine_manager *mana
 	e->time_first_task_dispatched = UINT64_MAX;
 	e->cut_setting = -1;
 	e->window.start = e->window.sampled = timestamp_get();
-	/* Recovery completions are returned to the executor, which releases ancestors behind them. */
-	vine_enable_external_recovery_handling(manager);
+	/* The graph runs nodes again itself when their outputs are lost. */
+	vine_disable_recovery_tasks(manager);
 	return e;
 }
 
 static void vine_graph_executor_undeclare_owned(struct vine_graph_executor *e, struct vine_graph_node *node);
 
-/* Delete a recovery task that the Manager returned, whose reference the executor receives. */
-static void vine_graph_executor_release_returned(struct vine_task *task)
-{
-	if (task && vine_task_get_recovery_source_task_id(task) > 0) {
-		vine_task_delete(task);
-	}
-}
-
-/* Stop only this run's tasks, including Manager-created recovery tasks, before undeclaring their files. */
+/* Stop only this run's tasks, before undeclaring their files. */
 static void vine_graph_executor_cancel_tasks(struct vine_graph_executor *e)
 {
 	struct list *tasks = list_create();
@@ -297,16 +292,14 @@ static void vine_graph_executor_cancel_tasks(struct vine_graph_executor *e)
 	uint64_t id;
 	ITABLE_ITERATE(e->manager->tasks, id, task)
 	{
-		int source_id = vine_task_get_recovery_source_task_id(task);
-		if (itable_lookup(e->task_id_to_node, source_id > 0 ? (uint64_t)source_id : id)) {
-			list_push_tail(tasks, vine_task_addref(task));
-			vine_cancel_by_task_id(e->manager, vine_task_get_id(task));
+		if (itable_lookup(e->task_id_to_node, id)) {
+			list_push_tail(tasks, (void *)(uintptr_t)id);
+			vine_cancel_by_task_id(e->manager, (int)id);
 		}
 	}
 	/* The Manager puts each cancelled task at the head of its retrieved list, so the newest is collected first. */
-	while ((task = list_pop_tail(tasks))) {
-		vine_graph_executor_release_returned(vine_wait_for_task_id(e->manager, vine_task_get_id(task), 0));
-		vine_task_delete(task);
+	while ((id = (uint64_t)(uintptr_t)list_pop_tail(tasks))) {
+		vine_wait_for_task_id(e->manager, (int)id, 0);
 	}
 	list_delete(tasks);
 }
@@ -380,7 +373,6 @@ void vine_graph_executor_delete(struct vine_graph_executor *e)
 		list_delete(queued[i]);
 	}
 	set_delete(e->checkpoint_pending);
-	set_delete(e->checkpoint_parked);
 	struct vine_graph_hold *hold;
 	while ((hold = list_pop_head(e->holds))) {
 		vine_file_delete(hold->file);
@@ -665,7 +657,7 @@ uint64_t vine_graph_executor_add_output(struct vine_graph_executor *e, uint64_t 
 	return vine_graph_add_mount(e->graph, node_id, file_id, task_path, 1) ? file_id : 0;
 }
 
-static int vine_graph_executor_submit_task(struct vine_graph_executor *e, struct vine_graph_node *node);
+static void vine_graph_executor_submit_task(struct vine_graph_executor *e, struct vine_graph_node *node);
 static void vine_graph_executor_fail_node(struct vine_graph_executor *e, struct vine_graph_node *node, uint64_t source_id, vine_graph_failure_t failure, char *error);
 static struct vine_graph_node *vine_graph_executor_find_failed_parent(struct vine_graph_executor *e, struct vine_graph_node *node);
 
@@ -872,6 +864,7 @@ static double vine_graph_executor_priority(struct vine_graph_executor *e, struct
 
 static void vine_graph_executor_fail_node(struct vine_graph_executor *e, struct vine_graph_node *node, uint64_t source_id, vine_graph_failure_t failure, char *error);
 static void vine_graph_executor_reader_start(struct vine_graph_executor *e, struct vine_graph_node *node);
+static void vine_graph_executor_forget_checkpoint(struct vine_graph_executor *e, struct vine_file *file);
 static struct vine_graph_node *vine_graph_executor_find_failed_parent(struct vine_graph_executor *e, struct vine_graph_node *node);
 
 /* Queue a node for a report to the frontend. The entry keeps the node's structure until the report. */
@@ -935,26 +928,39 @@ static vine_manager_checkpoint_result_t vine_graph_executor_start_checkpoint(str
 	return result;
 }
 
-/* Submit a new task for a node. The task runs the node function in the library, as a call that occupies the cores of
- * its profile in slots of the library, or the node's command as a standard task with what its profile requests, with
- * every mount. A node that reads an output of a failed parent that exists nowhere fails instead, because its task would
- * wait forever. Return zero, or -1 after failing the node. */
-static int vine_graph_executor_submit_task(struct vine_graph_executor *e, struct vine_graph_node *node)
+/* Reset an output that a new task will write. */
+static void vine_graph_executor_reset_output(struct vine_graph_executor *e, struct vine_file *file)
 {
+	vine_graph_executor_forget_checkpoint(e, file);
+	vine_temp_reset(e->manager, file);
+}
+
+/* Return non-zero when the next task of a node writes this output. A completed node runs again to restore only the
+ * outputs that exist nowhere, and those that its last task wrote if that task failed. */
+static int vine_graph_executor_writes_output(struct vine_graph_executor *e, struct vine_graph_node *node, struct vine_file *file)
+{
+	if (!node->completed) {
+		return 1;
+	}
+	if (node->task && file->original_producer_task_id == node->task_id) {
+		return 1;
+	}
+	return !vine_temp_exists_somewhere(e->manager, file);
+}
+
+/* Submit one new task for a node. The task runs the node function in the library, as a call that occupies the cores of
+ * its profile in slots of the library, or the node's command as a standard task with what its profile requests. A node
+ * that reads an output of a failed parent that exists nowhere fails instead, because its task would wait forever.
+ * Return zero, or -1 after failing the node. */
+static int vine_graph_executor_submit_attempt(struct vine_graph_executor *e, struct vine_graph_node *node)
+{
+	if (node->failed) {
+		return -1;
+	}
 	struct vine_graph_node *failed_parent = vine_graph_executor_find_failed_parent(e, node);
 	if (failed_parent) {
 		vine_graph_executor_fail_node(e, node, failed_parent->failure_source_id, VINE_GRAPH_FAILURE_NONE, NULL);
 		return -1;
-	}
-	/* A file has one creator: a node that runs again makes its new task the creator of its outputs, dropping what
-	 * the earlier attempt left (replicas, recovery task, size). The outputs of a node share their writer, so the
-	 * first one answers for all. The Manager refuses while the node's last task or its recovery task may still write
-	 * them, and would refuse the new task too. The graph asks for no such run, and if one comes the node waits for
-	 * that writer and runs again when it returns without the outputs. */
-	if (node->task_id && node->outputs.count > 0 && !vine_temp_reset(e->manager, ((struct vine_graph_mount *)node->outputs.items[0])->file)) {
-		debug(D_VINE, "node %" PRIu64 " waits to run again while a task still writes its outputs", node->node_id);
-		node->rerun_waits = 1;
-		return 0;
 	}
 	const char *command = vine_graph_get_command(e->graph, node);
 	struct vine_task *task = vine_task_create(command ? command : e->function_name);
@@ -1011,12 +1017,25 @@ static int vine_graph_executor_submit_task(struct vine_graph_executor *e, struct
 	}
 	for (int i = 0; i < node->outputs.count; i++) {
 		mount = node->outputs.items[i];
-		if (node->task_id && i > 0) {
-			vine_temp_reset(e->manager, mount->file);
+		if (!vine_graph_executor_writes_output(e, node, mount->file)) {
+			continue;
+		}
+		/* A file has one writer, so a new task can write an output only after a reset. */
+		if (node->task_id) {
+			vine_graph_executor_reset_output(e, mount->file);
 		}
 		mounted = mounted && vine_task_add_output(task, mount->file, mount->task_path, VINE_TRANSFER_ALWAYS);
 	}
-	vine_task_set_priority(task, vine_graph_executor_priority(e, node));
+	double priority = vine_graph_executor_priority(e, node);
+	if (node->completed) {
+		priority += VINE_GRAPH_RESTORE_PRIORITY;
+	}
+	if (node->task && vine_task_get_result(node->task) == VINE_RESULT_INPUT_MISSING) {
+		/* The last task only lacked an input, so this one continues its tries, which count the lost workers. */
+		task->try_count = node->task->try_count;
+		priority = node->task->user_priority;
+	}
+	vine_task_set_priority(task, priority);
 	int task_id = mounted ? vine_submit(e->manager, task) : 0;
 	if (task_id <= 0) {
 		vine_task_delete(task);
@@ -1024,8 +1043,7 @@ static int vine_graph_executor_submit_task(struct vine_graph_executor *e, struct
 		return -1;
 	}
 
-	/* The Manager keeps its own reference while the task is active. A finished attempt is no longer needed. */
-	vine_task_delete(node->task);
+	/* The Manager keeps its own reference while the task is active. */
 	node->task = task;
 	node->task_id = task_id;
 	itable_insert(e->task_id_to_node, (uint64_t)task_id, (void *)(uintptr_t)node->node_id);
@@ -1044,22 +1062,49 @@ static int vine_graph_executor_submit_task(struct vine_graph_executor *e, struct
 	 * queue, and the task fetches it from a peer. */
 	for (int i = 0; i < node->inputs.count; i++) {
 		mount = node->inputs.items[i];
-		if (!mount->after && set_lookup(e->checkpoint_pending, mount->file) && !set_lookup(e->checkpoint_parked, mount->file) && vine_graph_executor_rate_allows(e)) {
+		if (!mount->after && set_lookup(e->checkpoint_pending, mount->file) && vine_graph_executor_rate_allows(e)) {
 			vine_graph_executor_start_checkpoint(e, mount->file, 1);
 		}
 	}
 	return 0;
 }
 
-/* Map a returned task to the id of its node, or zero for a task of no node. A recovery task maps to the node whose task
- * it copies. */
-static uint64_t vine_graph_executor_node_id_from_task(struct vine_graph_executor *e, struct vine_task *task)
+/* Mark a completed node to run again because its output file exists nowhere. asked tells that the frontend asked for
+ * the output, or for one of a descendant, rather than that only a loss needs it. */
+static void vine_graph_executor_start_restore(struct vine_graph_node *node, struct vine_file *file, int asked)
 {
-	int task_id = vine_task_get_recovery_source_task_id(task);
-	if (task_id <= 0) {
-		task_id = vine_task_get_id(task);
+	debug(D_VINE, "node %" PRIu64 " runs again to restore %s", node->node_id, vine_file_cached_name(file));
+	node->restoring = 1;
+	node->asked = asked && node->released;
+}
+
+/* Submit a new task for a node, and run again the completed producers of the inputs that exist nowhere, and theirs in
+ * turn. All are submitted at once, and the Manager holds each task until its inputs exist. */
+static void vine_graph_executor_submit_task(struct vine_graph_executor *e, struct vine_graph_node *node)
+{
+	struct list *restores = NULL;
+	while (node) {
+		int submitted = vine_graph_executor_submit_attempt(e, node) == 0;
+		for (int i = 0; submitted && i < node->inputs.count; i++) {
+			struct vine_graph_mount *mount = node->inputs.items[i];
+			struct vine_graph_node *producer = mount->after ? NULL : vine_graph_get_producer(e->graph, mount->file);
+			if (!producer || !producer->completed || vine_temp_exists_somewhere(e->manager, mount->file)) {
+				continue;
+			}
+			if (!producer->restoring) {
+				/* An unfinished node reads a released output only if it was submitted after the release. */
+				vine_graph_executor_start_restore(producer, mount->file, node->completed ? node->asked : 1);
+				restores = restores ? restores : list_create();
+				list_push_tail(restores, producer);
+			} else if (mount->file->state == VINE_FILE_STATE_AVAILABLE) {
+				/* The running restore does not write this output, so the producer runs once more after it. The reset
+				 * makes the readers wait meanwhile. */
+				vine_graph_executor_reset_output(e, mount->file);
+			}
+		}
+		node = restores ? list_pop_head(restores) : NULL;
 	}
-	return task_id > 0 ? (uint64_t)(uintptr_t)itable_lookup(e->task_id_to_node, (uint64_t)task_id) : 0;
+	list_delete(restores);
 }
 
 /* After a node completes, submit each child whose parents have now all completed. The ready children are collected
@@ -1100,16 +1145,6 @@ static void vine_graph_executor_sync_release(struct vine_graph_executor *e, stru
 /*************************************************************/
 /* Release and checkpoints */
 /*************************************************************/
-
-/* Return non-zero while a recovery task is recreating the node's temporary outputs. When a task is submitted, the
- * Manager gives each of its temporary outputs the same recovery task, a copy of that task, and every task of a node
- * writes all of the node's outputs, which are temporary. So the outputs of a node share one recovery task, and its
- * first output tells the state of all of them in O(1). */
-static int vine_graph_node_is_recovering(const struct vine_graph_node *node)
-{
-	struct vine_graph_mount *mount = node->outputs.count > 0 ? node->outputs.items[0] : NULL;
-	return mount && vine_file_is_recovering(mount->file);
-}
 
 /* Return non-zero when the node completed and every output has a readable Manager-local copy, which for a temporary
  * output is its vault entry. The node counts its outputs in the vault, so the check costs O(1). */
@@ -1245,7 +1280,6 @@ static void vine_graph_executor_forget_checkpoint(struct vine_graph_executor *e,
 {
 	set_remove(e->held, file);
 	set_remove(e->yielded, file);
-	set_remove(e->checkpoint_parked, file);
 	if (set_remove(e->checkpoint_pending, file)) {
 		debug(D_VINE, "checkpoint withdrawn: %s", vine_file_cached_name(file));
 	}
@@ -1429,16 +1463,14 @@ static void vine_graph_executor_measure(struct vine_graph_executor *e)
 }
 
 /* Return non-zero when a lost output of this node would never need the node's parents: the node failed and will never
- * read them, or it completed, is not being recreated, and its outputs are either released or anchored in the vault. A
- * node is being recreated while a Manager recovery task of it exists, and while a task of its own restores an output
- * that the frontend fetches (restoring). Either task reads the parents' outputs, so a released node that runs again
- * holds its parents until it completed again. */
+ * read them, or it completed, is not running again (restoring), and its outputs are either released or anchored in the
+ * vault. A node that runs again reads the parents' outputs, so it holds its parents until it completed again. */
 static int vine_graph_executor_node_is_durable(struct vine_graph_executor *e, struct vine_graph_node *node)
 {
 	if (node->failed || node->removed) {
 		return 1;
 	}
-	if (node->restoring || vine_graph_node_is_recovering(node)) {
+	if (node->restoring) {
 		return 0;
 	}
 	/* Under release-rule done, a reader that completed is settled whether or not its outputs are safe. */
@@ -1448,7 +1480,7 @@ static int vine_graph_executor_node_is_durable(struct vine_graph_executor *e, st
 /* Return non-zero when every submitted child of the node is durable. A child that became durable usually stays so, so
  * the check resumes at the first child that was not durable the last time, and each event costs O(1) until that child
  * changes, instead of a pass over every child. Once the position passes the last child, a full pass confirms the
- * result, because a recovery can make an earlier child non-durable again, and moves the position to such a child. */
+ * result, because a restore can make an earlier child non-durable again, and moves the position to such a child. */
 static int vine_graph_executor_children_durable(struct vine_graph_executor *e, struct vine_graph_node *node)
 {
 	while (node->durable_children < node->children.count) {
@@ -1468,7 +1500,7 @@ static int vine_graph_executor_children_durable(struct vine_graph_executor *e, s
 
 /* Prune the node's temporary outputs once every submitted child is durable and the frontend pins none of them. A lost
  * output then needs at most its parent, never a chain of released ancestors. A consumer submitted after the release
- * makes TaskVine recompute the output, so pins keep outputs that may still be read. Pruning wins over checkpointing.
+ * makes the node run again, so pins keep outputs that may still be read. Pruning wins over checkpointing.
  * While the vault is full, children cannot become durable, so their parents stay on Workers until downstream nodes
  * complete or the vault has room again. Return non-zero when the node was released. With report set, the frontend
  * hears of the release from vine_graph_executor_next_released(), and a caller that tells the frontend itself clears it. */
@@ -1513,9 +1545,8 @@ static int vine_graph_executor_try_release(struct vine_graph_executor *e, struct
 	return 1;
 }
 
-/* After a node becomes durable or releasable, release it and walk upstream while ancestors become releasable.
- * A recovery task runs only because a consumer needs its output now, so with release_self unset the node itself is
- * kept and only its ancestors are considered. The consumer's completion releases it later. */
+/* After a node becomes durable or releasable, release it and walk upstream while ancestors become releasable. With
+ * release_self unset, the node itself is kept and only its ancestors are considered. */
 static void vine_graph_executor_release_from(struct vine_graph_executor *e, struct vine_graph_node *start, int release_self)
 {
 	if (release_self) {
@@ -1656,8 +1687,8 @@ static int vine_graph_executor_admit_checkpoints(struct vine_graph_executor *e, 
 	struct vine_file *file;
 	while (skips < SKIP_LIMIT && (file = priority_queue_peek_top(queue))) {
 		double priority = priority_queue_get_top_priority(queue);
-		if (!set_lookup(e->checkpoint_pending, file) || set_lookup(e->checkpoint_parked, file)) {
-			/* Withdrawn, or parked by an earlier entry for the same file. */
+		if (!set_lookup(e->checkpoint_pending, file)) {
+			/* Withdrawn. */
 			vine_file_delete(priority_queue_pop(queue));
 			continue;
 		}
@@ -1698,14 +1729,12 @@ static int vine_graph_executor_admit_checkpoints(struct vine_graph_executor *e, 
 			continue;
 		}
 		if (result == VINE_CHECKPOINT_NO_SOURCE) {
-			/* No replica can serve it, so it waits outside the queue until a task recreates it. */
-			set_insert(e->checkpoint_parked, file);
-			/* No reader of a node that waits under checkpoint-sync runs, so no Manager recovery task recreates its
-			 * lost output: the node runs again itself, as for a fetch, and its children keep waiting. */
+			/* It exists nowhere, and is queued again once its node restored it. A reader that needs it starts that,
+			 * but under checkpoint-sync the readers wait for the checkpoint, so it starts here. */
+			set_remove(e->checkpoint_pending, file);
 			struct vine_graph_node *producer = vine_graph_get_producer(e->graph, file);
-			if (producer && producer->sync_wait && !producer->restoring && !vine_file_is_recovering(file)) {
-				debug(D_VINE, "node %" PRIu64 " runs again to restore %s", producer->node_id, vine_file_cached_name(file));
-				producer->restoring = 1;
+			if (producer && producer->sync_wait && !producer->restoring) {
+				vine_graph_executor_start_restore(producer, file, 0);
 				vine_graph_executor_submit_task(e, producer);
 			}
 		}
@@ -1842,8 +1871,7 @@ static int vine_graph_executor_reads_lost_output(struct vine_graph_executor *e, 
 	return 0;
 }
 
-/* Mark a node failed because of the node source_id, cancel its active task and any Manager recovery task of its
- * outputs, and report it, again if it had completed. */
+/* Mark a node failed because of the node source_id, cancel its active task, and report it, again if it had completed. */
 static void vine_graph_executor_mark_failed(struct vine_graph_executor *e, struct vine_graph_node *node, uint64_t source_id)
 {
 	node->failed = 1;
@@ -1857,9 +1885,6 @@ static void vine_graph_executor_mark_failed(struct vine_graph_executor *e, struc
 	for (int i = 0; i < node->outputs.count; i++) {
 		struct vine_graph_mount *mount = node->outputs.items[i];
 		set_remove(e->fetch_pending, mount->file);
-		if (vine_file_is_recovering(mount->file)) {
-			vine_graph_executor_cancel_task(e, vine_task_get_id(mount->file->recovery_task));
-		}
 	}
 	vine_graph_executor_report(e->finished, node);
 	if (node->let_go) {
@@ -1872,8 +1897,8 @@ static void vine_graph_executor_mark_failed(struct vine_graph_executor *e, struc
 
 /* Fail each dependent of a failed node that needs one of its outputs that exists nowhere, with the same failure
  * source, and continue from each dependent that fails. An unfinished node needs its inputs, and so does a completed
- * node that is recreating its outputs, by a restore or a Manager recovery task. Other completed nodes keep their
- * outputs. Failed nodes no longer hold back the release of their parents. */
+ * node that restores its outputs. Other completed nodes keep their outputs. Failed nodes no longer hold back the
+ * release of their parents. */
 static void vine_graph_executor_fail_dependents(struct vine_graph_executor *e, struct vine_graph_node *start)
 {
 	struct list *failed = list_create();
@@ -1897,7 +1922,7 @@ static void vine_graph_executor_fail_dependents(struct vine_graph_executor *e, s
 			if (child->removed || child->failed) {
 				continue;
 			}
-			if (child->completed && !child->restoring && !vine_graph_node_is_recovering(child)) {
+			if (child->completed && !child->restoring) {
 				continue;
 			}
 			/* A completed child that restores its outputs needs only the mounts its task reads. */
@@ -1954,6 +1979,18 @@ static struct vine_file *vine_graph_executor_find_lost_input(struct vine_graph_e
 	return NULL;
 }
 
+/* Return non-zero when a task of the node reads an output of another node that exists nowhere. */
+static int vine_graph_executor_input_exists_nowhere(struct vine_graph_executor *e, struct vine_graph_node *node)
+{
+	for (int i = 0; i < node->inputs.count; i++) {
+		struct vine_graph_mount *mount = node->inputs.items[i];
+		if (!mount->after && vine_file_type(mount->file) == VINE_TEMP && !vine_temp_exists_somewhere(e->manager, mount->file)) {
+			return 1;
+		}
+	}
+	return 0;
+}
+
 /* Return the first remote input of a node whose origin failed, which made the Manager return its task as
  * INPUT_MISSING, or NULL. */
 static struct vine_file *vine_graph_executor_find_dead_url(struct vine_graph_executor *e, struct vine_graph_node *node)
@@ -1976,14 +2013,15 @@ static int vine_graph_task_function_failed(struct vine_task *task)
 	return vine_task_get_exit_code(task) > 0 && (result == VINE_RESULT_SUCCESS || result == VINE_RESULT_OUTPUT_MISSING || result == VINE_RESULT_STDOUT_MISSING);
 }
 
-/* Return the sandbox path of an output that a task that succeeded left uncreated, or NULL. A Worker reports a missing
- * temporary output only by invalidating its cache entry, so the task itself still succeeds. Each new task of the node
- * resets its outputs to pending, and the Manager processes the Worker's cache updates before returning the task. */
+/* Return the sandbox path of an output that the node's last task, which succeeded, left uncreated, or NULL. A Worker
+ * reports a missing temporary output only by invalidating its cache entry, so the task itself still succeeds. Each
+ * new task of the node resets its outputs to pending, and the Manager processes the Worker's cache updates before
+ * returning the task. */
 static const char *vine_graph_node_output_missing(const struct vine_graph_node *node)
 {
 	for (int i = 0; i < node->outputs.count; i++) {
 		struct vine_graph_mount *mount = node->outputs.items[i];
-		if (mount->file->state != VINE_FILE_STATE_AVAILABLE) {
+		if (mount->file->original_producer_task_id == node->task_id && mount->file->state != VINE_FILE_STATE_AVAILABLE) {
 			return mount->task_path;
 		}
 	}
@@ -2011,14 +2049,14 @@ static const char *vine_graph_failure_name(vine_graph_failure_t failure, int com
 
 /* Handle a failure of a node's own task, of a kind its profile may retry. A failure that retry covers, while the node
  * has retries left, submits a new task of the node and is remembered. Any other fails the node, with the kinds of the
- * earlier failures in front of error when there were any. A Manager recovery task is not tried again here. */
-static void vine_graph_executor_fail_own(struct vine_graph_executor *e, struct vine_graph_node *node, vine_graph_failure_t failure, char *error, int retryable, int is_recovery)
+ * earlier failures in front of error when there were any. */
+static void vine_graph_executor_fail_own(struct vine_graph_executor *e, struct vine_graph_node *node, vine_graph_failure_t failure, char *error, int retryable)
 {
 	const struct vine_graph_profile *profile = &e->profiles[node->profile];
 	struct vine_graph_attempts *attempts = itable_lookup(e->attempts, node->node_id);
 	int earlier = attempts ? attempts->own_failures : 0;
 	const char *name = vine_graph_failure_name(failure, vine_graph_get_command(e->graph, node) && !node->standalone);
-	if (retryable && earlier < profile->retries && !is_recovery) {
+	if (retryable && earlier < profile->retries) {
 		if (!attempts) {
 			attempts = calloc(1, sizeof(*attempts));
 			if (!attempts) {
@@ -2044,16 +2082,17 @@ static void vine_graph_executor_fail_own(struct vine_graph_executor *e, struct v
 	vine_graph_executor_fail_node(e, node, node->node_id, failure, error);
 }
 
-/* Handle a failed attempt with its result. A failure of the task itself (a function that raised, a command that exited
- * with an error, a time limit that passed, a use of more than requested) is retried as its profile says, and otherwise
- * fails the node with its dependents, and so do a lost Manager-local input and too many other failures. Other failures
- * are infrastructure failures: the executor resubmits its own task, while the Manager resubmits a recovery task itself
- * when a consumer needs its output again. missing_output names an output that the task did not create, or is NULL. */
-static void vine_graph_executor_handle_failure(struct vine_graph_executor *e, struct vine_graph_node *node, struct vine_task *task, vine_result_t result, const char *missing_output, int is_recovery)
+/* Handle a failed attempt with its result. A failure of the task itself (a function that raised, a command that
+ * exited with an error, a time limit that passed, a use of more than requested) is retried as its profile says, and
+ * otherwise fails the node with its dependents, and so do a lost Manager-local input and too many other failures.
+ * Other failures are infrastructure failures, after which the executor submits a new task. A task that came back
+ * because an output it reads was lost did not fail, and its new task waits for that output. missing_output names an
+ * output that the task did not create, or is NULL. */
+static void vine_graph_executor_handle_failure(struct vine_graph_executor *e, struct vine_graph_node *node, struct vine_task *task, vine_result_t result, const char *missing_output)
 {
 	const struct vine_graph_profile *profile = &e->profiles[node->profile];
 	if (result == VINE_RESULT_MAX_WALL_TIME) {
-		vine_graph_executor_fail_own(e, node, VINE_GRAPH_FAILURE_TIMEOUT, string_format("it ran longer than its time limit of %" PRId64 " s", profile->time_limit), profile->retry & VINE_GRAPH_RETRY_TIMEOUT, is_recovery);
+		vine_graph_executor_fail_own(e, node, VINE_GRAPH_FAILURE_TIMEOUT, string_format("it ran longer than its time limit of %" PRId64 " s", profile->time_limit), profile->retry & VINE_GRAPH_RETRY_TIMEOUT);
 		return;
 	}
 	if (vine_graph_task_function_failed(task)) {
@@ -2065,11 +2104,11 @@ static void vine_graph_executor_handle_failure(struct vine_graph_executor *e, st
 			/* A function that runs as a standard task reports the exit status of the shell that started its
 			 * runner, so a signal reads as 128 + N, the status a shell gives a child that a signal killed. */
 			if (status > 128 && profile->memory > 0) {
-				vine_graph_executor_fail_own(e, node, VINE_GRAPH_FAILURE_RESOURCES, string_format("it used more than it requested (memory %" PRId64 " MB): its function was killed by signal %d (%s):\n%s", profile->memory, status - 128, strsignal(status - 128), output), retry_resources, is_recovery);
+				vine_graph_executor_fail_own(e, node, VINE_GRAPH_FAILURE_RESOURCES, string_format("it used more than it requested (memory %" PRId64 " MB): its function was killed by signal %d (%s):\n%s", profile->memory, status - 128, strsignal(status - 128), output), retry_resources);
 			} else if (status > 128) {
-				vine_graph_executor_fail_own(e, node, VINE_GRAPH_FAILURE_SIGNAL, string_format("its function was killed by signal %d (%s):\n%s", status - 128, strsignal(status - 128), output), 0, is_recovery);
+				vine_graph_executor_fail_own(e, node, VINE_GRAPH_FAILURE_SIGNAL, string_format("its function was killed by signal %d (%s):\n%s", status - 128, strsignal(status - 128), output), 0);
 			} else {
-				vine_graph_executor_fail_own(e, node, VINE_GRAPH_FAILURE_FUNCTION, string_format("its function failed:\n%s", output), status == VINE_GRAPH_RETRY_STATUS, is_recovery);
+				vine_graph_executor_fail_own(e, node, VINE_GRAPH_FAILURE_FUNCTION, string_format("its function failed:\n%s", output), status == VINE_GRAPH_RETRY_STATUS);
 			}
 			return;
 		}
@@ -2080,26 +2119,26 @@ static void vine_graph_executor_handle_failure(struct vine_graph_executor *e, st
 			 * out-of-memory killer does, used more memory than it requested. */
 			node->exit_code = status;
 			if (status == 128 + SIGKILL && profile->memory > 0) {
-				vine_graph_executor_fail_own(e, node, VINE_GRAPH_FAILURE_RESOURCES, string_format("it used more than it requested (memory %" PRId64 " MB): its command exited with status %d:\n%s", profile->memory, status, output), retry_resources, is_recovery);
+				vine_graph_executor_fail_own(e, node, VINE_GRAPH_FAILURE_RESOURCES, string_format("it used more than it requested (memory %" PRId64 " MB): its command exited with status %d:\n%s", profile->memory, status, output), retry_resources);
 				return;
 			}
-			vine_graph_executor_fail_own(e, node, VINE_GRAPH_FAILURE_FUNCTION, string_format("its command exited with status %d:\n%s", status, output), profile->retry & VINE_GRAPH_RETRY_COMMAND, is_recovery);
+			vine_graph_executor_fail_own(e, node, VINE_GRAPH_FAILURE_FUNCTION, string_format("its command exited with status %d:\n%s", status, output), profile->retry & VINE_GRAPH_RETRY_COMMAND);
 			return;
 		}
 		/* A function call reports the status that waitpid() returned for its process. */
 		if (WIFSIGNALED(status)) {
-			vine_graph_executor_fail_own(e, node, VINE_GRAPH_FAILURE_SIGNAL, string_format("its function was killed by signal %d (%s):\n%s", WTERMSIG(status), strsignal(WTERMSIG(status)), output), 0, is_recovery);
+			vine_graph_executor_fail_own(e, node, VINE_GRAPH_FAILURE_SIGNAL, string_format("its function was killed by signal %d (%s):\n%s", WTERMSIG(status), strsignal(WTERMSIG(status)), output), 0);
 		} else {
-			vine_graph_executor_fail_own(e, node, VINE_GRAPH_FAILURE_FUNCTION, string_format("its function failed:\n%s", output), WIFEXITED(status) && WEXITSTATUS(status) == VINE_GRAPH_RETRY_STATUS, is_recovery);
+			vine_graph_executor_fail_own(e, node, VINE_GRAPH_FAILURE_FUNCTION, string_format("its function failed:\n%s", output), WIFEXITED(status) && WEXITSTATUS(status) == VINE_GRAPH_RETRY_STATUS);
 		}
 		return;
 	}
 	if (result == VINE_RESULT_RESOURCE_EXHAUSTION || result == VINE_RESULT_SANDBOX_EXHAUSTION) {
 		/* Running it again would use as much again, unless the frontend asked for it. */
 		if (profile->memory > 0) {
-			vine_graph_executor_fail_own(e, node, VINE_GRAPH_FAILURE_RESOURCES, string_format("it used more than it requested (memory %" PRId64 " MB): %s", profile->memory, vine_result_string(result)), profile->retry & VINE_GRAPH_RETRY_RESOURCES, is_recovery);
+			vine_graph_executor_fail_own(e, node, VINE_GRAPH_FAILURE_RESOURCES, string_format("it used more than it requested (memory %" PRId64 " MB): %s", profile->memory, vine_result_string(result)), profile->retry & VINE_GRAPH_RETRY_RESOURCES);
 		} else {
-			vine_graph_executor_fail_own(e, node, VINE_GRAPH_FAILURE_RESOURCES, string_format("it used more than it requested: %s", vine_result_string(result)), profile->retry & VINE_GRAPH_RETRY_RESOURCES, is_recovery);
+			vine_graph_executor_fail_own(e, node, VINE_GRAPH_FAILURE_RESOURCES, string_format("it used more than it requested: %s", vine_result_string(result)), profile->retry & VINE_GRAPH_RETRY_RESOURCES);
 		}
 		return;
 	}
@@ -2125,6 +2164,10 @@ static void vine_graph_executor_handle_failure(struct vine_graph_executor *e, st
 		vine_graph_executor_fail_node(e, node, node->node_id, VINE_GRAPH_FAILURE_INPUT, string_format("its input %s could not be fetched from its origin", vine_file_source(dead)));
 		return;
 	}
+	if (result == VINE_RESULT_INPUT_MISSING && vine_graph_executor_input_exists_nowhere(e, node)) {
+		vine_graph_executor_submit_task(e, node);
+		return;
+	}
 	if (++node->failures > e->max_retries) {
 		if (missing_output) {
 			vine_graph_executor_fail_node(e, node, node->node_id, VINE_GRAPH_FAILURE_RETRIES, string_format("it failed %d times; last result: %s: the task did not create its output %s", node->failures, vine_result_string(result), missing_output));
@@ -2133,58 +2176,27 @@ static void vine_graph_executor_handle_failure(struct vine_graph_executor *e, st
 		}
 		return;
 	}
-	debug(D_VINE, "node %" PRIu64 " %s %d failed (%s), failure %d of at most %d", node->node_id, is_recovery ? "recovery task" : "task", vine_task_get_id(task), vine_result_string(result), node->failures, e->max_retries);
-	if (!is_recovery) {
-		vine_graph_executor_submit_task(e, node);
-	}
-}
-
-/* Most nodes that one walk of vine_graph_executor_asked_again() visits. */
-#define VINE_GRAPH_ASKED_VISITS 256
-
-/* Return non-zero when a released node that runs again was asked for after its release, itself or as an ancestor of a
- * node that was, rather than only to recover a node whose output a loss destroyed. A node that runs again while none
- * of its children is being recreated was asked for itself, by a fetch or by a reader submitted later. Otherwise it
- * runs for the children that are being recreated: one that was released is judged in the same way, and one that was
- * not lost its output. The walk visits at most *visits nodes and then answers no, so it costs O(children) of a bounded
- * number of nodes. */
-static int vine_graph_executor_asked_again(const struct vine_graph_node *node, int *visits)
-{
-	int recreates_child = 0;
-	for (int i = 0; i < node->children.count; i++) {
-		const struct vine_graph_node *child = node->children.items[i];
-		if (!child->restoring && !vine_graph_node_is_recovering(child)) {
-			continue;
-		}
-		recreates_child = 1;
-		if (!child->released || *visits <= 0) {
-			continue;
-		}
-		(*visits)--;
-		if (vine_graph_executor_asked_again(child, visits)) {
-			return 1;
-		}
-	}
-	return !recreates_child;
+	debug(D_VINE, "node %" PRIu64 " task %d failed (%s), failure %d of at most %d", node->node_id, vine_task_get_id(task), vine_result_string(result), node->failures, e->max_retries);
+	vine_graph_executor_submit_task(e, node);
 }
 
 /* Handle a successful attempt. Every temporary output is queued for the vault. A task that restores the outputs of a
- * completed node runs only because they are needed now, so only its ancestors may be released. The node's own task
- * completes the node, releases what it no longer needs, and submits the children it unblocks. */
+ * completed node changes nothing else. The node's first successful task completes the node, releases what it no longer
+ * needs, and submits the children it unblocks. */
 static void vine_graph_executor_handle_success(struct vine_graph_executor *e, struct vine_graph_node *node, struct vine_task *task, int restores)
 {
 	node->execution_time_us = (uint64_t)vine_task_get_metric(task, "time_workers_execute_last");
+	node->task = NULL;
 	if (restores) {
 		node->restoring = 0;
 		/* A released node that runs again was asked for after its release, by a fetch or by a consumer submitted
 		 * later, or it is an ancestor that such a request needed. Requests of this kind tend to come again for its
 		 * neighbours, which would recompute the same ancestors each time, so the node is kept, never released, until
 		 * the frontend lets it go (vine_graph_executor_unkeep_node()). It is kept before the release walk below, in
-		 * which its consumers may already release it. A node that runs again only to recover a node whose output a
+		 * which its consumers may already release it. A node that runs again only to restore a node whose output a
 		 * loss destroyed was not asked for again, so it follows the release rule: the completion of the node it
-		 * recovers releases it again. */
-		int visits = VINE_GRAPH_ASKED_VISITS;
-		if (node->released && !node->kept && (vine_task_get_recovery_source_task_id(task) == 0 || vine_graph_executor_asked_again(node, &visits))) {
+		 * was restored for releases it again. */
+		if (node->asked && !node->kept) {
 			node->kept = 1;
 			vine_graph_executor_report(e->kept, node);
 		}
@@ -2199,19 +2211,23 @@ static void vine_graph_executor_handle_success(struct vine_graph_executor *e, st
 		struct vine_graph_mount *mount = node->outputs.items[i];
 		e->window.outputs++;
 		e->window.large += vine_graph_file_is_large(mount->file);
-		if (set_remove(e->checkpoint_parked, mount->file)) {
-			vine_graph_executor_push_checkpoint(e, node, mount->file);
-		}
 		vine_graph_executor_queue_checkpoint(e, node, mount->file);
 		vine_graph_executor_fetch_ready(e, mount->file);
 	}
 
 	if (restores) {
 		e->completed_recovery_tasks++;
-		/* A Manager recovery task runs for a consumer that needs the output now, and that consumer releases the node
-		 * later. A restore that a fetch started runs for the frontend's pin, which may be gone already, so the node is
-		 * released as usual once nothing pins it. */
-		vine_graph_executor_release_from(e, node, vine_task_get_recovery_source_task_id(task) == 0);
+		/* The readers it ran for hold it until they finish, and so does a pin. If they are gone, it is released. */
+		vine_graph_executor_release_from(e, node, 1);
+		/* An output that was lost during the restore is still pending. */
+		for (int i = 0; !node->released && i < node->outputs.count; i++) {
+			struct vine_graph_mount *mount = node->outputs.items[i];
+			if (mount->file->state == VINE_FILE_STATE_PENDING) {
+				vine_graph_executor_start_restore(node, mount->file, 0);
+				vine_graph_executor_submit_task(e, node);
+				break;
+			}
+		}
 		return;
 	}
 	e->time_last_task_retrieved = MAX(e->time_last_task_retrieved, (timestamp_t)vine_task_get_metric(task, "time_when_retrieval"));
@@ -2232,21 +2248,14 @@ static void vine_graph_executor_handle_success(struct vine_graph_executor *e, st
 /* Handle one task of a node returned by the Manager. */
 static void vine_graph_executor_handle_node_task(struct vine_graph_executor *e, struct vine_graph_node *node, struct vine_task *task)
 {
-	int is_recovery = vine_task_get_recovery_source_task_id(task) > 0;
 	if (node->failed) {
-		/* A task cancelled when the node failed, or a Manager recovery task that a consumer needed. A consumer that
-		 * needs an output the recovery task did not recreate fails now. */
-		if (is_recovery) {
-			vine_graph_executor_fail_dependents(e, node);
-		}
-		return;
+		return; // a task cancelled when the node failed
 	}
 	timestamp_t commit_end = vine_task_get_metric(task, "time_when_commit_end");
 	if (commit_end > 0) {
 		e->time_first_task_dispatched = MIN(e->time_first_task_dispatched, commit_end);
 	}
 
-	int restores = is_recovery || node->completed;
 	vine_result_t result = vine_task_get_result(task);
 	/* The Manager keeps at most max_task_stdout_storage (1 GB) of a task's standard output and reports the rest
 	 * missing. That says nothing about the task's outputs, and running the task again prints as much again. */
@@ -2262,40 +2271,27 @@ static void vine_graph_executor_handle_node_task(struct vine_graph_executor *e, 
 		}
 	}
 	if (result != VINE_RESULT_SUCCESS || vine_task_get_exit_code(task) != 0) {
-		vine_graph_executor_handle_failure(e, node, task, result, missing_output, is_recovery);
+		vine_graph_executor_handle_failure(e, node, task, result, missing_output);
 		return;
 	}
-	vine_graph_executor_handle_success(e, node, task, restores);
+	vine_graph_executor_handle_success(e, node, task, node->completed);
 }
 
 /* Handle one task returned by the Manager. */
 static void vine_graph_executor_handle_task(struct vine_graph_executor *e, struct vine_task *task)
 {
-	uint64_t node_id = vine_graph_executor_node_id_from_task(e, task);
-	if (!node_id) {
+	uint64_t node_id = (uint64_t)(uintptr_t)itable_remove(e->task_id_to_node, (uint64_t)vine_task_get_id(task));
+	struct vine_graph_node *node = vine_graph_get_node(e->graph, node_id);
+	if (!node) {
 		vine_graph_executor_fail_run(e, string_format("task %d does not belong to this graph", vine_task_get_id(task)));
 		return;
 	}
-	struct vine_graph_node *node = vine_graph_get_node(e->graph, node_id);
-	if (!node) {
-		return; // a recovery task or an earlier attempt of a removed node
-	}
-	struct vine_task *attempt = node->task;
-	int rerun_waited = node->rerun_waits;
-	node->rerun_waits = 0;
 	vine_graph_executor_handle_node_task(e, node, task);
-	/* A run that waited for this writer starts now, unless the writer made the outputs or the node ran again. */
-	if (rerun_waited && node->task == attempt && !node->failed && (!node->completed || node->restoring)) {
-		vine_graph_executor_submit_task(e, node);
-	}
-	/* A returned attempt is not needed anymore, and the node keeps only its id. The Manager keeps its own copy of
-	 * the task as the recovery task of its temporary outputs, which it runs when an output is lost and needed, and the
-	 * caller deletes the reference of a returned recovery task. A failed attempt that was submitted again was already
-	 * replaced. */
-	if (task == attempt && node->task == attempt) {
+	/* A returned task is not needed anymore, and the node keeps only its id unless it runs again already. */
+	if (node->task == task) {
 		node->task = NULL;
-		vine_task_delete(attempt);
 	}
+	vine_task_delete(task);
 }
 
 /*************************************************************/
@@ -2445,7 +2441,7 @@ typedef enum {
 } vine_graph_fetch_result_t;
 
 /* Try one pending fetch: receive it from a Worker replica, or run its completed producer again when no replica
- * exists, unless a recovery task is already recreating it. */
+ * exists. */
 static vine_graph_fetch_result_t vine_graph_executor_fetch_one(struct vine_graph_executor *e, struct vine_file *file)
 {
 	if (!set_lookup(e->fetch_pending, file)) {
@@ -2464,14 +2460,13 @@ static vine_graph_fetch_result_t vine_graph_executor_fetch_one(struct vine_graph
 	if (result == VINE_CHECKPOINT_BUSY) {
 		return VINE_GRAPH_FETCH_BUSY;
 	}
-	if (result != VINE_CHECKPOINT_NO_SOURCE || vine_file_is_recovering(file)) {
+	if (result != VINE_CHECKPOINT_NO_SOURCE) {
 		return VINE_GRAPH_FETCH_DONE;
 	}
 	if (vine_temp_exists_somewhere(e->manager, file)) {
 		return VINE_GRAPH_FETCH_LATER;
 	}
-	debug(D_VINE, "node %" PRIu64 " runs again to restore %s", producer->node_id, vine_file_cached_name(file));
-	producer->restoring = 1;
+	vine_graph_executor_start_restore(producer, file, 1);
 	vine_graph_executor_submit_task(e, producer);
 	return VINE_GRAPH_FETCH_DONE;
 }
@@ -2503,11 +2498,11 @@ static void vine_graph_executor_fetch_list(struct vine_graph_executor *e, struct
 	}
 }
 
-/* Try the pending fetches that can make progress, small files first. A file in the vault is done. A file with a Worker
- * replica is received into the vault with priority over checkpoints and beyond the vault limit, and its receive
- * reports back. A completed node whose output exists nowhere is run again to restore it, unless a recovery task is
- * already recreating it, and the restoring task queues the fetch again. The work of a round depends on the free slots,
- * not on how many fetches are pending. Small files come first so that they never wait behind large ones. */
+/* Try the pending fetches that can make progress, small files first. A file in the vault is done. A file with a
+ * Worker replica is received into the vault with priority over checkpoints and beyond the vault limit, and its
+ * receive reports back. A completed node whose output exists nowhere is run again to restore it, and the restoring
+ * task queues the fetch again. The work of a round depends on the free slots, not on how many fetches are pending.
+ * Small files come first so that they never wait behind large ones. */
 static void vine_graph_executor_process_fetches(struct vine_graph_executor *e)
 {
 	vine_graph_executor_fetch_list(e, e->fetch_small);
@@ -2568,7 +2563,7 @@ static void vine_graph_executor_collect_task(struct vine_graph_executor *e, int 
 {
 	if (task_id > 0 && itable_lookup(e->manager->tasks, (uint64_t)task_id)) {
 		vine_cancel_by_task_id(e->manager, task_id);
-		vine_graph_executor_release_returned(vine_wait_for_task_id(e->manager, task_id, 0));
+		vine_wait_for_task_id(e->manager, task_id, 0);
 	}
 }
 
@@ -2576,23 +2571,16 @@ static void vine_graph_executor_collect_task(struct vine_graph_executor *e, int 
  * removable once their last child is gone. */
 static void vine_graph_executor_remove_node(struct vine_graph_executor *e, struct vine_graph_node *node)
 {
-	/* The cancelled tasks of a failed node may still be active, and so may a recovery task that no consumer needs
-	 * anymore. The Manager returns them at once, before the node's task id no longer maps to the node. */
+	/* The cancelled task of a failed node may still be active. The Manager returns it at once, before its id no longer
+	 * maps to the node. */
 	vine_graph_executor_collect_task(e, node->task_id);
 	vine_graph_executor_reader_done(e, node);
-	struct vine_graph_mount *mount;
-	for (int i = 0; i < node->outputs.count; i++) {
-		mount = node->outputs.items[i];
-		if (vine_file_is_recovering(mount->file)) {
-			vine_graph_executor_collect_task(e, vine_task_get_id(mount->file->recovery_task));
-		}
-	}
 	if (node->task_id) {
-		/* Earlier attempts keep their entries, so a late recovery task of the node is recognized and ignored. */
 		itable_remove(e->task_id_to_node, (uint64_t)node->task_id);
 	}
 	e->exposed_outputs -= node->exposed;
 	node->exposed = 0;
+	struct vine_graph_mount *mount;
 	for (int i = 0; i < node->outputs.count; i++) {
 		mount = node->outputs.items[i];
 		vine_graph_executor_forget_checkpoint(e, mount->file);
@@ -2675,8 +2663,8 @@ static int vine_graph_profile_fits(const struct vine_graph_profile *profile, con
  * after two checks in a row found it so, so a Worker that is replaced by a larger one reports nothing. Such a task waits
  * for a larger Worker, which a pool that grows over time may bring. Each instance of the library takes its whole Worker
  * with one slot per core, so a call of more cores than a Worker has never runs there, and neither does a command that
- * requests more than a Worker has. A task waits while it did not complete, while a new task of a completed node
- * restores its outputs, and while a Manager recovery task recomputes them. A node leaves the check once it failed, was
+ * requests more than a Worker has. A task waits while it did not complete, and while a new task of a completed node
+ * restores its outputs. A node leaves the check once it failed, was
  * removed, or was released and is not being restored, and a restore checks it again. Without Workers, nodes wait
  * unreported. This runs every VINE_GRAPH_CORES_CHECK_SECONDS. It costs O(profiles) while every profile fits and the
  * last walk marked no node, and otherwise O(nodes of profiles other than the default whose outputs may be
@@ -2707,7 +2695,7 @@ static void vine_graph_executor_check_fit(struct vine_graph_executor *e)
 			itable_remove(e->fit_nodes, node_id);
 			continue;
 		}
-		int waiting = !node->completed || node->restoring || vine_graph_node_is_recovering(node);
+		int waiting = !node->completed || node->restoring;
 		if (!waiting || !workers || vine_graph_profile_fits(&e->profiles[node->profile], largest)) {
 			node->unfit = 0;
 		} else if (!node->unfit) {
@@ -2736,7 +2724,6 @@ vine_graph_status_t vine_graph_executor_wait(struct vine_graph_executor *e, int 
 		}
 		struct vine_task *task = vine_wait(e->manager, MAX(timeout, 0));
 		while (task) {
-			vine_graph_executor_release_returned(task);
 			task = vine_wait(e->manager, 0);
 		}
 		return VINE_GRAPH_FAILED;
@@ -2745,7 +2732,7 @@ vine_graph_status_t vine_graph_executor_wait(struct vine_graph_executor *e, int 
 	int wait_timeout = 0;
 	int expired = 0;
 	/* With nothing left to do, the wait still runs the Manager until the timeout or a wake, so Workers that connect,
-	 * restores that nobody waits for anymore, recovery tasks, and keepalives are handled while the run is idle. */
+	 * restores that nobody waits for anymore, and keepalives are handled while the run is idle. */
 	int done = 0;
 	while (!e->error) {
 		done = e->finished_nodes >= e->submitted_nodes && set_size(e->fetch_pending) == 0;
@@ -2781,12 +2768,7 @@ vine_graph_status_t vine_graph_executor_wait(struct vine_graph_executor *e, int 
 			/* Settle every task the Manager has already returned, so one call reports a batch of finished nodes.
 			 * A wait of zero seconds only collects returned tasks. */
 			do {
-				/* Handling may delete a returned attempt, so whether this is a recovery task is decided first. */
-				int recovery = vine_task_get_recovery_source_task_id(task) > 0;
 				vine_graph_executor_handle_task(e, task);
-				if (recovery) {
-					vine_task_delete(task);
-				}
 			} while ((task = vine_wait(e->manager, 0)));
 			wait_timeout = 0;
 		} else if (wait_timeout > 0 || time(NULL) >= stoptime) {

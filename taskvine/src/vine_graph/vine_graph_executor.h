@@ -342,7 +342,7 @@ uint64_t vine_graph_executor_next_fetch_failed(struct vine_graph_executor *e);
 
 /* Return the next node that waits because its profile requests more cores, memory, or GPUs than the largest connected
  * Worker has, or zero when none does. A node is reported once, after two checks seconds apart found its task, a
- * recovery of its outputs included, waiting while every connected Worker was too small for it. It keeps waiting for a
+ * restore of its outputs included, waiting while every connected Worker was too small for it. It keeps waiting for a
  * larger Worker. Without Workers, nodes wait unreported. */
 uint64_t vine_graph_executor_next_unfit(struct vine_graph_executor *e);
 
@@ -359,7 +359,7 @@ const char *vine_graph_executor_get_local_path(struct vine_graph_executor *e, ui
 
 /* Advance the run and return its state. The wait ends once a node finished or a requested fetch became available, or
  * after about timeout seconds, or at a wake. It runs the Manager for that time even when nothing remains, so Workers
- * that connect and recovery tasks are handled while the run is idle. More nodes may be submitted after DONE, and the
+ * that connect and restores are handled while the run is idle. More nodes may be submitted after DONE, and the
  * run continues with the next wait. */
 vine_graph_status_t vine_graph_executor_wait(struct vine_graph_executor *e, int timeout);
 
