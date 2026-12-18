@@ -20,7 +20,7 @@ import time
 import cloudpickle
 
 from . import digest as _digest_module, library, task as _task_module
-from .task import Command, Expand, _COMPLETED, _RUNNING, _kind, _label
+from .task import Command, Expand, _COMPLETED, _Lasting, _RUNNING, _kind, _label
 from .runner import _Lock, _WORK, _Pickler, _Runner, _Watch, _check_task, _references, capi
 
 # Held while a local runner executes a task, so the local tasks of every Executor run one at a time. A local task
@@ -323,7 +323,8 @@ class _Local(_Runner):
         if self.state(task) != _COMPLETED:
             return None
         written = self._written[task._node]
-        return written.result if output == 0 else written.files[task.outputs[output - 1]]
+        path = written.result if output == 0 else written.files[task.outputs[output - 1]]
+        return _Lasting(path) if written.stored else path
 
     def capacity(self):
         return (1, 1, None, None)

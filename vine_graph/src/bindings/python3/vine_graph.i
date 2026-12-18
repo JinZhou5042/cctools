@@ -132,8 +132,8 @@ static struct vine_graph_input *vine_graph_inputs_of(PyObject *list, int *count)
 
 %apply const struct vine_graph_task *t { const struct vine_graph_task *library };
 
-/* A read returns a tuple of its vine_graph_read_t, the bytes or the path of the output or None, and whether the owner may
- * execute it. */
+/* A read returns a tuple of its vine_graph_read_t, the bytes or the path of the output or None, whether the owner may
+ * execute it, and whether the path is lasting. */
 %typemap(in, numinputs=0) struct vine_graph_data *d (struct vine_graph_data data)
 {
 	memset(&data, 0, sizeof(data));
@@ -149,9 +149,9 @@ static struct vine_graph_input *vine_graph_inputs_of(PyObject *list, int *count)
 	} else {
 		Py_INCREF(value);
 	}
-	PyObject *executable = PyBool_FromLong($1->executable);
+	int executable = $1->executable, lasting = $1->lasting;
 	vine_graph_data_free($1);
-	$result = value ? Py_BuildValue("(NNN)", $result, value, executable) : NULL;
+	$result = value ? Py_BuildValue("(NNii)", $result, value, executable, lasting) : NULL;
 	if (!$result) {
 		SWIG_fail;
 	}

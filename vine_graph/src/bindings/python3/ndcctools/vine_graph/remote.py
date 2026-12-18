@@ -18,7 +18,7 @@ import cloudpickle
 from . import digest as _digest_module, install, library
 from .task import (
     _LEAF_TYPE_SET, Command, Expand, File, Function, Shared, TaskError, URL, _COMPLETED, _EachRef, _FileRef, _READ,
-    _RUNNING, _Ref, _Executable, _kind, _label, _plain,
+    _RUNNING, _Ref, _Executable, _Lasting, _kind, _label, _plain,
 )
 from .runner import (
     EDATA_CACHE, _capi, _check_task, _load_result, _Lock, _NO_CONTEXT, _open_lock, _open_runners,
@@ -120,8 +120,7 @@ class _Remote(_Runner):
                  library_files=None, shared=None, params=None, ssl=None, staging_path=None,
                  run_info_path="vine-run-info", run_info_template=None, store=None, resume=None):
         super().__init__(output_dir, shared, store)
-        self._resumes = resume is not None
-        self._digests = _digest_module.Digests(library_files, self._staged_copy) if self._resumes else None
+        self._digests = None if resume is None else _digest_module.Digests(library_files, self._staged_copy)
         self.name = name  # the name of the Manager in the catalog, or None
         self._numbers = itertools.count(1)  # of staged objects, which names them in sandboxes
         self._claimed = False  # it is the one runner on Workers of the process, until it is closed
@@ -596,8 +595,12 @@ class _Remote(_Runner):
 
     def _read(self, node, output, keep, timeout):
         """Return an output as its bytes, when it is small, or a local path, and the vine_graph_read_t of the call."""
-        status, fetched, executable = _capi.vine_graph_executor_read(self._executor, node, output, keep, timeout)
-        return _Executable(fetched) if executable and isinstance(fetched, bytes) else fetched, status
+        status, fetched, executable, lasting = _capi.vine_graph_executor_read(self._executor, node, output, keep, timeout)
+        if executable:
+            fetched = _Executable(fetched)
+        elif lasting:
+            fetched = _Lasting(fetched)
+        return fetched, status
 
     def fetch(self, task, output, timeout):
         """Return an output of a task as bytes or a local path, or None when it did not come within timeout milliseconds,

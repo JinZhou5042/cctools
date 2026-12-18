@@ -43,7 +43,7 @@ from . import vine_graph_capi as capi  # noqa: E402
 from . import digest as _digest_module, library, task as _task_module  # noqa: E402
 from .task import (  # noqa: E402
     COMMAND_RESULT_LIMIT, URL, Command, File, Task, TaskError, _CACHE, _DEFAULT_OPTIONS, _Executable, _FileRef,
-    _LIVE, _NEW, _RUNNING, _Ref, _builder_runs, _inherit, _kind, _label, _live_label,
+    _Lasting, _LIVE, _NEW, _RUNNING, _Ref, _builder_runs, _inherit, _kind, _label, _live_label,
     selection_key,
 )
 
@@ -336,7 +336,6 @@ class _Runner:
     # The name of the thread that does the steps, and what it does first.
     _step_role = "vine-graph-steps"
     _set_up_steps = None
-    _resumes = False  # a later run may go on from this one, and read the files that fetch() returns
     _executor = None  # opaque C executor, until the runner is collected
     _released = True  # nothing is left to close
 
@@ -772,7 +771,7 @@ class _Runner:
         if isinstance(fetched, bytes):
             data = (fetched, isinstance(fetched, _Executable), None, False)
         else:
-            data = (None, False, fetched, self._resumes)
+            data = (None, False, fetched, isinstance(fetched, _Lasting))
         error = _capi.vine_graph_data_save(data, path)
         if error:
             raise OSError(error, os.strerror(error), path)

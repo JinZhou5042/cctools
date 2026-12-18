@@ -132,14 +132,15 @@ static int vine_graph_copy_file(const char *source, const char *target)
 	return copy_file_to_file(source, target) < 0 ? (errno ? errno : EIO) : 0;
 }
 
-/* Link a file to a new path, or copy it where links fail, such as across file systems. Return zero or an errno. */
-static int vine_graph_link_or_copy(const char *source, const char *target)
+/* Link a file to a new path, or copy it where links fail, such as across file systems, or when it lasts. Return zero or
+ * an errno. */
+static int vine_graph_link_or_copy(const char *source, const char *target, int lasting)
 {
-	return linkat(AT_FDCWD, source, AT_FDCWD, target, AT_SYMLINK_FOLLOW) == 0 ? 0 : vine_graph_copy_file(source, target);
+	return !lasting && linkat(AT_FDCWD, source, AT_FDCWD, target, AT_SYMLINK_FOLLOW) == 0 ? 0 : vine_graph_copy_file(source, target);
 }
 
 /* Copy a directory with its links to a new path, whose files are linked where that works. Return zero or an errno. */
-static int vine_graph_copy_directory(const char *source, const char *target)
+static int vine_graph_copy_directory(const char *source, const char *target, int lasting)
 {
 	struct stat info;
 	if (stat(source, &info) != 0 || mkdir(target, 0700) != 0) {
@@ -163,9 +164,9 @@ static int vine_graph_copy_directory(const char *source, const char *target)
 		if (lstat(from, &kind) != 0) {
 			error = errno;
 		} else if (S_ISDIR(kind.st_mode)) {
-			error = vine_graph_copy_directory(from, to);
+			error = vine_graph_copy_directory(from, to, lasting);
 		} else if (!S_ISLNK(kind.st_mode)) {
-			error = vine_graph_link_or_copy(from, to);
+			error = vine_graph_link_or_copy(from, to, lasting);
 		} else if ((length = readlink(from, link, sizeof(link) - 1)) < 0) {
 			error = errno;
 		} else {
@@ -221,11 +222,9 @@ int vine_graph_data_save(const struct vine_graph_data *saved, const char *path)
 	if (saved->bytes) {
 		error = vine_graph_write_file(saved, temporary);
 	} else if (directory) {
-		error = vine_graph_copy_directory(saved->path, temporary);
-	} else if (saved->lasting) {
-		error = vine_graph_copy_file(saved->path, temporary);
+		error = vine_graph_copy_directory(saved->path, temporary, saved->lasting);
 	} else {
-		error = vine_graph_link_or_copy(saved->path, temporary);
+		error = vine_graph_link_or_copy(saved->path, temporary, saved->lasting);
 	}
 	if (!error && rename(temporary, path) != 0) {
 		error = errno == ENOTEMPTY ? EEXIST : errno;

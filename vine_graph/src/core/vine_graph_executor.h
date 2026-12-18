@@ -258,8 +258,8 @@ struct vine_graph_data {
 	int executable; /* whether the owner may execute a file that came as bytes */
 	char *path;	/* a local file or directory, only to be read, which stays until the node is dropped or the run ends, or
 			 * NULL */
-	int lasting;	/* whether a later run may read the path too, so vine_graph_data_save() copies the file and does not
-			 * link it */
+	int lasting;	/* whether the path outlives the run, as one that was adopted or that a later run reads, so
+			 * vine_graph_data_save() copies the file and does not link it */
 };
 
 /* The workers connected to an executor's Manager and their resources. Each core runs one node of one core at a time.

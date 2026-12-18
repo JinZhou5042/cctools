@@ -1115,7 +1115,7 @@ void vine_graph_executor_answer(struct vine_graph_executor *e, struct vine_graph
 	struct vine_graph_data d = {0};
 	if (result == VINE_GRAPH_READ_DONE) {
 		const char *path = itable_lookup(e->copies, (uint64_t)(uintptr_t)file);
-		d.lasting = e->journal && !path;
+		d.lasting = !path && vine_graph_vault_lasts(e->vault, file);
 		path = path ? path : vine_graph_vault_path(e->vault, file);
 		if (path) {
 			d.path = xxstrdup(path);

@@ -863,6 +863,10 @@ class _Executable(bytes):
     """The bytes of an executable file."""
 
 
+class _Lasting(str):
+    """The path of a file that outlives the run, such as one of the store, which the program gets only copies of."""
+
+
 # The keys of tasks, which tell the tasks of this process apart in the references that arguments and manifests hold.
 # next() of a count is one step of the interpreter, so tasks made in several threads take distinct keys without a lock.
 _keys = itertools.count(1)
