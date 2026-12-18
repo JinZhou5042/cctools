@@ -150,14 +150,10 @@ class Manager(object):
 
             ssl_key, ssl_cert = self._setup_ssl(ssl, run_info_path)
 
-            if isinstance(port, int) and port > 0 and "VINE_PORT" not in os.environ:
-                # a range of this one port would leave none for the data port of the manager
-                self._taskvine = cvine.vine_ssl_create(port, ssl_key, ssl_cert)
-            else:
-                # use port = 0, as a port range has been set with set_port_range
-                set_port_range(port)
-                self._taskvine = cvine.vine_ssl_create(0, ssl_key, ssl_cert)
-                unset_port_range()
+            # use port = 0, as a port range has been set with set_port_range
+            set_port_range(port)
+            self._taskvine = cvine.vine_ssl_create(0, ssl_key, ssl_cert)
+            unset_port_range()
 
             if ssl_key:
                 self._using_ssl = True
@@ -351,38 +347,6 @@ class Manager(object):
     @property
     def port(self):
         return cvine.vine_port(self._taskvine)
-
-    ##
-    # Get the port on which the manager serves checkpoints to workers.
-    # It is a free port of the same range as @ref port.
-    # @code
-    # >>> print(q.data_port)
-    # @endcode
-    @property
-    def data_port(self):
-        return cvine.vine_data_port(self._taskvine)
-
-    ##
-    # Add a tier of storage below the manager's vault, for the checkpoints of
-    # temporary files that the tiers above leave no room for. The top tier is
-    # bounded by the tuning parameter vault-disk-limit. Each call adds one
-    # tier below those added before. Only the manager reads and writes the
-    # directory, so workers need not mount it. The manager makes a private
-    # directory inside and removes it when it ends.
-    # @code
-    # >>> q.add_vault_tier("/local/scratch", limit=1000 * 10**9)
-    # >>> q.add_vault_tier("/shared/scratch")
-    # @endcode
-    # @param self Reference to the current manager object.
-    # @param path An existing directory, such as one on a local disk or a shared file system.
-    # @param limit The most bytes of checkpoints that the tier holds, or zero for unlimited, which only the last tier may be.
-    # @param shared True for the one shared tier: a directory that every
-    # worker reaches, which workers write and read themselves. The manager
-    # places every checkpoint of at least 1 MiB there, and smaller ones when
-    # the other tiers are full.
-    def add_vault_tier(self, path, limit=0, shared=False):
-        if not cvine.vine_add_vault_tier(self._taskvine, str(path), int(limit), 1 if shared else 0):
-            raise OSError(f"could not use {path} as a tier of the vault")
 
     ##
     # Whether the manager is using ssl to talk to workers
@@ -1971,30 +1935,6 @@ class Manager(object):
     # @return 1 if the file was reset, 0 otherwise.
     def reset_temp(self, file):
         return cvine.vine_temp_reset(self._taskvine, file._file)
-
-    ##
-    # Keep a copy of a temporary file in the manager's vault, so it outlives
-    # the workers that hold it. The copy is made in the background. Tasks that
-    # read the file get it from the vault when no worker holds it, and
-    # @ref fetch_file reads it. The copy is removed when the file is pruned or
-    # undeclared. The vault is bounded by the tuning parameters
-    # vault-disk-limit and vault-memory-limit.
-    #
-    # @param self    The manager.
-    # @param file    A temporary file, created by a task that completed.
-    # @return 1 if the copy is in the vault or being made, 0 if the manager
-    # receives as many copies as it can at once (try again later), -1 if no
-    # connected worker holds the file, and -2 if the vault is full.
-    def checkpoint_file(self, file):
-        return cvine.vine_checkpoint_file(self._taskvine, file._file)
-
-    ##
-    # Whether the manager's vault holds a complete copy of a file.
-    #
-    # @param self    The manager.
-    # @param file    A file object.
-    def file_has_checkpoint(self, file):
-        return bool(cvine.vine_file_has_checkpoint(self._taskvine, file._file))
 
     # Deprecated, for backwards compatibility.
     def remove_file(self, file):

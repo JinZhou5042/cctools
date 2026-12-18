@@ -18,18 +18,15 @@
  * the GIL must wait for it again afterwards, which takes up to the interpreter's switch interval (5 ms) while another
  * thread runs Python, and the frontend's background thread makes several calls of a few microseconds for every node.
  * So only the calls that can wait release the GIL: vine_graph_executor_wait runs the Manager and polls its links,
- * vine_graph_executor_delete cancels tasks and joins receives, vine_graph_executor_declare_file computes the checksum
- * of a file the frontend provides, vine_graph_executor_declare_url asks the origin of a URL for its headers,
- * and vine_graph_executor_adopt_output measures a stored directory. Every other call works on memory and queues
- * messages to Workers without waiting. The most it waits for is the removal of a vault entry when it prunes or undeclares a file: an unlink, and
- * the end of a connected receive of that file after its socket is shut down, whose thread never takes the GIL. No call
- * calls back into Python. */
+ * vine_graph_executor_delete cancels tasks and waits for the threads of the vault, vine_graph_executor_declare_file
+ * measures a directory that the frontend provides, and vine_graph_executor_declare_url asks the origin of a URL for its
+ * headers. Every other call works on memory and queues messages to Workers without waiting. No call calls back into
+ * Python. */
 %nothread;
 %thread vine_graph_executor_wait;
 %thread vine_graph_executor_delete;
 %thread vine_graph_executor_declare_file;
 %thread vine_graph_executor_declare_url;
-%thread vine_graph_executor_adopt_output;
 
 /* vine_graph_executor_add_inputs() takes its mounts from one Python sequence of (file id, task path) pairs. The task
  * paths point into the strings of the sequence, which the call holds until it returns. */
@@ -98,6 +95,15 @@
 	result = vine_graph_executor_add_inputs(arg1, arg2, arg3, (const uint64_t *)arg4, (const char *const *)arg5);
 }
 
+/* The vault is internal too, except for its counts. */
+struct vine_graph_vault_stats {
+	int64_t bytes;
+	int64_t memory_bytes;
+	int64_t reserved;
+	int64_t entries;
+	int64_t memory_entries;
+	int64_t requests;
+};
 %include "vine_graph_executor.h"
 
 /* The dttools progress bar, which the frontend draws for a run of a graph in Workers and in local runs alike. */

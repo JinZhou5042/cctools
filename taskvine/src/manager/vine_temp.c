@@ -3,11 +3,12 @@
 #include "vine_worker_info.h"
 #include "vine_file_replica_table.h"
 #include "vine_manager.h"
-#include "vine_manager_data_service.h"
 #include "vine_manager_put.h"
 #include "vine_file_replica.h"
 #include "vine_task.h"
 #include "vine_mount.h"
+#include "vine_current_transfers.h"
+#include "vine_protocol.h"
 
 #include "priority_queue.h"
 #include "skip_list.h"
@@ -15,6 +16,7 @@
 #include "stringtools.h"
 #include "debug.h"
 #include "random.h"
+#include "url_encode.h"
 #include "xxmalloc.h"
 
 /*************************************************************/
@@ -208,8 +210,8 @@ static int attempt_replication(struct vine_manager *q, struct vine_file *f)
 /*************************************************************/
 
 /**
-Check whether a temporary file has a complete vault entry at the Manager or a Worker replica.
-Returns 1 for a vault entry or at least one CREATING or READY Worker replica, 0 otherwise.
+Check if a temporary file exists somewhere in all workers, or the application or the manager has a copy.
+Returns 1 if so, or if at least one CREATING or READY replica exists, 0 otherwise.
 
 We accept both CREATING and READY replicas as available sources, since a CREATING
 replica may already exist physically but hasn't yet received the cache-update
@@ -226,7 +228,7 @@ int vine_temp_exists_somewhere(struct vine_manager *q, struct vine_file *f)
 		return 0;
 	}
 
-	if (vine_manager_data_service_vault_contains(q, f)) {
+	if (f->remote_source || f->data) {
 		return 1;
 	}
 
@@ -485,4 +487,49 @@ int vine_temp_reset(struct vine_manager *q, struct vine_file *f)
 	vine_file_reset(f);
 
 	return 1;
+}
+
+/** Set or clear the url where the application keeps a copy of a temporary file. */
+int vine_temp_set_source(struct vine_manager *q, struct vine_file *f, const char *url)
+{
+	if (!q || !f || f->type != VINE_TEMP || (url && f->state != VINE_FILE_STATE_AVAILABLE)) {
+		return 0;
+	}
+
+	free(f->remote_source);
+	f->remote_source = url ? xxstrdup(url) : 0;
+	f->remote_source_failures = 0;
+
+	return 1;
+}
+
+/** Ask a worker that holds a temporary file to send a copy of it to a url. */
+int vine_temp_send(struct vine_manager *q, struct vine_file *f, const char *url)
+{
+	if (!q || !f || f->type != VINE_TEMP || !url) {
+		return 0;
+	}
+
+	if (vine_current_transfers_url_in_use(q, url)) {
+		return 1;
+	}
+
+	struct vine_worker_info *w = get_best_source_worker(q, f);
+	if (!w) {
+		return 0;
+	}
+
+	char name_encoded[VINE_LINE_MAX];
+	char url_encoded[VINE_LINE_MAX];
+	url_encode(f->cached_name, name_encoded, sizeof(name_encoded));
+	url_encode(url, url_encoded, sizeof(url_encoded));
+
+	char *transfer_id = vine_current_transfers_add(q, 0, w, url);
+	int result = vine_manager_send(q, w, "sendurl %s %s %s\n", name_encoded, url_encoded, transfer_id) > 0 ? 2 : 0;
+	if (!result) {
+		vine_current_transfers_remove(q, transfer_id);
+	}
+	free(transfer_id);
+
+	return result;
 }

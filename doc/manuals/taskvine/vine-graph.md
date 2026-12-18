@@ -309,9 +309,10 @@ Start workers with `vine_worker localhost 9123`, or many with
 - **Large shared objects load once per worker.** `shared={"model": model}`
   loads them when the worker starts, and `vg.Shared("model")` as an argument
   stands for one.
-- **Ports.** Workers also fetch data from a second port, so behind a firewall
-  give a range such as `port=(9123, 9124)`. If the manager cannot reach the
-  workers, start them with `--connect-back`.
+- **Ports.** Workers also copy results to and from a second port of the
+  manager, so behind a firewall give a range such as `port=(9123, 9124)`.
+  Workers open these connections, so the manager never needs to reach them.
+  They are plain http, also with `ssl`. Workers need `curl`.
 
 On workers, `print` in a Python task is not shown. Return what you want to see.
 `ex.progress()` counts the tasks, and `ex.capacity()` the connected workers.
@@ -329,6 +330,13 @@ result instead of running. Delete the directory to forget the results.
 Results that were read, and those of tasks nothing reads, are kept while the
 program holds their tasks. Other intermediate results are freed once the tasks
 that read them finished, and computed again if asked for later.
+
+The manager copies intermediate results in the background, so a lost worker
+costs little. Output directories are not copied. They stay on workers until
+`task.file(name)` reads them, and are computed again if their worker is lost.
+The copies take at most 1536 GB of the manager's disk, which
+`params={"vault-disk-limit": 100}` changes to 100 GB, and up to 1 GB of memory
+for small results (`vault-memory-limit`).
 
 ### Notebooks
 

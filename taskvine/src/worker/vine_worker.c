@@ -15,7 +15,6 @@ See the file COPYING for details.
 #include "vine_resources.h"
 #include "vine_sandbox.h"
 #include "vine_transfer.h"
-#include "vine_transfer_receive.h"
 #include "vine_transfer_server.h"
 #include "vine_watcher.h"
 #include "vine_worker_options.h"
@@ -100,11 +99,9 @@ static struct list *procs_waiting = NULL;
 
 /* An asynchronous message pending to be sent. */
 struct async_message {
-	struct link *link;  // The link to the manager that the message is for.
-	char *text;	    // The whole message, a line that the bytes of a file may follow.
-	size_t length;	    // Number of bytes of the message.
-	size_t line_length; // Number of bytes before those of a file, which the debug log shows.
-	size_t sent;	    // Number of bytes already written to the link.
+	struct link *link; // The link to the manager that the message is for.
+	char *text;	   // The whole message.
+	size_t sent;	   // Number of bytes already written to the link.
 };
 
 /* List of asynchronous messages (struct async_message) pending to be sent to the manager */
@@ -116,6 +113,9 @@ static struct itable *procs_complete = NULL;
 
 /* Table of current transfers and their id. */
 static struct hash_table *current_transfers = NULL;
+
+/* Table of processes that send a file to a url, pid -> transfer id. */
+static struct itable *current_sends = NULL;
 
 /* The cache manager object keeping track of files stored by the worker. */
 struct vine_cache *cache_manager = 0;
@@ -213,15 +213,17 @@ extern int vine_hack_do_not_compute_cached_name;
 
 static int write_async_message(struct link *l, struct async_message *async_message, time_t stoptime)
 {
-	ssize_t result = link_write(l, async_message->text + async_message->sent, async_message->length - async_message->sent, stoptime);
+	size_t length = strlen(async_message->text);
+
+	ssize_t result = link_write(l, async_message->text + async_message->sent, length - async_message->sent, stoptime);
 	if (result > 0) {
 		if (async_message->sent == 0) {
-			debug(D_VINE, "tx: %.*s", (int)async_message->line_length, async_message->text);
+			debug(D_VINE, "tx: %s", async_message->text);
 		}
 		async_message->sent += result;
 	}
 
-	return async_message->sent == async_message->length;
+	return async_message->sent == length;
 }
 
 /*
@@ -302,21 +304,6 @@ void deliver_async_messages(struct link *l)
 	}
 }
 
-/* Add a message to those pending for the manager, and take over its text. */
-
-static void queue_async_message(struct link *l, char *text, size_t length, size_t line_length)
-{
-	struct async_message *async_message = xxmalloc(sizeof(*async_message));
-	async_message->link = l;
-	async_message->text = text;
-	async_message->length = length;
-	async_message->line_length = line_length;
-	async_message->sent = 0;
-
-	list_push_tail(pending_async_messages, async_message);
-	deliver_async_messages(l); // attempt to deliver message, will be delivered later if buffer is full.
-}
-
 /* Buffer an asynchronous message to be sent to the manager */
 
 void send_async_message(struct link *l, const char *fmt, ...)
@@ -333,160 +320,17 @@ void send_async_message(struct link *l, const char *fmt, ...)
 		fatal("message to the manager is %d bytes, more than VINE_LINE_MAX", length);
 	}
 
-	char *text = xxmalloc(length + 1);
+	struct async_message *async_message = xxmalloc(sizeof(*async_message));
+	async_message->link = l;
+	async_message->text = xxmalloc(length + 1);
+	async_message->sent = 0;
+
 	va_start(va, fmt);
-	vsnprintf(text, length + 1, fmt, va);
+	vsnprintf(async_message->text, length + 1, fmt, va);
 	va_end(va);
 
-	queue_async_message(l, text, length, length);
-}
-
-/*
-Answer a manager request for the data of a cached file over the control link: "inline-data <name> <length> <mode>"
-followed by the bytes, or "inline-error <name> <errno>". The manager asks only for small files, so a connection of
-their own, which costs more than the file and occupies an entry of the host's connection tracking table for minutes,
-is not needed. A file larger than limit or not a regular file, such as a directory, is refused with EFBIG or EISDIR,
-and the manager then fetches it over a connection, as it does larger files. The reply is an
-asynchronous message: the manager may be writing a large put to this worker, so neither side may wait for the other.
-*/
-
-static int do_inline_get(struct link *manager, const char *cachename, int64_t limit)
-{
-	char cachename_encoded[VINE_LINE_MAX];
-	url_encode(cachename, cachename_encoded, sizeof(cachename_encoded));
-
-	int error = 0;
-	int fd = -1;
-	struct stat info;
-	char *text = NULL;
-	size_t line_length = 0;
-
-	if (!cachename[0] || strchr(cachename, '/') || !strcmp(cachename, ".") || !strcmp(cachename, "..")) {
-		error = EACCES;
-	} else {
-		char *path = vine_cache_data_path(cache_manager, cachename);
-		/* A FIFO would block the open until a writer comes, which never does. */
-		fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
-		free(path);
-		if (fd < 0 || fstat(fd, &info) < 0) {
-			error = errno;
-		} else if (!S_ISREG(info.st_mode)) {
-			error = EISDIR;
-		} else if (info.st_size > limit) {
-			error = EFBIG;
-		} else {
-			/* The reply is one message, the line and then the bytes of the file. */
-			line_length = strlen(cachename_encoded) + 64;
-			text = xxmalloc(line_length + info.st_size + 1);
-			line_length = snprintf(text, line_length, "inline-data %s %lld %o\n", cachename_encoded, (long long)info.st_size, (unsigned)(info.st_mode & 0777));
-			if (full_read(fd, text + line_length, info.st_size) != info.st_size) {
-				error = EIO;
-			}
-		}
-	}
-	if (fd >= 0) {
-		close(fd);
-	}
-
-	if (error) {
-		debug(D_VINE, "cannot send %s inline: %s", cachename, strerror(error));
-		send_async_message(manager, "inline-error %s %d\n", cachename_encoded, error);
-		free(text);
-	} else {
-		queue_async_message(manager, text, line_length + info.st_size, line_length);
-	}
-	return 1;
-}
-
-/* A store of a cache file into the Manager's shared vault tier, which a forked process copies while the main loop
- * goes on. Indexed by the pid of that process in vault_stores. */
-struct vault_store {
-	char *cachename; /* Own the cache name of the stored file. */
-	int64_t size;	 /* Bytes of the file when the store started, reported on success. */
-};
-
-/* Stores into the shared vault tier in progress, by pid. The Manager bounds their number per Worker. */
-static struct itable *vault_stores = NULL;
-
-/* Copy a cache file to a path in the Manager's shared vault tier, in a forked process: write a temporary name beside
- * the path, then rename it in the same directory. reap_vault_stores() answers "vault-stored <name> <errno> <size>". */
-static int do_vault_store(struct link *manager, const char *cachename, const char *path)
-{
-	char cachename_encoded[VINE_LINE_MAX];
-	url_encode(cachename, cachename_encoded, sizeof(cachename_encoded));
-	int error = 0;
-	struct stat info;
-	char *source = NULL;
-	if (!cachename[0] || strchr(cachename, '/') || !strcmp(cachename, ".") || !strcmp(cachename, "..") || path[0] != '/') {
-		error = EACCES;
-	} else {
-		source = vine_cache_data_path(cache_manager, cachename);
-		if (stat(source, &info) < 0) {
-			error = errno;
-		} else if (!S_ISREG(info.st_mode)) {
-			error = EISDIR;
-		}
-	}
-	pid_t pid = error ? -1 : fork();
-	if (pid == 0) {
-		char *temporary = string_format("%s.tmp.%d", path, (int)getpid());
-		int result = copy_file_to_file(source, temporary) == info.st_size ? 0 : (errno ? errno : EIO);
-		if (!result && chmod(temporary, info.st_mode & 0777) < 0) {
-			result = errno;
-		}
-		if (!result && rename(temporary, path) < 0) {
-			result = errno;
-		}
-		if (result) {
-			unlink(temporary);
-		}
-		_exit(MIN(result, 255));
-	} else if (pid < 0 && !error) {
-		error = errno;
-	}
-	free(source);
-	if (error) {
-		debug(D_VINE, "cannot store %s in the vault: %s", cachename, strerror(error));
-		send_async_message(manager, "vault-stored %s %d 0\n", cachename_encoded, error);
-		return 1;
-	}
-	struct vault_store *store = xxmalloc(sizeof(*store));
-	store->cachename = xxstrdup(cachename);
-	store->size = info.st_size;
-	itable_insert(vault_stores, pid, store);
-	debug(D_VINE, "storing %s in the vault at %s (pid %d)", cachename, path, (int)pid);
-	return 1;
-}
-
-/* Answer the stores into the shared vault tier whose processes ended. They are few, at most the Manager's bound per
- * Worker, so each round looks at each of them once without waiting. */
-static void reap_vault_stores(struct link *manager)
-{
-	if (!vault_stores || itable_size(vault_stores) < 1) {
-		return;
-	}
-	struct list *ended = list_create();
-	uint64_t pid;
-	struct vault_store *store;
-	ITABLE_ITERATE(vault_stores, pid, store)
-	{
-		int status;
-		if (waitpid((pid_t)pid, &status, WNOHANG) == (pid_t)pid) {
-			int error = WIFEXITED(status) ? WEXITSTATUS(status) : EINTR;
-			char cachename_encoded[VINE_LINE_MAX];
-			url_encode(store->cachename, cachename_encoded, sizeof(cachename_encoded));
-			debug(D_VINE, "stored %s in the vault: %s", store->cachename, error ? strerror(error) : "success");
-			send_async_message(manager, "vault-stored %s %d %" PRId64 "\n", cachename_encoded, error, error ? (int64_t)0 : store->size);
-			list_push_tail(ended, (void *)(uintptr_t)pid);
-		}
-	}
-	void *key;
-	while ((key = list_pop_head(ended))) {
-		store = itable_remove(vault_stores, (uintptr_t)key);
-		free(store->cachename);
-		free(store);
-	}
-	list_delete(ended);
+	list_push_tail(pending_async_messages, async_message);
+	deliver_async_messages(l); // attempt to deliver message, will be delivered later if buffer is full.
 }
 
 /* Send asynchronous task completion messages for current complete processes */
@@ -825,9 +669,6 @@ static void report_worker_ready(struct link *manager)
 
 	send_features(manager);
 	send_transfer_address(manager);
-	if (options->connect_back) {
-		send_async_message(manager, "info connect-back 1\n");
-	}
 	send_async_message(manager, "info worker-end-time %" PRId64 "\n", (int64_t)DIV_INT_ROUND_UP(options->end_time, USECOND));
 
 	if (options->factory_name) {
@@ -1241,12 +1082,12 @@ static int do_put(struct link *manager, const char *cachename, vine_cache_level_
 
 	timestamp_t start = timestamp_get();
 	char *error_message = NULL;
-	int r = vine_transfer_get_any(manager, transfer_dir, &actual_size, &mode, &mtime, options->active_timeout, &error_message);
+	int r = vine_transfer_get_any(manager, transfer_dir, &actual_size, &mode, &mtime, time(0) + options->active_timeout, &error_message);
 	timestamp_t stop = timestamp_get();
 
 	/* XXX actual_size should equal expected size, but only for a simple file, not a dir. */
 
-	if (r == 1) {
+	if (r) {
 		vine_cache_add_file(cache_manager, cachename, transfer_path, cache_level, mode, actual_size, mtime, start, stop - start, manager);
 	} else {
 		trash_file(transfer_path);
@@ -1255,7 +1096,7 @@ static int do_put(struct link *manager, const char *cachename, vine_cache_level_
 	free(transfer_path);
 	free(transfer_dir);
 
-	return r == 1;
+	return r;
 }
 
 /*
@@ -1524,6 +1365,68 @@ void send_stdout(struct link *l, int64_t task_id)
 	return;
 }
 
+/* Send a cached file to a url with curl, the reverse of what the cache does to read a url. */
+
+static void do_send_url(struct link *manager, const char *cachename, const char *url, const char *transfer_id)
+{
+	char *path = vine_cache_data_path(cache_manager, cachename);
+
+	debug(D_VINE, "sending %s to %s", cachename, url);
+
+	struct stat info;
+	int sendable = stat(path, &info) == 0 && S_ISREG(info.st_mode);
+
+	pid_t pid = sendable ? fork() : -1;
+	if (pid == 0) {
+		/* Otherwise the connection to the manager outlives this worker until curl ends. */
+		close(link_fd(manager));
+		char *mode = string_format("File-Mode: 0%o", (int)(info.st_mode & 0777));
+		execlp("curl", "curl", "-fsSg", "-o", "/dev/null", "-H", mode, "-T", path, url, (char *)0);
+		_exit(127);
+	} else if (pid > 0) {
+		itable_insert(current_sends, pid, xxstrdup(transfer_id));
+	} else {
+		/* This is the exit status of curl for a file that it cannot read. */
+		send_async_message(manager, "sent %s 26\n", transfer_id);
+	}
+
+	free(path);
+}
+
+/* Tell the manager about each process that finished sending a file. */
+
+static void check_sends(struct link *manager)
+{
+	uint64_t pid;
+	char *transfer_id;
+	int status;
+
+	ITABLE_ITERATE(current_sends, pid, transfer_id)
+	{
+		if (waitpid(pid, &status, WNOHANG) == (pid_t)pid) {
+			send_async_message(manager, "sent %s %d\n", transfer_id, WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status));
+			free(itable_remove(current_sends, pid));
+		}
+	}
+}
+
+/* A url without a host, as in http://:8080/data, means the host of the manager as this worker reaches it. */
+
+static void decode_url(const char *encoded, char *url, size_t length)
+{
+	url_decode(encoded, url, length);
+
+	char *host = strstr(url, "://");
+	if (host && host[3] == ':') {
+		const char *addr = current_manager_address->addr;
+		char *rest = xxstrdup(host + 3);
+		host[3] = 0;
+		size_t used = strlen(url);
+		snprintf(url + used, length - used, strchr(addr, ':') ? "[%s]%s" : "%s%s", addr, rest);
+		free(rest);
+	}
+}
+
 /* Handle the next incoming message from the currently connected manager. */
 
 static int handle_manager(struct link *manager)
@@ -1536,7 +1439,6 @@ static int handle_manager(struct link *manager)
 	char transfer_id[VINE_LINE_MAX];
 	int64_t length;
 	int64_t task_id = 0;
-	uint64_t token;
 	int mode, n;
 	int r = 0;
 	int cache_level;
@@ -1544,28 +1446,19 @@ static int handle_manager(struct link *manager)
 	if (recv_message(manager, line, sizeof(line), options->idle_stoptime)) {
 		if (sscanf(line, "task %" SCNd64, &task_id) == 1) {
 			r = do_task(manager, task_id, time(0) + options->active_timeout);
-		} else if (sscanf(line, "connect-back %" SCNu64, &token) == 1) {
-			/* A failure only fails this receive, which the manager retries. */
-			vine_transfer_server_connect_back(cache_manager, manager, token);
-			r = 1;
-		} else if (sscanf(line, "manager_transfer_port %" SCNd64, &length) == 1) {
-			char manager_ip[LINK_ADDRESS_MAX];
-			int manager_port;
-			r = length > 0 && length <= 65535 && link_address_remote(manager, manager_ip, &manager_port) &&
-			    vine_cache_set_manager_transfer(cache_manager, manager_ip, (int)length);
 		} else if (sscanf(line, "put %s %d %" SCNd64, filename_encoded, &cache_level, &length) == 3) {
 			url_decode(filename_encoded, filename, sizeof(filename));
 			r = do_put(manager, filename, cache_level, length);
 			reset_idle_timer();
 		} else if (sscanf(line, "puturl %s %s %d %" SCNd64 " %o %s", source_encoded, filename_encoded, &cache_level, &length, &mode, transfer_id) == 6) {
 			url_decode(filename_encoded, filename, sizeof(filename));
-			url_decode(source_encoded, source, sizeof(source));
+			decode_url(source_encoded, source, sizeof(source));
 			r = do_put_url(filename, cache_level, length, mode, source);
 			reset_idle_timer();
 			hash_table_insert(current_transfers, filename, strdup(transfer_id));
 		} else if (sscanf(line, "puturl_now %s %s %d %" SCNd64 " %o %s", source_encoded, filename_encoded, &cache_level, &length, &mode, transfer_id) == 6) {
 			url_decode(filename_encoded, filename, sizeof(filename));
-			url_decode(source_encoded, source, sizeof(source));
+			decode_url(source_encoded, source, sizeof(source));
 			r = do_put_url_now(filename, cache_level, length, mode, source);
 			reset_idle_timer();
 			hash_table_insert(current_transfers, filename, strdup(transfer_id));
@@ -1574,22 +1467,21 @@ static int handle_manager(struct link *manager)
 			url_decode(filename_encoded, filename, sizeof(filename));
 			r = do_put_mini_task(manager, time(0) + options->active_timeout, filename, cache_level, length, mode, source);
 			reset_idle_timer();
+		} else if (sscanf(line, "sendurl %s %s %s", filename_encoded, source_encoded, transfer_id) == 3) {
+			url_decode(filename_encoded, filename, sizeof(filename));
+			decode_url(source_encoded, source, sizeof(source));
+			do_send_url(manager, filename, source, transfer_id);
+			reset_idle_timer();
+			r = 1;
 		} else if (sscanf(line, "unlink %s", filename_encoded) == 1) {
 			url_decode(filename_encoded, filename, sizeof(filename));
 			r = do_unlink(manager, filename);
-		} else if (sscanf(line, "inline-get %s %" SCNd64, filename_encoded, &length) == 2) {
-			url_decode(filename_encoded, filename, sizeof(filename));
-			r = do_inline_get(manager, filename, length);
-		} else if (sscanf(line, "vault-store %s %s", filename_encoded, source_encoded) == 2) {
-			url_decode(filename_encoded, filename, sizeof(filename));
-			url_decode(source_encoded, source, sizeof(source));
-			r = do_vault_store(manager, filename, source);
 		} else if (sscanf(line, "getfile %s", filename_encoded) == 1) {
 			url_decode(filename_encoded, filename, sizeof(filename));
-			r = finish_async_message(manager) && vine_transfer_put_any(manager, cache_manager, filename, VINE_TRANSFER_MODE_FILE_ONLY, options->active_timeout);
+			r = vine_transfer_put_any(manager, cache_manager, filename, VINE_TRANSFER_MODE_FILE_ONLY, time(0) + options->active_timeout);
 		} else if (sscanf(line, "get %s", filename_encoded) == 1) {
 			url_decode(filename_encoded, filename, sizeof(filename));
-			r = finish_async_message(manager) && vine_transfer_put_any(manager, cache_manager, filename, VINE_TRANSFER_MODE_ANY, options->active_timeout);
+			r = vine_transfer_put_any(manager, cache_manager, filename, VINE_TRANSFER_MODE_ANY, time(0) + options->active_timeout);
 		} else if (sscanf(line, "kill %" SCNd64, &task_id) == 1) {
 			if (task_id >= 0) {
 				r = do_kill(task_id);
@@ -2067,8 +1959,8 @@ static void vine_worker_serve_manager(struct link *manager)
 		expire_procs_running();
 
 		handle_completed_tasks(manager);
-		reap_vault_stores(manager);
 		vine_cache_check_xfer_files(cache_manager, manager);
+		check_sends(manager);
 
 		measure_worker_resources();
 
@@ -2218,7 +2110,7 @@ static int vine_worker_serve_manager_by_hostport(const char *host, int port, con
 	vine_cache_load(cache_manager);
 
 	/* Start the transfer server, which serves up the cache directory. */
-	if (!vine_transfer_server_start(cache_manager, manager, options->transfer_port_min, options->transfer_port_max)) {
+	if (!vine_transfer_server_start(cache_manager, options->transfer_port_min, options->transfer_port_max)) {
 		fprintf(stderr, "vine_worker: unable to bind transfer port (check --transfer-port or cluster permissions)\n");
 	}
 
@@ -2538,12 +2430,12 @@ void vine_worker_create_structures()
 {
 	procs_table = itable_create(0);
 	procs_running = itable_create(0);
-	vault_stores = itable_create(0);
 	procs_waiting = list_create();
 	pending_async_messages = list_create();
 	procs_complete = itable_create(0);
 
 	current_transfers = hash_table_create(0, 0);
+	current_sends = itable_create(0);
 
 	watcher = vine_watcher_create();
 
@@ -2565,6 +2457,10 @@ static void vine_worker_delete_structures()
 		vine_watcher_delete(watcher);
 	if (current_transfers)
 		hash_table_delete(current_transfers);
+	if (current_sends) {
+		itable_clear(current_sends, free);
+		itable_delete(current_sends);
+	}
 
 	if (procs_table)
 		itable_delete(procs_table);

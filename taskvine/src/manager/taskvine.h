@@ -226,9 +226,6 @@ struct vine_stats {
 				   the workers by the manager. */
 	double bandwidth; /**< Average network bandwidth in MB/S observed by the manager when transferring to workers.
 			   */
-	int64_t bytes_checkpointed; /**< Total number of bytes of temporary files copied into the manager's vault (see
-				       @ref vine_checkpoint_file). */
-	int64_t vault_bytes; /**< Bytes of checkpoints that the vault holds now, including copies being made. */
 
 	/* resources statistics */
 	int capacity_tasks;  /**< The estimated number of tasks that this manager can effectively support. */
@@ -948,12 +945,29 @@ whose contents are not returned to the manager by default.
 @param f A file object.
 @return A pointer to the contents of the file.  It is owned by the file object and remains valid until
 the next call to @ref vine_wait or @ref vine_fetch_file.  Make a copy to keep the contents longer.
-A temporary file that no worker holds is read from its checkpoint, if any (see @ref vine_checkpoint_file).
 On error, returns NULL with errno set to: ENOENT if the file was not yet created,
 EAGAIN if the fetch failed but can be tried again, EIO if some unexpected I/O error occurred.
 */
 
 const char *vine_fetch_file(struct vine_manager *m, struct vine_file *f);
+
+/** Fetch the contents of a small file without waiting.
+A worker that holds the file sends the contents during later calls of @ref vine_wait, and each call in which a fetch
+ends returns early, with null if no task is complete. Then @ref vine_file_contents gives the contents, or null if the
+fetch failed. Call this again to repeat it. Once the manager has the contents of a temporary file, it sends them to the
+tasks that need the file, which is then not lost with its last worker.
+@param m A manager object
+@param f A file object of at most 64 KiB that a task created.
+@return Two if a worker was asked to send the contents, one if they are here or on their way already, zero if no worker
+can send them now.
+*/
+int vine_fetch_file_async(struct vine_manager *m, struct vine_file *f);
+
+/** Free the contents of a file that @ref vine_fetch_file or @ref vine_fetch_file_async brought to the manager.
+Copies of the file at workers are not affected, and a fetch in progress is given up. Buffers keep their contents.
+@param f A file object.
+*/
+void vine_file_drop_contents(struct vine_file *f);
 
 /** Un-declare a file that was created by @ref vine_declare_file or similar functions.
 The given file or directory object is deleted from all worker's caches,
@@ -991,34 +1005,32 @@ Refused until the task that wrote the file is returned by @ref vine_wait, or whi
 */
 int vine_temp_reset(struct vine_manager *m, struct vine_file *f);
 
-/** Keep a copy of a temporary file at the manager, so it outlives the workers that hold it.
-A temporary file lives only in the caches of workers, so the loss of every worker that holds it means that the tasks
-that produced it, and the tasks that produced their inputs, run again. A checkpoint copies the file from a worker
-that holds it into the manager's vault, a directory in the manager's staging directory, while the workflow goes on.
-Tasks that read the file then get it from a worker as before, or from the vault when no worker holds it: a file of
-at most 64 KiB over the worker's connection with the task, a larger one from the manager's data port
-(see @ref vine_data_port). A file in the vault is never recreated, and @ref vine_fetch_file reads it.
-The copy is made in the background. A small file comes over the connection of its worker, a larger file or a directory
-over a connection of its own to the worker's transfer port, or, for a worker started with --connect-back, over a
-connection that the worker opens to the data port. The vault is bounded by the tuning parameter
-"vault-disk-limit", and keeps small files in memory up to "vault-memory-limit" (see @ref vine_tune).
-A larger file leaves from a worker whose host sends nothing to other workers, else the copy waits for the transfers
-that those hosts were sending to end, so it never slows the readers that the host serves. A worker sends at most
-"worker-source-max-checkpoints" copies at once, apart from the files it sends to other workers.
-The copy is removed when the file is pruned or undeclared.
+/** Tell the manager that a temporary file can also be read from a url.
+Tasks that read the file get it from a worker if one can send it now, and from the url otherwise, so the file is not
+lost with its last worker. The application keeps the data unchanged until it takes the url back with NULL, or calls
+@ref vine_prune_file, @ref vine_temp_reset, or @ref vine_undeclare_file, which do the same. The manager forgets a url
+that fails three times in a row.
 @param m A manager object
-@param f A temporary file object, created by a task that completed.
-@return 1 if the copy is in the vault or being made, 0 if the manager is receiving as many copies as it receives at
-once (try again later), -1 if no connected worker holds the file, -2 if the vault limit leaves no room for it.
+@param f A temporary file object, which no task is still to write. It may be a new one that no task writes at all.
+@param url Any source that @ref vine_declare_url takes, or NULL.
+@return One on success, zero if the file is not a temporary file or a task is still to write it.
 */
-int vine_checkpoint_file(struct vine_manager *m, struct vine_file *f);
+int vine_temp_set_source(struct vine_manager *m, struct vine_file *f, const char *url);
 
-/** Check whether the manager's vault holds a complete copy of a temporary file (see @ref vine_checkpoint_file).
+/** Ask a worker that holds a temporary file to send a copy of it to a url.
+This is the counterpart of @ref vine_declare_url. The worker uploads the file with curl, which is a PUT request for an
+http url. The call returns at once, and the copy counts as one of the transfers of that worker (see
+worker-source-max-transfers in @ref vine_tune). The receiver sees when the copy is complete. If it does not arrive, call
+this again with the same url, which does nothing while a worker is sending the file, and otherwise asks again, possibly
+another worker. Only regular files can be sent.
 @param m A manager object
-@param f A file object.
-@return Non-zero if the vault holds a copy of the file, zero otherwise.
+@param f A temporary file object.
+@param url The destination. A url without a host, as in http://:8080/data, means the host of the manager as the worker
+reaches it. This also holds for any url that a worker reads from.
+@return Two if a worker was asked to send the file, one if a worker is sending it already, zero if no worker can send it
+now.
 */
-int vine_file_has_checkpoint(struct vine_manager *m, struct vine_file *f);
+int vine_temp_send(struct vine_manager *m, struct vine_file *f, const char *url);
 
 //@}
 
@@ -1127,11 +1139,9 @@ process).
 */
 struct vine_task *vine_wait(struct vine_manager *m, int timeout);
 
-/** Make a blocking @ref vine_wait return soon, from any thread.
-An application whose thread waits in @ref vine_wait can call this from another thread to regain control, for example
-after it queued work that the waiting thread hands to the manager. The wait returns after its current step, with or
-without a completed task. A wake that arrives while no wait runs makes the next wait return after one step.
-This is the only manager function that is safe to call from another thread, and only while the manager exists.
+/** End a call of @ref vine_wait early, from another thread or a signal handler.
+This is the only function that may be called while another thread is inside of @ref vine_wait.
+That call then returns null if no task is complete. A wake that arrives between two calls ends the next one.
 @param m A manager object
 */
 void vine_wake(struct vine_manager *m);
@@ -1191,36 +1201,6 @@ Rather than assuming a specific port, the user should simply call this function 
 @return The port the manager is listening on.
 */
 int vine_port(struct vine_manager *m);
-
-/** Get the port on which the manager serves the checkpoints in its vault to workers.
-Workers learn it when they connect, and connect to it, besides @ref vine_port, to fetch checkpoints of temporary files
-(see @ref vine_checkpoint_file). It is a free port of the range set by TCP_LOW_PORT and TCP_HIGH_PORT, so a firewall
-in front of the manager must admit both ports.
-@param m A manager object
-@return The data port of the manager.
-*/
-int vine_data_port(struct vine_manager *m);
-
-/** Add a tier of storage below the manager's vault, for the checkpoints that the tiers above leave no room for.
-The vault keeps checkpoints of temporary files in memory and in a directory of the manager's staging directory, both
-bounded by vault-disk-limit (see @ref vine_tune). Each call adds one tier below those added before, for example first a
-directory on a local disk with a limit and then one on a shared file system without. A large checkpoint that a tier has
-no room for goes to the next tier: a file at least as large as every checkpoint file of the tier is received directly
-into the next one, and for a smaller one the largest of them is moved down to make room. No limit is exceeded. Only the
-manager reads and writes the directories, so workers need not mount them. The manager makes a private directory
-vine-vault-XXXXXX inside each, and removes it when the manager is deleted. After eight failures of a directory in a row
-the manager stops using that tier, with one notice. Add the tiers before the first task is submitted.
-A shared tier (shared non-zero, at most one) is instead a directory that every worker and the manager reach, such as
-one on a shared file system. Workers write it themselves, so its data never passes through the manager. Every
-checkpoint of at least 1 MiB goes there, and waits in worker caches while the tier is full. Smaller ones go there only
-when the other tiers are full. Workers read its files from their own path. It may be added at any position.
-@param m A manager object
-@param path An existing directory.
-@param limit_bytes The most bytes of checkpoints that the tier holds, or zero for unlimited, which only the last tier may be.
-@param shared Non-zero for the shared tier that workers write.
-@return One on success, zero on failure with errno set.
-*/
-int vine_add_vault_tier(struct vine_manager *m, const char *path, int64_t limit_bytes, int shared);
 
 /** Change the project name for a given manager.
 @param m A manager object
@@ -1603,9 +1583,6 @@ a times series, if this feature is enabled. See @ref vine_enable_monitoring.
  - "watch-library-logfiles" If 1, watch the output files produced by each of the library processes running on the remote workers, take them back the current logging directory. (default=0)
  - "max-library-retries" The number of times a library task can fail and be retried before it is permanently removed.
  - "max-origin-failures" Number of times in a row a url or mini task can fail at its origin before tasks that need it return as input missing. Failures within one transient-error-interval count as one. (default=3)
- - "worker-source-max-checkpoints" Copies to the manager's vault that one worker sends at once, apart from its transfers to other workers (see @ref vine_checkpoint_file). (default=10)
- - "vault-disk-limit" Gigabytes of checkpoints that the manager's vault holds, including copies being made (see @ref vine_checkpoint_file). Zero is unlimited. (default=0)
- - "vault-memory-limit" Gigabytes of small checkpoints that the vault keeps in memory before it writes the oldest to disk. Zero writes every checkpoint to disk. (default=1)
 @param value The value to set the parameter to.
 @return 0 on succes, -1 on failure.
 */

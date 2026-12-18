@@ -866,7 +866,11 @@ def _link_or_copy(source, destination):
     try:
         os.link(source, destination)
     except OSError:
-        shutil.copyfile(source, destination)
+        shutil.copy(source, destination)
+
+
+class _Executable(bytes):
+    """The bytes of an executable file."""
 
 
 def _place(source, destination):
@@ -874,7 +878,7 @@ def _place(source, destination):
     is linked where the file system allows it and copied otherwise. A directory is copied to a destination that does
     not exist yet."""
     os.makedirs(os.path.dirname(destination), exist_ok=True)
-    if type(source) is not bytes and os.path.isdir(source):
+    if not isinstance(source, bytes) and os.path.isdir(source):
         shutil.copytree(source, destination, symlinks=True, copy_function=_link_or_copy)
         return
     # The file appears at destination whole, under a name of this thread first.
@@ -882,9 +886,11 @@ def _place(source, destination):
     try:
         if os.path.lexists(temporary):
             os.unlink(temporary)
-        if type(source) is bytes:
+        if isinstance(source, bytes):
             with open(temporary, "wb") as stream:
                 stream.write(source)
+            if isinstance(source, _Executable):
+                os.chmod(temporary, 0o755)
         else:
             _link_or_copy(source, temporary)
         os.replace(temporary, destination)

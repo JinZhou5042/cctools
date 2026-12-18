@@ -24,6 +24,7 @@ See the file COPYING for details.
 #include "stringtools.h"
 #include "timestamp.h"
 #include "url_encode.h"
+#include "xxmalloc.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -57,6 +58,7 @@ static vine_result_code_t vine_manager_get_buffer(struct vine_manager *q, struct
 		f->size = size;
 		debug(D_VINE, "Receiving buffer %s (size: %" PRId64 " bytes) from %s (%s) ...", f->cached_name, (int64_t)f->size, w->addrport, w->hostname);
 
+		free(f->data);
 		f->data = malloc(size + 1);
 		if (f->data) {
 			time_t stoptime = time(0) + vine_manager_transfer_time(q, w, f->size);
@@ -322,6 +324,86 @@ vine_result_code_t vine_manager_get_single_file(struct vine_manager *q, struct v
 	int64_t total_bytes = 0;
 	vine_manager_send(q, w, "getfile %s\n", f->cached_name);
 	return vine_manager_get_buffer(q, w, 0, f, &total_bytes);
+}
+
+/* A worker sends replies without reading further messages, so all that it owes must fit into the buffers of its
+ * connection. Otherwise it and the manager could wait for each other. */
+
+int vine_manager_start_fetch(struct vine_manager *q, struct vine_file *f)
+{
+	struct vine_worker_info *w = vine_file_replica_table_find_worker(q, f->cached_name);
+
+	if (!w || w->fetches_size + f->size > VINE_SMALL_FILE_SIZE || vine_manager_send(q, w, "getfile %s\n", f->cached_name) < 0) {
+		return 0;
+	}
+
+	f->fetch = xxcalloc(1, sizeof(*f->fetch));
+	f->fetch->file = vine_file_addref(f);
+	f->fetch->size = f->size + VINE_FETCH_HEADER_SIZE;
+	list_push_tail(w->fetches, f->fetch);
+	w->fetches_size += f->fetch->size;
+
+	return 1;
+}
+
+static void end_fetch(struct vine_manager *q, struct vine_worker_info *w)
+{
+	struct vine_fetch *r = list_pop_head(w->fetches);
+	w->fetches_size -= r->size;
+	vine_fetch_delete(r);
+	q->fetch_ended = 1;
+}
+
+vine_msg_code_t vine_manager_handle_fetch_reply(struct vine_manager *q, struct vine_worker_info *w, const char *line)
+{
+	struct vine_fetch *r = list_peek_head(w->fetches);
+
+	if (r && sscanf(line, "file %*s %" SCNd64 " %o", &r->length, &r->mode) == 2 && r->length >= 0) {
+		r->data = xxmalloc(r->length + 1);
+		return vine_manager_receive_fetch(q, w, LINK_NOWAIT);
+	} else if (r && string_prefix_is(line, "error ")) {
+		end_fetch(q, w);
+		return VINE_MSG_PROCESSED;
+	}
+
+	/* The message belongs to a caller that waits for it. */
+	return VINE_MSG_NOT_PROCESSED;
+}
+
+int vine_manager_is_receiving_fetch(struct vine_worker_info *w)
+{
+	struct vine_fetch *r = list_peek_head(w->fetches);
+	return r && r->data;
+}
+
+vine_msg_code_t vine_manager_receive_fetch(struct vine_manager *q, struct vine_worker_info *w, time_t stoptime)
+{
+	struct vine_fetch *r = list_peek_head(w->fetches);
+
+	while (r->received < r->length) {
+		ssize_t actual = link_read_avail(w->link, r->data + r->received, r->length - r->received, stoptime);
+		if (actual < 0 && stoptime == LINK_NOWAIT) {
+			return VINE_MSG_PROCESSED;
+		} else if (actual <= 0) {
+			return VINE_MSG_FAILURE;
+		}
+		r->received += actual;
+	}
+
+	/* The file is gone if the fetch was given up. */
+	if (r->file) {
+		r->data[r->length] = 0;
+		free(r->file->data);
+		r->file->data = r->data;
+		r->file->size = r->length;
+		if (!r->file->mode) {
+			vine_file_set_mode(r->file, r->mode);
+		}
+		r->data = 0;
+	}
+	end_fetch(q, w);
+
+	return VINE_MSG_PROCESSED;
 }
 
 /*

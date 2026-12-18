@@ -61,8 +61,6 @@ MANAGER_TUNING = {
     # stops. An instance that dies before it runs a task, as in a Worker without the Python environment of this
     # program, dies again on every Worker, and each death prints a notice.
     "max-library-retries": 3,
-    # Gigabytes of task results the Manager may keep as checkpoints. Zero means unlimited.
-    "vault-disk-limit": 1536,
 }
 
 # Settings of the C graph executor and their defaults. Executor.run() draws the progress bar (_ProgressBar), so the C
@@ -92,14 +90,19 @@ EXECUTOR_TUNING = {
     # Seconds a large output's checkpoint waits, once, while tasks that read it run, because the Worker that holds it
     # sends the checkpoint through the link its readers fetch it from. 0 starts every checkpoint at once.
     "checkpoint-yield": 10,
-    # Tiers of storage below the vault, for the results that the tiers above leave no room for: existing directories in
-    # order, separated by commas, each with ":" and its limit in GB, as in "/local/vault:1000,/shared/vault". Only the
-    # last may be unlimited. The top tier is bounded by the Manager tuning vault-disk-limit. Only the Manager reads
-    # and writes the directories. Empty adds none.
-    "vault-tiers": "",
+    # Gigabytes of results that the vault keeps, in memory and on disk. Zero means unlimited.
+    "vault-disk-limit": 1536,
+    # The part of them in memory, for results of at most 64 KiB. Zero keeps all on disk.
+    "vault-memory-limit": 1,
 }
 
 EXECUTOR_SETTINGS = frozenset(EXECUTOR_TUNING)
+
+# Settings of earlier versions, and why they are gone.
+_REMOVED_SETTINGS = {
+    "vault-tiers": "the vault keeps results in one directory; bound it with vault-disk-limit",
+    "worker-source-max-checkpoints": "a Worker's copies to the vault count in worker-source-max-transfers",
+}
 
 # The setting of the Executor itself: a budget in bytes of function and argument objects of the first submission that
 # the library on each Worker loads when it starts, so tasks do not fetch their files. Zero, the default, caches none.
@@ -179,7 +182,7 @@ class _Lock(_thread.RLock):
 def _written_size(data):
     """Return the bytes of a piece that a pickler writes: bytes, or, for a large buffer such as the data of a NumPy
     array or a bytearray, a pickle.PickleBuffer, which has no len()."""
-    if type(data) is bytes:
+    if isinstance(data, bytes):
         return len(data)
     with memoryview(data) as view:
         return view.nbytes
@@ -848,11 +851,11 @@ def _load_result(record, fetched):
     """Load a task result: the text of a command's standard output, or the object a Python task returned, from its
     bytes, which the Manager held in memory, or from a path."""
     if record.kind is Command:
-        if type(fetched) is bytes:
+        if isinstance(fetched, bytes):
             return fetched[:COMMAND_RESULT_LIMIT].decode("utf-8", "replace")
         return library.load_text_result(fetched)
     try:
-        if type(fetched) is bytes:
+        if isinstance(fetched, bytes):
             return cloudpickle.loads(fetched)["Result"]
         return library.load_result(fetched)
     except Exception as error:
@@ -934,6 +937,8 @@ def _manager_setting(setting, value):
     """Return the number that TaskVine Manager tuning setting takes for value, or raise ValueError for a name that is
     neither a vine_graph setting nor Manager tuning, and for a value that is not a finite number, which C converts to
     integers and byte counts."""
+    if setting in _REMOVED_SETTINGS:
+        raise ValueError(f"the setting {setting!r} no longer exists: {_REMOVED_SETTINGS[setting]}")
     if not cvine.vine_tune_known(setting):
         raise ValueError(f"unknown setting {setting!r}: it is neither a vine_graph setting nor TaskVine Manager tuning")
     try:

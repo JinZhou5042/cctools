@@ -20,11 +20,12 @@
 #include "timestamp.h"
 #include "vine_graph.h"
 #include "vine_graph_executor.h"
+#include "vine_graph_vault.h"
+#include "unlink_recursive.h"
 #include "xxmalloc.h"
 
 #include "vine_file.h"
 #include "vine_manager.h"
-#include "vine_manager_data_service.h"
 #include "vine_task.h"
 #include "vine_temp.h"
 
@@ -81,9 +82,12 @@ struct vine_graph_id_queue {
  * input size, depth, or time that orders the others. */
 #define VINE_GRAPH_RESTORE_PRIORITY 1e18
 
-/* Counts of one durability measurement window. Large outputs are those above VINE_DATA_INLINE_BYTES, which the vault
- * receives over connections of their own. Small outputs come inline and are always anchored, because the inline
- * receive costs little and also delivers them with the tasks that read them. */
+/* Time in microseconds after which a failed receive is tried again. */
+#define VINE_GRAPH_VAULT_RETRY_TIME 1000000
+
+/* Counts of one durability measurement window. Large outputs are those above VINE_GRAPH_VAULT_SMALL_FILE, which the
+ * vault receives over connections of their own. Small outputs come over the connections of the Workers and are always
+ * anchored, because that costs little. */
 struct vine_graph_window {
 	timestamp_t start;     // when the window began
 	timestamp_t sampled;   // when the exposure was last integrated
@@ -100,10 +104,21 @@ struct vine_graph_hold {
 	timestamp_t start;	// when the hold started, so the holds expire in list order whatever checkpoint-yield is
 };
 
+/* A task that copies an output that the vault cannot take to a local file, as any task brings its outputs back. */
+struct vine_graph_copy {
+	struct vine_file *source; // a reference to the output
+	struct vine_file *target; // the declared local file
+	char *path;		  // owned path of the target
+};
+
 /* One run of a graph on a Manager. */
 struct vine_graph_executor {
 	struct vine_graph *graph;     // DAG executed by this executor
 	struct vine_manager *manager; // TaskVine runtime
+	struct vine_graph_vault *vault;
+	char *directory;	   // owned path of a directory for the vault and for outputs that it cannot take
+	double vault_disk_limit;   // vault-disk-limit in GB, or 0 for no limit
+	double vault_memory_limit; // vault-memory-limit in GB
 
 	char *library_name;  // library that runs every node, installed by the frontend
 	char *function_name; // library function that runs one node
@@ -118,10 +133,8 @@ struct vine_graph_executor {
 	int profile_capacity;			 // profiles the array holds
 	struct hash_table *profile_ids;		 // "cores:memory:gpus" -> profile id + 1, so equal profiles are one
 	struct priority_queue *checkpoint_queue; // borrowed large idata awaiting admission, longest producer first
-	struct priority_queue *checkpoint_small; // the same for idata that comes inline, which other slots receive
-	struct list *checkpoint_completed;	 // borrowed files whose checkpoint the Manager published
-	struct list *checkpoint_failed;		 // borrowed files whose checkpoint failed, to requeue
-	struct list *checkpoint_unsendable;	 // borrowed files whose source cannot send them, which a retry cannot change
+	struct priority_queue *checkpoint_small; // the same for small idata, which other slots receive
+	struct list *checkpoint_failed;		 // files whose checkpoint or fetch failed, to requeue
 	timestamp_t checkpoint_retry_time;	 // when failed files are requeued, so a lost source is not retried at once
 	struct set *checkpoint_pending;		 // queued or in-flight files; release withdraws them, and the queue drops
 						 // files that are no longer pending when they reach its head
@@ -129,8 +142,10 @@ struct vine_graph_executor {
 
 	struct set *fetch_pending;		    // borrowed pinned outputs requested at the Manager and not in the vault yet
 	struct list *fetch_ready;		    // borrowed pending fetches to try now, queued when one can make progress, maybe twice
-	struct list *fetch_small;		    // the same for files that come inline, which never wait for a receive slot
-	struct itable *vault_paths;		    // vine_file address -> owned path of a fetched output in the vault
+	struct list *fetch_small;		    // the same for small files, which other slots receive
+	struct itable *copies;			    // vine_file address -> owned path of a fetched output that the vault cannot take
+	struct itable *copy_tasks;		    // id of a task that makes such a copy -> its vine_graph_copy
+	uint64_t next_copy;			    // number in the name of the next such copy
 	struct list *fetched;			    // ids of requested files that became readable and were not reported yet
 	struct list *fetch_failed;		    // ids of requested files that their Workers cannot send, not reported yet
 	struct list *unfit;			    // ids of nodes that wait for a Worker larger than every connected one, not reported yet
@@ -142,6 +157,7 @@ struct vine_graph_executor {
 	int release_holds;			    // calls of vine_graph_executor_hold_releases() not resumed yet
 	struct vine_graph_id_queue release_waiting; // ids of nodes that became releasable while releases were held
 	int vault_full_noticed;			    // the user was told once that the vault is full
+	int unsendable_noticed;			    // the user was told once that the vault cannot take an output
 
 	vine_graph_priority_mode_t priority_mode; // order of ready nodes
 	int max_retries;			  // failed attempts allowed per node before it fails
@@ -184,7 +200,7 @@ struct vine_graph_executor {
 
 	char *error;	     // why the run failed as a whole, or NULL
 	int tasks_cancelled; // the tasks of a run that failed as a whole were cancelled
-	int waited_idle; // the last blocking wait of the Manager returned no task, so the next submission wakes it
+	int waited_idle;     // the last blocking wait of the Manager returned no task, so the next submission wakes it
 };
 
 /*************************************************************/
@@ -226,9 +242,9 @@ static uint64_t vine_graph_id_queue_pop(struct vine_graph_id_queue *q)
 /* Lifecycle and settings */
 /*************************************************************/
 
-struct vine_graph_executor *vine_graph_executor_create(struct vine_manager *manager, const char *library_name, const char *function_name)
+struct vine_graph_executor *vine_graph_executor_create(struct vine_manager *manager, const char *library_name, const char *function_name, const char *directory, int low_port, int high_port)
 {
-	if (!manager || !library_name || !function_name) {
+	if (!manager || !library_name || !function_name || !directory) {
 		return NULL;
 	}
 	struct vine_graph_executor *e = calloc(1, sizeof(*e));
@@ -240,6 +256,13 @@ struct vine_graph_executor *vine_graph_executor_create(struct vine_manager *mana
 		free(e);
 		return NULL;
 	}
+	e->vault = vine_graph_vault_create(manager, directory, low_port, high_port);
+	if (!e->vault) {
+		vine_graph_delete(e->graph);
+		free(e);
+		return NULL;
+	}
+	e->directory = xxstrdup(directory);
 	e->manager = manager;
 	e->library_name = xxstrdup(library_name);
 	e->function_name = xxstrdup(function_name);
@@ -251,7 +274,6 @@ struct vine_graph_executor *vine_graph_executor_create(struct vine_manager *mana
 	vine_graph_executor_add_profile(e, &default_profile);
 	e->checkpoint_queue = priority_queue_create(0);
 	e->checkpoint_small = priority_queue_create(0);
-	e->checkpoint_completed = list_create();
 	e->checkpoint_failed = list_create();
 	e->checkpoint_pending = set_create(0);
 	e->yield_us = VINE_GRAPH_CHECKPOINT_YIELD_DEFAULT * 1000000ULL;
@@ -262,14 +284,14 @@ struct vine_graph_executor *vine_graph_executor_create(struct vine_manager *mana
 	e->fetch_pending = set_create(0);
 	e->fetch_ready = list_create();
 	e->fetch_small = list_create();
-	e->vault_paths = itable_create(0);
+	e->copies = itable_create(0);
+	e->copy_tasks = itable_create(0);
 	e->finished = list_create();
 	e->released = list_create();
 	e->kept = list_create();
 	e->fetched = list_create();
 	e->fetch_failed = list_create();
 	e->unfit = list_create();
-	e->checkpoint_unsendable = list_create();
 	e->priority_mode = VINE_GRAPH_PRIORITY_LARGEST_INPUT_FIRST;
 	e->max_retries = 5;
 	e->release_outputs = 1;
@@ -284,6 +306,14 @@ struct vine_graph_executor *vine_graph_executor_create(struct vine_manager *mana
 
 static void vine_graph_executor_undeclare_owned(struct vine_graph_executor *e, struct vine_graph_node *node);
 
+static void vine_graph_copy_delete(struct vine_graph_executor *e, struct vine_graph_copy *copy)
+{
+	vine_undeclare_file(e->manager, copy->target);
+	vine_file_delete(copy->source);
+	free(copy->path);
+	free(copy);
+}
+
 /* Stop only this run's tasks, before undeclaring their files. */
 static void vine_graph_executor_cancel_tasks(struct vine_graph_executor *e)
 {
@@ -292,22 +322,32 @@ static void vine_graph_executor_cancel_tasks(struct vine_graph_executor *e)
 	uint64_t id;
 	ITABLE_ITERATE(e->manager->tasks, id, task)
 	{
-		if (itable_lookup(e->task_id_to_node, id)) {
+		if (itable_lookup(e->task_id_to_node, id) || itable_lookup(e->copy_tasks, id)) {
 			list_push_tail(tasks, (void *)(uintptr_t)id);
 			vine_cancel_by_task_id(e->manager, (int)id);
 		}
 	}
 	/* The Manager puts each cancelled task at the head of its retrieved list, so the newest is collected first. */
 	while ((id = (uint64_t)(uintptr_t)list_pop_tail(tasks))) {
-		vine_wait_for_task_id(e->manager, (int)id, 0);
+		task = vine_wait_for_task_id(e->manager, (int)id, 0);
+		struct vine_graph_copy *copy = itable_remove(e->copy_tasks, id);
+		if (copy) {
+			vine_task_delete(task);
+			vine_graph_copy_delete(e, copy);
+		}
 	}
 	list_delete(tasks);
 }
 
-/* Forget the vault path of an output whose vault entry is going away. */
-static void vine_graph_executor_forget_vault_path(struct vine_graph_executor *e, struct vine_file *file)
+/* Delete the copy of an output at the Manager, which is going to change or is not needed anymore. */
+static void vine_graph_executor_remove_copy(struct vine_graph_executor *e, struct vine_file *file)
 {
-	free(itable_remove(e->vault_paths, (uint64_t)(uintptr_t)file));
+	vine_graph_vault_remove(e->vault, file);
+	char *path = itable_remove(e->copies, (uint64_t)(uintptr_t)file);
+	if (path) {
+		unlink_recursive(path);
+		free(path);
+	}
 }
 
 void vine_graph_executor_delete(struct vine_graph_executor *e)
@@ -316,11 +356,12 @@ void vine_graph_executor_delete(struct vine_graph_executor *e)
 		return;
 	}
 	vine_graph_executor_cancel_tasks(e);
+	/* The vault refers to files, so it goes first. */
+	vine_graph_vault_delete(e->vault);
 	uint64_t file_id;
 	struct vine_file *file;
 	ITABLE_ITERATE(e->graph->files, file_id, file)
 	{
-		vine_graph_executor_forget_vault_path(e, file);
 		/* Declaring a path twice returns the Manager's existing file with one more reference. Whichever id comes
 		 * first undeclares the file, and each other id only drops its reference. */
 		if (vine_manager_lookup_file(e->manager, vine_file_cached_name(file)) == file) {
@@ -365,7 +406,7 @@ void vine_graph_executor_delete(struct vine_graph_executor *e)
 		}
 		priority_queue_delete(queues[i]);
 	}
-	struct list *queued[] = {e->checkpoint_completed, e->checkpoint_failed, e->checkpoint_unsendable, e->fetch_ready, e->fetch_small};
+	struct list *queued[] = {e->checkpoint_failed, e->fetch_ready, e->fetch_small};
 	for (size_t i = 0; i < sizeof(queued) / sizeof(queued[0]); i++) {
 		while ((file = list_pop_head(queued[i]))) {
 			vine_file_delete(file);
@@ -383,7 +424,15 @@ void vine_graph_executor_delete(struct vine_graph_executor *e)
 	set_delete(e->yielded);
 	set_delete(e->sync_waiting);
 	set_delete(e->fetch_pending);
-	itable_delete(e->vault_paths);
+	char *path;
+	ITABLE_ITERATE(e->copies, file_id, path)
+	{
+		unlink_recursive(path);
+		free(path);
+	}
+	itable_delete(e->copies);
+	itable_delete(e->copy_tasks);
+	free(e->directory);
 	list_delete(e->finished);
 	list_delete(e->released);
 	list_delete(e->kept);
@@ -411,66 +460,19 @@ static const char *vine_graph_parse_count(const char *value, int *count)
 	return NULL;
 }
 
-/* Give the Manager's vault its lower tiers from the value of vault-tiers: directories in order, separated by commas,
- * each with an optional ":" and limit in GB, and an optional ":shared" for the one tier that Workers write. The whole value is checked before the first tier is added, and without a
- * manager it is only checked. The executor only passes the tiers on: an output is anchored in whichever tier of the
- * vault holds it. Return NULL, or what to use instead. */
-static const char *vine_graph_executor_set_vault_tiers(struct vine_graph_executor *e, const char *value)
+/* Set one of the limits of the vault in GB. Return NULL, or what to use instead. */
+static const char *vine_graph_executor_set_vault_limit(struct vine_graph_executor *e, double *limit, const char *value)
 {
-	if (!value[0]) {
-		return NULL;
+	char *end;
+	double parsed = strtod(value, &end);
+	if (end == value || *end || !(parsed >= 0 && parsed <= 1e9)) {
+		return "use a number of GB, or 0 for no limit on disk or no results in memory";
 	}
-	if (e->manager && vine_manager_data_service_vault_tiers(e->manager->ds) > 1) {
-		return "the vault has its tiers already, which are set once";
+	*limit = parsed;
+	if (e->vault) {
+		vine_graph_vault_set_limits(e->vault, (int64_t)(e->vault_disk_limit * 1e9), (int64_t)(e->vault_memory_limit * 1e9));
 	}
-	const char *problem = NULL;
-	for (int add = 0; add <= (e->manager ? 1 : 0) && !problem; add++) {
-		char *copy = strdup(value);
-		if (!copy) {
-			return "there is no memory to read the tiers";
-		}
-		char *rest = copy;
-		int shared_seen = 0;
-		int unlimited_seen = 0;
-		while (rest && !problem) {
-			char *item = rest;
-			rest = strchr(item, ',');
-			if (rest) {
-				*rest++ = 0;
-			}
-			double limit = 0;
-			int shared = 0;
-			char *colon = strrchr(item, ':');
-			if (colon && strcmp(colon + 1, "shared") == 0) {
-				shared = 1;
-				*colon = 0;
-				colon = strrchr(item, ':');
-			}
-			if (colon) {
-				char *end;
-				limit = strtod(colon + 1, &end);
-				if (end == colon + 1 || *end || !(limit >= 0 && limit <= 1e9)) {
-					problem = "give the limit of a tier in GB after its directory, as in /local/vault:1000, or 0 for unlimited";
-					break;
-				}
-				*colon = 0;
-			}
-			struct stat info;
-			if (stat(item, &info) != 0 || !S_ISDIR(info.st_mode)) {
-				problem = "use existing directories in order, separated by commas, each with :limit in GB, or an empty value for none";
-			} else if (shared && shared_seen) {
-				problem = "only one tier may be :shared";
-			} else if (!shared && limit <= 0 && unlimited_seen) {
-				problem = "only the last tier that the Manager writes may be unlimited, because no checkpoint would reach a tier below it";
-			} else if (add && !vine_add_vault_tier(e->manager, item, (int64_t)(limit * 1e9), shared)) {
-				problem = "the vault could not make its run directory in a tier's directory";
-			}
-			shared_seen |= shared;
-			unlimited_seen |= !shared && limit <= 0;
-		}
-		free(copy);
-	}
-	return problem;
+	return NULL;
 }
 
 /* Apply a setting. Return NULL, or a static explanation of what the setting accepts. */
@@ -547,8 +549,10 @@ static const char *vine_graph_executor_apply_setting(struct vine_graph_executor 
 		}
 		e->yield_us = (timestamp_t)(seconds * 1e6);
 		return NULL;
-	} else if (strcmp(name, "vault-tiers") == 0) {
-		return vine_graph_executor_set_vault_tiers(e, value);
+	} else if (strcmp(name, "vault-disk-limit") == 0) {
+		return vine_graph_executor_set_vault_limit(e, &e->vault_disk_limit, value);
+	} else if (strcmp(name, "vault-memory-limit") == 0) {
+		return vine_graph_executor_set_vault_limit(e, &e->vault_memory_limit, value);
 	}
 	return "it is not a vine_graph setting";
 }
@@ -585,22 +589,21 @@ uint64_t vine_graph_executor_add_node(struct vine_graph_executor *e)
 	return e ? vine_graph_add_node(e->graph) : 0;
 }
 
-uint64_t vine_graph_executor_declare_file(struct vine_graph_executor *e, const char *source_path, int vault)
+uint64_t vine_graph_executor_declare_file(struct vine_graph_executor *e, const char *source_path)
 {
 	if (!e || !source_path) {
 		return 0;
 	}
-	struct vine_file *file = vault ? vine_manager_data_service_declare_file(e->manager, source_path) : vine_declare_file(e->manager, source_path, VINE_CACHE_LEVEL_WORKFLOW, 0);
+	struct vine_file *file = vine_declare_file(e->manager, source_path, VINE_CACHE_LEVEL_WORKFLOW, 0);
 	if (!file) {
 		return 0;
 	}
 	/* The cache name of a directory records the size of its inode, which says nothing of its tree, while the Manager
-	 * checks a Worker's disk and bounds transfers by the size of each input. The tree is measured once, here, or by
-	 * the vault when it declares the directory. */
+	 * checks a Worker's disk and bounds transfers by the size of each input. The tree is measured once, here. */
 	struct stat info;
 	int64_t size;
 	int64_t entries;
-	if (!vault && stat(source_path, &info) == 0 && S_ISDIR(info.st_mode)) {
+	if (stat(source_path, &info) == 0 && S_ISDIR(info.st_mode)) {
 		if (path_disk_size_info_get(source_path, &size, &entries, NULL) == 0 && size >= 0) {
 			file->size = (size_t)size;
 		}
@@ -633,7 +636,6 @@ int vine_graph_executor_undeclare_file(struct vine_graph_executor *e, uint64_t f
 		return -1;
 	}
 	vine_graph_remove_file(e->graph, file_id);
-	vine_graph_executor_forget_vault_path(e, file);
 	/* As in vine_graph_executor_delete, the first id of a path declared twice undeclares the shared file. */
 	if (vine_manager_lookup_file(e->manager, vine_file_cached_name(file)) == file) {
 		vine_undeclare_file(e->manager, file);
@@ -888,7 +890,8 @@ static uint64_t vine_graph_executor_next_report(struct list *reports)
 	return 0;
 }
 
-static void vine_graph_executor_checkpoint_complete(void *argument, struct vine_file *file, int success);
+static void vine_graph_executor_uncount_local(struct vine_graph_mount *mount);
+static void vine_graph_executor_recount(struct vine_graph_executor *e, struct vine_graph_node *node);
 
 /* Return non-zero when checkpoint-rate-limit lets a checkpoint start now. The limit is a token bucket in bytes: it
  * fills at the limit, holds at most VINE_GRAPH_RATE_BURST_SECONDS of it, and a checkpoint may start while it holds
@@ -909,29 +912,26 @@ static int vine_graph_executor_rate_allows(struct vine_graph_executor *e)
 	return e->rate_tokens > 0;
 }
 
-/* Ask the Manager for a checkpoint of a pending file, as the input of a submitted task when urgent is set, and charge a
- * receive that starts to checkpoint-rate-limit. The Manager also admits a file whose receive is in progress or that
- * the vault holds, which starts nothing: the file counts its receives, so the difference costs no lookup. A fetch for
- * the frontend goes to the Manager directly and is never charged. */
-static vine_manager_checkpoint_result_t vine_graph_executor_start_checkpoint(struct vine_graph_executor *e, struct vine_file *file, int urgent)
+/* Ask the vault for a copy of a pending file, and charge a receive that starts to checkpoint-rate-limit. A fetch for
+ * the frontend is never charged. */
+static vine_graph_vault_answer_t vine_graph_executor_start_checkpoint(struct vine_graph_executor *e, struct vine_file *file)
 {
-	int jobs = file->vault_jobs;
-	vine_manager_checkpoint_result_t result;
-	if (urgent) {
-		result = vine_manager_data_service_checkpoint_input(e->manager, file, vine_graph_executor_checkpoint_complete, e);
-	} else {
-		result = vine_manager_data_service_checkpoint(e->manager, file, vine_graph_executor_checkpoint_complete, e);
-	}
-	if (e->rate_limit > 0 && result == VINE_CHECKPOINT_ADMITTED && file->vault_jobs > jobs) {
+	vine_graph_vault_answer_t answer = vine_graph_vault_request(e->vault, file, 0);
+	if (e->rate_limit > 0 && answer == VINE_GRAPH_VAULT_ADMITTED) {
 		e->rate_tokens -= (double)vine_file_size(file);
 	}
-	return result;
+	return answer;
 }
 
 /* Reset an output that a new task will write. */
 static void vine_graph_executor_reset_output(struct vine_graph_executor *e, struct vine_file *file)
 {
+	struct vine_graph_mount *mount = vine_graph_find_output(e->graph, file);
 	vine_graph_executor_forget_checkpoint(e, file);
+	vine_graph_executor_remove_copy(e, file);
+	vine_graph_executor_uncount_local(mount);
+	vine_graph_executor_recount(e, mount->node);
+	mount->unsendable = 0;
 	vine_temp_reset(e->manager, file);
 }
 
@@ -1020,8 +1020,9 @@ static int vine_graph_executor_submit_attempt(struct vine_graph_executor *e, str
 		if (!vine_graph_executor_writes_output(e, node, mount->file)) {
 			continue;
 		}
-		/* A file has one writer, so a new task can write an output only after a reset. */
-		if (node->task_id) {
+		/* A file has one writer, so a new task can write an output only after a reset. An output may have a copy
+		 * before its first task if only some outputs of the node could be adopted. */
+		if (node->task_id || vine_graph_vault_contains(e->vault, mount->file)) {
 			vine_graph_executor_reset_output(e, mount->file);
 		}
 		mounted = mounted && vine_task_add_output(task, mount->file, mount->task_path, VINE_TRANSFER_ALWAYS);
@@ -1056,16 +1057,6 @@ static int vine_graph_executor_submit_attempt(struct vine_graph_executor *e, str
 	}
 	vine_graph_executor_reader_start(e, node);
 
-	/* The task waits for a small input that comes inline into the vault instead of fetching it from a peer, so the
-	 * checkpoints of its inputs that still wait in the queue start now. The queue entry of such a file stays and finds
-	 * the receive in progress or the file in the vault. An input that checkpoint-rate-limit holds back stays in the
-	 * queue, and the task fetches it from a peer. */
-	for (int i = 0; i < node->inputs.count; i++) {
-		mount = node->inputs.items[i];
-		if (!mount->after && set_lookup(e->checkpoint_pending, mount->file) && vine_graph_executor_rate_allows(e)) {
-			vine_graph_executor_start_checkpoint(e, mount->file, 1);
-		}
-	}
 	return 0;
 }
 
@@ -1154,10 +1145,10 @@ static int vine_graph_executor_node_is_anchored(const struct vine_graph_node *no
 }
 
 /* Return non-zero for an output that the vault receives over a connection of its own, which bounds how many it
- * anchors per second, rather than inline with the messages of its Worker. */
+ * anchors per second, rather than over the connection of its Worker. */
 static int vine_graph_file_is_large(struct vine_file *file)
 {
-	return vine_file_size(file) > VINE_DATA_INLINE_BYTES;
+	return vine_file_size(file) > VINE_GRAPH_VAULT_SMALL_FILE;
 }
 
 /* Bring the executor's count of exposed outputs up to date with the state of a node: its outputs are exposed while it
@@ -1173,12 +1164,11 @@ static void vine_graph_executor_recount(struct vine_graph_executor *e, struct vi
 	node->exposed = exposed;
 }
 
-/* Count an output whose vault entry was just published. A receive publishes only on the Manager thread, right before
- * its callback, and nothing else adds a temporary file to the vault, so the count follows every addition. */
+/* Count an output that the vault holds now. */
 static void vine_graph_executor_count_local(struct vine_graph_executor *e, struct vine_file *file)
 {
 	struct vine_graph_mount *mount = vine_graph_find_output(e->graph, file);
-	if (mount && !mount->local && vine_manager_data_service_vault_contains(e->manager, file)) {
+	if (mount && !mount->local && vine_graph_vault_contains(e->vault, file)) {
 		mount->local = 1;
 		mount->node->local_outputs++;
 		vine_graph_executor_recount(e, mount->node);
@@ -1198,7 +1188,7 @@ static void vine_graph_executor_uncount_local(struct vine_graph_mount *mount)
 }
 
 /* Return the checkpoint queue of a file by its size now: large files wait for a receive slot or a copy slot, and small
- * files for room in the bound of inline receives, so neither kind waits behind the other. */
+ * files for one of their own, so neither kind waits behind the other. */
 static struct priority_queue *vine_graph_executor_checkpoint_queue(struct vine_graph_executor *e, struct vine_file *file)
 {
 	return vine_graph_file_is_large(file) ? e->checkpoint_queue : e->checkpoint_small;
@@ -1245,7 +1235,10 @@ static int vine_graph_executor_on_cut(struct vine_graph_executor *e, struct vine
  * a large output off the current cut, which the node remembers, or checkpoint-outputs is 0. */
 static void vine_graph_executor_queue_checkpoint(struct vine_graph_executor *e, struct vine_graph_node *node, struct vine_file *file)
 {
-	if (!e->checkpoint_outputs || vine_file_type(file) != VINE_TEMP || set_lookup(e->checkpoint_pending, file) || vine_manager_data_service_vault_contains(e->manager, file)) {
+	if (!e->checkpoint_outputs || vine_file_type(file) != VINE_TEMP || set_lookup(e->checkpoint_pending, file) || vine_graph_vault_contains(e->vault, file)) {
+		return;
+	}
+	if (vine_graph_find_output(e->graph, file)->unsendable) {
 		return;
 	}
 	if (vine_graph_file_is_large(file) && !vine_graph_executor_on_cut(e, node)) {
@@ -1274,8 +1267,8 @@ static void vine_graph_executor_queue_off_cut(struct vine_graph_executor *e, str
 }
 
 /* Withdraw a released file from checkpointing. A queued file stays in the queue until it reaches the head, which drops
- * it then, so a withdrawal costs no search. In-flight receives are cancelled by the Manager when the file is pruned,
- * and their results are ignored because the file is no longer pending. */
+ * it then, so a withdrawal costs no search. The vault ends a receive in progress when
+ * the file is removed from it. */
 static void vine_graph_executor_forget_checkpoint(struct vine_graph_executor *e, struct vine_file *file)
 {
 	set_remove(e->held, file);
@@ -1291,7 +1284,7 @@ static void vine_graph_executor_forget_checkpoint(struct vine_graph_executor *e,
  * whose tasks were submitted and have not finished (readers), at most checkpoint-yield seconds, and only once: a file
  * that waited is admitted when it reaches the head of the queue again. A node counts its readers when their tasks are
  * submitted and when they complete, fail, or are removed, so each costs O(parents), and an expired hold costs O(1).
- * Small outputs never wait, because they come inline and their readers wait for them in the vault, and neither does
+ * Small outputs never wait, because they cost the link little, and neither does
  * an output that the frontend fetches, whose receive does not wait for the checkpoint anyway. The release rule is
  * unchanged: an output whose readers become durable while it waits is released without a checkpoint. */
 
@@ -1527,7 +1520,7 @@ static int vine_graph_executor_try_release(struct vine_graph_executor *e, struct
 	for (int i = 0; i < node->outputs.count; i++) {
 		struct vine_graph_mount *mount = node->outputs.items[i];
 		vine_graph_executor_forget_checkpoint(e, mount->file);
-		vine_graph_executor_forget_vault_path(e, mount->file);
+		vine_graph_executor_remove_copy(e, mount->file);
 		vine_graph_executor_uncount_local(mount);
 		vine_prune_file(e->manager, mount->file);
 	}
@@ -1601,35 +1594,6 @@ void vine_graph_executor_resume_releases(struct vine_graph_executor *e)
 	}
 }
 
-/* Record a checkpoint or fetch result from the Manager thread. Queue and graph changes wait for the executor loop, and
- * the recorded file keeps a reference until then. */
-static void vine_graph_executor_checkpoint_complete(void *argument, struct vine_file *file, int success)
-{
-	struct vine_graph_executor *e = argument;
-	file = vine_file_addref(file);
-	if (success < 0) {
-		/* The Worker cannot send the file, such as a directory that holds an entry it cannot read, so neither a
-		 * checkpoint nor a fetch of it is tried again until its producer runs again. */
-		list_push_tail(e->checkpoint_unsendable, file);
-		vine_wake(e->manager);
-		return;
-	}
-	if (success) {
-		/* The published vault entry anchors the output at once, as the Manager's own queries see it. */
-		vine_graph_executor_count_local(e, file);
-		list_push_tail(e->checkpoint_completed, file);
-		/* The Manager's wait returns, so the executor reports a fetched output and fills the freed slot at once. */
-		vine_wake(e->manager);
-		return;
-	}
-	/* Like a transient transfer error, a failed receive is retried after the Manager's transient error interval. A
-	 * source that just disconnected otherwise fails every retry until the Manager notices. */
-	if (list_size(e->checkpoint_failed) == 0) {
-		e->checkpoint_retry_time = timestamp_get() + e->manager->transient_error_interval;
-	}
-	list_push_tail(e->checkpoint_failed, file);
-}
-
 /* Report a requested node output that became readable at the Manager, so the frontend learns its path without asking. */
 static void vine_graph_executor_report_fetched(struct vine_graph_executor *e, struct vine_file *file)
 {
@@ -1640,7 +1604,7 @@ static void vine_graph_executor_report_fetched(struct vine_graph_executor *e, st
 }
 
 /* Queue a pending fetch to be tried in the next round, when its file may have become receivable, in the list of its
- * size: a small file comes inline, which a fetch never waits for, so it must not wait behind large files that find no
+ * size: a small file needs another slot, so it must not wait behind large files that find no
  * receive slot. The entry holds a reference to its file. */
 static void vine_graph_executor_fetch_ready(struct vine_graph_executor *e, struct vine_file *file)
 {
@@ -1649,26 +1613,12 @@ static void vine_graph_executor_fetch_ready(struct vine_graph_executor *e, struc
 	}
 }
 
-/* Tell the user once that the vault is full, so intermediate data stays on Workers longer. With lower tiers the vault
- * is full only for an output that none of them takes. */
+/* Tell the user once that the vault is full, so intermediate data stays on Workers longer. */
 static void vine_graph_executor_note_vault_full(struct vine_graph_executor *e)
 {
 	if (!e->vault_full_noticed) {
 		e->vault_full_noticed = 1;
-		const char *shared = "";
-		int tiers = vine_manager_data_service_vault_tiers(e->manager->ds);
-		int usable = 0;
-		for (int k = 1; k < tiers; k++) {
-			struct vine_manager_data_service_tier_stats stats;
-			vine_manager_data_service_vault_get_tier_stats(e->manager->ds, k, &stats);
-			usable += stats.state > 0;
-		}
-		if (tiers > 1 && !usable) {
-			shared = "; every tier of vault-tiers failed and is no longer used, so they make no room";
-		} else if (tiers > 1) {
-			shared = "; the tiers of vault-tiers take only outputs above 64 KiB, and no tier has room for the output or holds one that could move down to make room";
-		}
-		debug(D_NOTICE | D_VINE, "the vault is full, so outputs wait on Workers until the vault has room or the nodes that read them are released, and Worker disk use grows meanwhile; raise the manager tuning vault-disk-limit to keep it near the live frontier%s", shared);
+		debug(D_NOTICE | D_VINE, "the vault is full, so outputs wait on Workers until the vault has room or the nodes that read them are released, and Worker disk use grows meanwhile; raise the setting vault-disk-limit to keep it near the live frontier");
 	}
 }
 
@@ -1701,8 +1651,8 @@ static int vine_graph_executor_admit_checkpoints(struct vine_graph_executor *e, 
 			room = 0;
 			break;
 		}
-		vine_manager_checkpoint_result_t result = vine_graph_executor_start_checkpoint(e, file, 0);
-		if (result == VINE_CHECKPOINT_FULL) {
+		vine_graph_vault_answer_t result = vine_graph_executor_start_checkpoint(e, file);
+		if (result == VINE_GRAPH_VAULT_FULL) {
 			vine_graph_executor_note_vault_full(e);
 			/* A full vault anchors nothing until outputs are released, which needs their readers to run, so every
 			 * node that waits lets its children start. Each node is collected once, before any child is submitted. */
@@ -1721,14 +1671,14 @@ static int vine_graph_executor_admit_checkpoints(struct vine_graph_executor *e, 
 			break;
 		}
 		priority_queue_pop(queue);
-		if (result == VINE_CHECKPOINT_BUSY || (result == VINE_CHECKPOINT_NO_SOURCE && vine_temp_exists_somewhere(e->manager, file))) {
+		if (result == VINE_GRAPH_VAULT_BUSY || (result == VINE_GRAPH_VAULT_NO_SOURCE && vine_temp_exists_somewhere(e->manager, file))) {
 			/* The skipped entry keeps its reference and returns to a queue below. */
 			skipped[skips] = file;
 			skipped_priority[skips] = priority;
 			skips++;
 			continue;
 		}
-		if (result == VINE_CHECKPOINT_NO_SOURCE) {
+		if (result == VINE_GRAPH_VAULT_NO_SOURCE) {
 			/* It exists nowhere, and is queued again once its node restored it. A reader that needs it starts that,
 			 * but under checkpoint-sync the readers wait for the checkpoint, so it starts here. */
 			set_remove(e->checkpoint_pending, file);
@@ -1747,47 +1697,56 @@ static int vine_graph_executor_admit_checkpoints(struct vine_graph_executor *e, 
 	return room;
 }
 
-/* Settle reported results, then admit queued files from each queue in priority order until the Manager refuses.
- * Failed files return to the queue once their retry time passed. FULL means no vault space and stops admission. Large
- * and small files wait in queues of their own, because they wait for different slots: a small output whose producer
- * ran briefly waited behind every large output that found no receive slot, while the inline receives it needs were
- * free. Results of released files are ignored. */
+/* Settle the requests that the vault ended. A copy serves both a checkpoint and a fetch. */
+static void vine_graph_executor_process_vault(struct vine_graph_executor *e)
+{
+	struct vine_file *file;
+	vine_graph_vault_result_t result;
+	while ((file = vine_graph_vault_next(e->vault, &result))) {
+		struct vine_graph_mount *mount = vine_graph_find_output(e->graph, file);
+		struct vine_graph_node *producer = mount->node;
+		if (result == VINE_GRAPH_VAULT_FAILED) {
+			/* A source that just disconnected would fail again until the Manager notices. */
+			if (list_size(e->checkpoint_failed) == 0) {
+				e->checkpoint_retry_time = timestamp_get() + VINE_GRAPH_VAULT_RETRY_TIME;
+			}
+			list_push_tail(e->checkpoint_failed, vine_file_addref(file));
+			continue;
+		}
+		set_remove(e->held, file);
+		set_remove(e->yielded, file);
+		int checkpoint = set_remove(e->checkpoint_pending, file);
+		if (result == VINE_GRAPH_VAULT_STORED) {
+			vine_graph_executor_count_local(e, file);
+			if (set_remove(e->fetch_pending, file)) {
+				vine_graph_executor_report_fetched(e, file);
+			}
+			if (checkpoint) {
+				/* A copy anchors its node, which may let its ancestors be released. */
+				vine_graph_executor_release_from(e, producer, 0);
+			}
+			if (vine_graph_executor_node_is_anchored(producer)) {
+				vine_graph_executor_sync_release(e, producer, NULL);
+			}
+		} else {
+			mount->unsendable = 1;
+			if (checkpoint && !e->unsendable_noticed) {
+				e->unsendable_noticed = 1;
+				debug(D_NOTICE | D_VINE, "the vault cannot take the output %s of a task, which is a directory, or its Worker cannot reach port %d of the Manager, so such outputs stay on Workers and are computed again if they are lost", mount->task_path, vine_graph_vault_port(e->vault));
+			}
+			vine_graph_executor_fetch_ready(e, file);
+			vine_graph_executor_sync_release(e, producer, "the vault cannot take an output");
+		}
+	}
+}
+
+/* Admit queued files from each queue in priority order until the vault refuses. Failed files return to the queue once
+ * their retry time passed. FULL means no vault space and stops admission. Large and small files wait in queues of
+ * their own, because they wait for different slots: a small output whose producer ran briefly would otherwise wait
+ * behind every large output that finds no receive slot. */
 static void vine_graph_executor_process_checkpoints(struct vine_graph_executor *e)
 {
 	struct vine_file *file;
-	while ((file = list_pop_head(e->checkpoint_completed))) {
-		/* A received file serves both a checkpoint and a fetch of it. */
-		if (set_remove(e->fetch_pending, file)) {
-			vine_graph_executor_report_fetched(e, file);
-		}
-		/* A fetch of a held file publishes it too. */
-		set_remove(e->held, file);
-		set_remove(e->yielded, file);
-		struct vine_graph_node *producer = vine_graph_get_producer(e->graph, file);
-		if (set_remove(e->checkpoint_pending, file)) {
-			/* A published checkpoint anchors its node, which may let its ancestors be released. */
-			vine_graph_executor_release_from(e, producer, 0);
-		}
-		if (producer && vine_graph_executor_node_is_anchored(producer)) {
-			vine_graph_executor_sync_release(e, producer, NULL);
-		}
-		vine_file_delete(file);
-	}
-	while ((file = list_pop_head(e->checkpoint_unsendable))) {
-		struct vine_graph_mount *mount = vine_graph_find_output(e->graph, file);
-		if (set_remove(e->fetch_pending, file) && mount) {
-			list_push_tail(e->fetch_failed, (void *)(uintptr_t)mount->file_id);
-		}
-		set_remove(e->held, file);
-		set_remove(e->yielded, file);
-		if (set_remove(e->checkpoint_pending, file) && mount) {
-			debug(D_NOTICE | D_VINE, "the output %s of a task cannot be sent by its Worker, which cannot read an entry of it, so it stays on Workers without a checkpoint", mount->task_path);
-		}
-		if (mount) {
-			vine_graph_executor_sync_release(e, mount->node, "a Worker cannot send an output");
-		}
-		vine_file_delete(file);
-	}
 	while (timestamp_get() >= e->checkpoint_retry_time && (file = list_pop_head(e->checkpoint_failed))) {
 		vine_graph_executor_fetch_ready(e, file);
 		if (set_lookup(e->checkpoint_pending, file)) {
@@ -1963,8 +1922,7 @@ static void vine_graph_executor_fail_node(struct vine_graph_executor *e, struct 
 	vine_graph_executor_release_from(e, node, 0);
 }
 
-/* Return the first Manager-local input of a node whose source is no longer readable, or that the vault cannot send,
- * or NULL. Edata and user input files are VINE_FILEs that cannot be recomputed. */
+/* Return the first Manager-local input of a node whose source is no longer readable, or NULL. Edata and user input files are VINE_FILEs that cannot be recomputed. */
 static struct vine_file *vine_graph_executor_find_lost_input(struct vine_graph_executor *e, struct vine_graph_node *node)
 {
 	for (int i = 0; i < node->inputs.count; i++) {
@@ -1972,7 +1930,7 @@ static struct vine_file *vine_graph_executor_find_lost_input(struct vine_graph_e
 		if (vine_file_type(mount->file) != VINE_FILE) {
 			continue;
 		}
-		if (access(vine_file_source(mount->file), R_OK) != 0 || vine_manager_data_service_vault_unsendable(e->manager, mount->file)) {
+		if (access(vine_file_source(mount->file), R_OK) != 0) {
 			return mount->file;
 		}
 	}
@@ -2277,9 +2235,49 @@ static void vine_graph_executor_handle_node_task(struct vine_graph_executor *e, 
 	vine_graph_executor_handle_success(e, node, task, node->completed);
 }
 
+/* Submit a task that copies an output that the vault cannot take to a local file. */
+static void vine_graph_executor_start_copy(struct vine_graph_executor *e, struct vine_file *file)
+{
+	struct vine_graph_copy *copy = xxcalloc(1, sizeof(*copy));
+	copy->source = vine_file_addref(file);
+	copy->path = string_format("%s/copy-%" PRIu64, e->directory, e->next_copy++);
+	copy->target = vine_declare_file(e->manager, copy->path, VINE_CACHE_LEVEL_TASK, 0);
+	struct vine_task *task = vine_task_create("cp -aH source target");
+	vine_task_add_input(task, copy->source, "source", VINE_TRANSFER_ALWAYS);
+	vine_task_add_output(task, copy->target, "target", VINE_TRANSFER_ALWAYS);
+	vine_task_set_cores(task, 1);
+	vine_task_set_priority(task, VINE_GRAPH_RESTORE_PRIORITY);
+	itable_insert(e->copy_tasks, (uint64_t)vine_submit(e->manager, task), copy);
+}
+
+/* Take the copy that a task made, if the frontend still waits for it. */
+static void vine_graph_executor_handle_copy(struct vine_graph_executor *e, struct vine_graph_copy *copy, struct vine_task *task)
+{
+	int success = vine_task_get_result(task) == VINE_RESULT_SUCCESS && vine_task_get_exit_code(task) == 0;
+	if (success && set_remove(e->fetch_pending, copy->source)) {
+		itable_insert(e->copies, (uint64_t)(uintptr_t)copy->source, xxstrdup(copy->path));
+		vine_graph_executor_report_fetched(e, copy->source);
+	} else {
+		unlink_recursive(copy->path);
+		if (!vine_temp_exists_somewhere(e->manager, copy->source)) {
+			/* It was lost meanwhile. The next try runs its producer again. */
+			vine_graph_executor_fetch_ready(e, copy->source);
+		} else if (set_remove(e->fetch_pending, copy->source)) {
+			list_push_tail(e->fetch_failed, (void *)(uintptr_t)vine_graph_find_output(e->graph, copy->source)->file_id);
+		}
+	}
+	vine_graph_copy_delete(e, copy);
+	vine_task_delete(task);
+}
+
 /* Handle one task returned by the Manager. */
 static void vine_graph_executor_handle_task(struct vine_graph_executor *e, struct vine_task *task)
 {
+	struct vine_graph_copy *copy = itable_remove(e->copy_tasks, (uint64_t)vine_task_get_id(task));
+	if (copy) {
+		vine_graph_executor_handle_copy(e, copy, task);
+		return;
+	}
 	uint64_t node_id = (uint64_t)(uintptr_t)itable_remove(e->task_id_to_node, (uint64_t)vine_task_get_id(task));
 	struct vine_graph_node *node = vine_graph_get_node(e->graph, node_id);
 	if (!node) {
@@ -2320,7 +2318,7 @@ int vine_graph_executor_adopt_output(struct vine_graph_executor *e, uint64_t fil
 	if (!mount || mount->node->submitted) {
 		return -1;
 	}
-	return vine_manager_data_service_adopt(e->manager, mount->file, path) ? 0 : -1;
+	return vine_graph_vault_adopt(e->vault, mount->file, path) ? 0 : -1;
 }
 
 int vine_graph_executor_complete_node(struct vine_graph_executor *e, uint64_t node_id)
@@ -2331,7 +2329,7 @@ int vine_graph_executor_complete_node(struct vine_graph_executor *e, uint64_t no
 	}
 	for (int i = 0; i < node->outputs.count; i++) {
 		struct vine_graph_mount *mount = node->outputs.items[i];
-		if (!vine_manager_data_service_vault_contains(e->manager, mount->file)) {
+		if (!vine_graph_vault_contains(e->vault, mount->file)) {
 			return -1;
 		}
 	}
@@ -2413,6 +2411,12 @@ int vine_graph_executor_unpin_file(struct vine_graph_executor *e, uint64_t file_
 	return 0;
 }
 
+/* Return non-zero when the program can read an output at the Manager. */
+static int vine_graph_executor_has_copy(struct vine_graph_executor *e, struct vine_file *file)
+{
+	return vine_graph_vault_contains(e->vault, file) || itable_lookup(e->copies, (uint64_t)(uintptr_t)file);
+}
+
 int vine_graph_executor_fetch_file(struct vine_graph_executor *e, uint64_t file_id)
 {
 	struct vine_graph_mount *mount = e ? vine_graph_get_output(e->graph, file_id) : NULL;
@@ -2424,7 +2428,7 @@ int vine_graph_executor_fetch_file(struct vine_graph_executor *e, uint64_t file_
 	if (producer->failed) {
 		return 0;
 	}
-	if (vine_manager_data_service_vault_contains(e->manager, mount->file)) {
+	if (vine_graph_executor_has_copy(e, mount->file)) {
 		vine_graph_executor_report_fetched(e, mount->file);
 	} else {
 		set_insert(e->fetch_pending, mount->file);
@@ -2447,7 +2451,7 @@ static vine_graph_fetch_result_t vine_graph_executor_fetch_one(struct vine_graph
 	if (!set_lookup(e->fetch_pending, file)) {
 		return VINE_GRAPH_FETCH_DONE;
 	}
-	if (vine_manager_data_service_vault_contains(e->manager, file)) {
+	if (vine_graph_executor_has_copy(e, file)) {
 		set_remove(e->fetch_pending, file);
 		vine_graph_executor_report_fetched(e, file);
 		return VINE_GRAPH_FETCH_DONE;
@@ -2456,11 +2460,15 @@ static vine_graph_fetch_result_t vine_graph_executor_fetch_one(struct vine_graph
 	if (!producer->completed || producer->restoring) {
 		return VINE_GRAPH_FETCH_DONE;
 	}
-	vine_manager_checkpoint_result_t result = vine_manager_data_service_fetch(e->manager, file, vine_graph_executor_checkpoint_complete, e);
-	if (result == VINE_CHECKPOINT_BUSY) {
+	if (vine_graph_find_output(e->graph, file)->unsendable && vine_temp_exists_somewhere(e->manager, file)) {
+		vine_graph_executor_start_copy(e, file);
+		return VINE_GRAPH_FETCH_DONE;
+	}
+	vine_graph_vault_answer_t result = vine_graph_vault_request(e->vault, file, 1);
+	if (result == VINE_GRAPH_VAULT_BUSY) {
 		return VINE_GRAPH_FETCH_BUSY;
 	}
-	if (result != VINE_CHECKPOINT_NO_SOURCE) {
+	if (result != VINE_GRAPH_VAULT_NO_SOURCE) {
 		return VINE_GRAPH_FETCH_DONE;
 	}
 	if (vine_temp_exists_somewhere(e->manager, file)) {
@@ -2517,8 +2525,18 @@ int vine_graph_executor_get_local_data(struct vine_graph_executor *e, uint64_t f
 	if (!file || !vine_graph_get_producer(e->graph, file)) {
 		return 0;
 	}
-	*data = vine_manager_data_service_vault_data(e->manager, file, length, NULL);
+	if (!vine_graph_vault_contains(e->vault, file) || vine_graph_vault_path(e->vault, file)) {
+		return 0;
+	}
+	*data = vine_file_contents(file);
+	*length = (int64_t)vine_file_size(file);
 	return *data != NULL;
+}
+
+int vine_graph_executor_is_executable(struct vine_graph_executor *e, uint64_t file_id)
+{
+	struct vine_file *file = e ? vine_graph_get_file(e->graph, file_id) : NULL;
+	return file && (file->mode & 0100) != 0;
 }
 
 const char *vine_graph_executor_get_local_path(struct vine_graph_executor *e, uint64_t file_id)
@@ -2530,12 +2548,8 @@ const char *vine_graph_executor_get_local_path(struct vine_graph_executor *e, ui
 	if (!vine_graph_get_producer(e->graph, file)) {
 		return vine_file_source(file);
 	}
-	uint64_t key = (uint64_t)(uintptr_t)file;
-	char *path = itable_lookup(e->vault_paths, key);
-	if (!path && (path = vine_manager_data_service_vault_path(e->manager, file))) {
-		itable_insert(e->vault_paths, key, path);
-	}
-	return path;
+	const char *path = itable_lookup(e->copies, (uint64_t)(uintptr_t)file);
+	return path ? path : vine_graph_vault_path(e->vault, file);
 }
 
 /*************************************************************/
@@ -2585,7 +2599,7 @@ static void vine_graph_executor_remove_node(struct vine_graph_executor *e, struc
 		mount = node->outputs.items[i];
 		vine_graph_executor_forget_checkpoint(e, mount->file);
 		set_remove(e->fetch_pending, mount->file);
-		vine_graph_executor_forget_vault_path(e, mount->file);
+		vine_graph_executor_remove_copy(e, mount->file);
 		vine_graph_executor_uncount_local(mount);
 		vine_graph_remove_file(e->graph, mount->file_id);
 		/* An output is a temporary file that vine_graph_executor_add_output() declared under a random cache name, so
@@ -2742,6 +2756,7 @@ vine_graph_status_t vine_graph_executor_wait(struct vine_graph_executor *e, int 
 			break;
 		}
 		/* Fetches come first, so a receive slot freed during the last wait goes to an output the caller waits for. */
+		vine_graph_executor_process_vault(e);
 		vine_graph_executor_process_fetches(e);
 		vine_graph_executor_process_checkpoints(e);
 		vine_graph_executor_remove_dropped(e, VINE_GRAPH_REMOVALS_PER_STEP);
@@ -2921,36 +2936,10 @@ struct vine_graph_capacity vine_graph_executor_get_capacity(struct vine_graph_ex
 	return capacity;
 }
 
-int vine_graph_executor_get_vault_tiers(const struct vine_graph_executor *e)
+struct vine_graph_vault_stats vine_graph_executor_get_vault(struct vine_graph_executor *e)
 {
-	return e && e->manager ? vine_manager_data_service_vault_tiers(e->manager->ds) : 0;
-}
-
-struct vine_graph_vault_tier vine_graph_executor_get_vault_tier(const struct vine_graph_executor *e, int tier)
-{
-	struct vine_graph_vault_tier vault = {0};
-	struct vine_manager_data_service_tier_stats stats;
-	if (!e || !e->manager || !vine_manager_data_service_vault_get_tier_stats(e->manager->ds, tier, &stats)) {
-		return vault;
-	}
-	vault.limit = stats.limit;
-	vault.bytes = stats.bytes;
-	vault.entries = stats.entries;
-	vault.reserved = stats.reserved;
-	vault.memory_bytes = stats.memory_bytes;
-	vault.memory_entries = stats.memory_entries;
-	vault.state = stats.state;
-	vault.evicting = stats.evicting;
-	vault.displaced_entries = stats.displaced_entries;
-	vault.displaced_bytes = stats.displaced_bytes;
-	vault.displacements_failed = stats.displacements_failed;
-	vault.removal_entries = stats.removal_entries;
-	vault.removal_bytes = stats.removal_bytes;
-	vault.shared = stats.shared;
-	vault.stored_bytes = stats.stored_bytes;
-	vault.store_seconds = stats.store_seconds;
-	vault.store_rate = stats.store_rate;
-	return vault;
+	struct vine_graph_vault_stats none = {0};
+	return e ? vine_graph_vault_get_stats(e->vault) : none;
 }
 
 struct vine_graph_durability vine_graph_executor_get_durability(const struct vine_graph_executor *e)

@@ -75,6 +75,13 @@ struct vine_worker_info;
 struct vine_task;
 struct vine_file;
 
+/* Files up to this size travel on the connection between manager and worker, where a connection of their own costs more
+ * than the data. It is also the limit of what one worker sends in reply to vine_fetch_file_async() at a time. */
+#define VINE_SMALL_FILE_SIZE 65536
+
+/* Counted for the header of each such reply. */
+#define VINE_FETCH_HEADER_SIZE 256
+
 struct vine_manager {
 
 	/* Connection and communication settings */
@@ -88,13 +95,13 @@ struct vine_manager {
 	char *uuid;          /* Unique identifier of manager when reported to catalog. */
 	struct hash_table *properties;   /* Set of additional properties to report to catalog server. */
 
-	struct vine_manager_data_service *ds; /* Own the data listener and bidirectional transfer executors. */
 	struct link *manager_link;       /* Listening TCP connection for accepting new workers. */
 	struct link_info *poll_table;    /* Table for polling on all connected workers. */
 	int poll_table_size;             /* Number of entries in poll_table. */
-	struct link *wake_link;          /* Read end of the pipe that vine_wake() writes to from other threads. */
+	struct link *wake_link;          /* Read end of the pipe that vine_wake() writes to. */
 	int wake_fd;                     /* Write end of that pipe. */
-	int woken;                       /* A wake arrived during the current vine_wait(), which then returns. */
+	int woken;                       /* True if the current or the next vine_wait() should return. */
+	int fetch_ended;                 /* True if vine_wait() should return because a fetch ended. */
 
 	/* Security configuration */
 
@@ -124,8 +131,6 @@ struct vine_manager {
 	struct hash_table *factory_table;    /* Maps factory_name -> vine_factory_info */
 	struct hash_table *workers_with_watched_file_updates;  /* Maps link -> vine_worker_info */
 	struct hash_table *current_transfer_table; 	/* Maps uuid -> struct transfer_pair */
-	struct hash_table *transfer_hosts;	/* Maps a worker's hostname -> struct vine_transfer_host, the outgoing transfers of its workers. */
-	double transfer_rate_peak;	/* The highest send rate that any of transfer_hosts reached, in bytes per second. */
 	struct itable     *task_group_table; 	/* Maps group id -> list vine_task */
 	struct hash_table *workers_idle_disconnecting;  /* set of workers that were granted a request to idle disconnect, and are in the process of disconnecting. */
 
@@ -185,7 +190,6 @@ struct vine_manager {
 	int peer_transfers_enabled;
 	int file_source_max_transfers;
 	int worker_source_max_transfers;
-	int worker_source_max_checkpoints; /* Checkpoints that one worker sends to the data service at once. */
 
 	int recovery_tasks_enabled;        /* If true, lost temp files are created again by recovery tasks. Otherwise, tasks that need them are returned. */
 

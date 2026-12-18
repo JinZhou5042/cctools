@@ -14,14 +14,13 @@ See the file COPYING for details.
 #include "hash_table.h"
 #include "link.h"
 #include "itable.h"
+#include "list.h"
 
 typedef enum {
 	VINE_WORKER_TYPE_UNKNOWN = 1,    // connection has not yet identified itself
 	VINE_WORKER_TYPE_WORKER  = 2,    // connection is known to be a worker
 	VINE_WORKER_TYPE_STATUS  = 4,    // connection is known to be a status client
 } vine_worker_type_t;
-
-struct vine_transfer_host;
 
 struct vine_worker_info {
 	/* Type of connection: unknown, worker, status client. */
@@ -49,7 +48,6 @@ struct vine_worker_info {
 	int  transfer_port;
 	int  transfer_port_active;
 	char *transfer_url;       /* worker(ip)?://transfer_addr:transfer_port */
-	int  transfer_connect_back; /* The Manager cannot reach the transfer port, so the Worker connects back to send files. */
 
 	/* Worker condition that may affect task start or cancellation. */
 	int  draining;                          // if 1, worker does not accept anymore tasks. It is shutdown if no task running.
@@ -69,6 +67,10 @@ struct vine_worker_info {
 	struct hash_table   *current_replicas;
 	struct itable       *current_tasks;
 	struct itable		*current_libraries;
+
+	/* Fetches that this worker has not answered yet, in order. */
+	struct list *fetches;
+	int64_t fetches_size;                   // Total size of the replies to them.
 
 	/* Dynamic information summed by count_worker_resources. */
 	int	    tasks_committed;         /* # tasks at worker in any state. */
@@ -105,16 +107,6 @@ struct vine_worker_info {
 
 	int incoming_xfer_counter;
 	int outgoing_xfer_counter;
-	/* Checkpoints of the data service that this worker sends over connections. They are counted apart from
-	 * outgoing_xfer_counter and limited by worker-source-max-checkpoints, so a worker that anchors its outputs still
-	 * serves the tasks that read them. */
-	int outgoing_checkpoints;
-	/* Stores into the Manager's shared vault tier that this worker is writing, at most VINE_DATA_SHARED_STORES_PER_WORKER. */
-	int shared_stores;
-
-	/* The outgoing transfers of every worker on this worker's host, named by its hostname, or null before the worker
-	 * reported it (see vine_current_transfers.h). */
-	struct vine_transfer_host *transfer_host_load;
 };
 
 struct vine_worker_info * vine_worker_create( struct link * lnk );

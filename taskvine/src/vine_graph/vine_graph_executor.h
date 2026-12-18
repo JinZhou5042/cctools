@@ -42,6 +42,7 @@
 #include <stdint.h>
 
 #include "taskvine.h"
+#include "vine_graph_vault.h"
 
 /* State of a run, returned by vine_graph_executor_wait. */
 typedef enum {
@@ -116,7 +117,7 @@ struct vine_graph_profile {
 
 /* How far durability lags behind completions. An output is anchored when it has a copy in the vault, at the Manager.
  * Until then, or until its readers no longer need it and it is released, its loss makes its producer run again. Rates and the lag are measured over the last complete window of a few seconds. Large outputs are
- * those the vault receives over connections of their own, above an inline transfer (64 KiB). */
+ * those the vault receives over connections of their own, above 64 KiB. */
 struct vine_graph_durability {
 	int64_t exposed;       /* outputs of completed nodes that are neither anchored nor released */
 	int64_t pending;       /* outputs queued for the vault or being received */
@@ -127,31 +128,10 @@ struct vine_graph_durability {
 	int64_t cut;	       /* generations per anchored band of large outputs, or 0 while every output is anchored */
 };
 
-/* What one tier of the Manager's vault holds. Tier 0 is memory and the vault's own directory, which vault-disk-limit
- * bounds together, and the tiers of vault-tiers follow in order. An output is anchored in whichever tier holds it, and
- * the executor never asks which (see vine_manager_data_service_vault_get_tier_stats()). */
-struct vine_graph_vault_tier {
-	int64_t limit;	      /* the most bytes plus reserved bytes of the tier, or 0 for none */
-	int64_t bytes;	      /* checkpoints in the tier */
-	int64_t entries;      /* its entries, in tier 0 including links to files the frontend declared or adopted */
-	int64_t reserved;     /* bytes reserved by receives and moves in progress into the tier */
-	int64_t memory_bytes; /* tier 0 only: the part of bytes held in memory */
-	int64_t memory_entries;
-	int state;		   /* 1 while the tier takes checkpoints, -1 once its directory failed too often */
-	int64_t evicting;	   /* bytes being moved from the tier to a lower one */
-	int64_t displaced_entries; /* entries moved from the tier to a lower one so far to make room */
-	int64_t displaced_bytes;
-	int64_t displacements_failed; /* such moves that failed so far */
-	int64_t removal_entries;      /* removed files of the tier not deleted yet */
-	int64_t removal_bytes;
-	int shared;	      /* 1 for the shared tier, which Workers write themselves */
-	int64_t stored_bytes; /* shared tier: bytes that Workers stored so far */
-	double store_seconds; /* shared tier: seconds of those stores, summed */
-	double store_rate;    /* shared tier: stored_bytes / store_seconds in bytes per second, or 0 */
-};
-
-/* Create an executor whose nodes call function_name in the library library_name. Return NULL on failure. */
-struct vine_graph_executor *vine_graph_executor_create(struct vine_manager *manager, const char *library_name, const char *function_name);
+/* Create an executor whose nodes call function_name in the library library_name. It keeps copies of outputs in directory,
+ * an existing one of its own, and listens for them on a port of the range, or of the default range if both ends are zero.
+ * Return NULL on failure. */
+struct vine_graph_executor *vine_graph_executor_create(struct vine_manager *manager, const char *library_name, const char *function_name, const char *directory, int low_port, int high_port);
 
 /* Cancel the run's tasks and undeclare every file it declared. Local files the frontend provided are left in place.
  * Deleting an executor whose run has not finished cancels the run. */
@@ -195,14 +175,10 @@ void vine_graph_executor_delete(struct vine_graph_executor *e);
  * checkpoint-yield       Seconds a large output's checkpoint waits, once, while the node has children whose tasks run
  *                        and read it from the Worker that also sends the checkpoint (default 10, 0 disables it). An
  *                        output the frontend fetches never waits.
- * vault-tiers            Tiers of storage below the Manager's vault, for the checkpoints that the tiers above leave no
- *                        room for (see vine_add_vault_tier()): existing directories in order, separated by commas,
- *                        each followed by ":" and its limit in GB, as in "/local/vault:1000,/shared/vault". Only the
- *                        last may have no limit, or 0, for unlimited. Empty (default) adds none. It is set once,
- *                        before the first node is submitted. Only the Manager reads and writes the directories,
- *                        except one tier marked ":shared" after its limit, as in "/shared/vault:500:shared": a
- *                        directory every Worker reaches, which Workers write directly. Outputs of at least 1 MiB go
- *                        only there, and smaller ones when the other tiers are full. */
+ * vault-disk-limit       GB of copies that the vault keeps, in memory and on disk, or 0 (default) for no limit. A full
+ *                        vault takes no more checkpoints, but still every output that the frontend fetches.
+ * vault-memory-limit     The part of that limit in GB for outputs of at most 64 KiB in memory. Further ones go to disk,
+ *                        as all do with 0 (default). */
 int vine_graph_executor_tune(struct vine_graph_executor *e, const char *name, const char *value);
 
 /* Return NULL if vine_graph_executor_tune would accept a setting, or a static string that explains what the setting
@@ -213,11 +189,10 @@ const char *vine_graph_executor_check_setting(const char *name, const char *valu
 /* Add a node and return its id. */
 uint64_t vine_graph_executor_add_node(struct vine_graph_executor *e);
 
-/* Declare a file the frontend provides at source_path and return its id. With vault set, Workers fetch it from the
- * Manager's data service, which suits many small files staged for the run. The file must stay readable until the
- * run ends. Its loss fails the nodes that read it, because it cannot be recomputed. A directory without vault is
- * measured once, so its size is that of its tree. */
-uint64_t vine_graph_executor_declare_file(struct vine_graph_executor *e, const char *source_path, int vault);
+/* Declare a file the frontend provides at source_path and return its id. The Manager sends it to Workers itself. The
+ * file must stay readable until the run ends. Its loss fails the nodes that read it, because it cannot be recomputed.
+ * A directory is measured once, so its size is that of its tree. */
+uint64_t vine_graph_executor_declare_file(struct vine_graph_executor *e, const char *source_path);
 
 /* Declare a remote input that Workers fetch from its origin, a URL of http, https, ftp, or file, or a root:// URL of
  * XRootD, which uses the X509 proxy that TaskVine finds (X509_USER_PROXY), and return its id. Workers keep it while the
@@ -225,7 +200,7 @@ uint64_t vine_graph_executor_declare_file(struct vine_graph_executor *e, const c
  * task as INPUT_MISSING. */
 uint64_t vine_graph_executor_declare_url(struct vine_graph_executor *e, const char *url);
 
-/* Undeclare a file the frontend provided, removing its vault entry and its copies on Workers. The frontend calls this
+/* Undeclare a file the frontend provided, removing its copies on Workers. The frontend calls this
  * only when no node that may still run reads the file under any id: every reader failed, or was released and will not
  * be asked for again. Return zero, or -1 for an unknown file or a node output. */
 int vine_graph_executor_undeclare_file(struct vine_graph_executor *e, uint64_t file_id);
@@ -346,15 +321,18 @@ uint64_t vine_graph_executor_next_fetch_failed(struct vine_graph_executor *e);
  * larger Worker. Without Workers, nodes wait unreported. */
 uint64_t vine_graph_executor_next_unfit(struct vine_graph_executor *e);
 
-/* Set data and length to the bytes of a fetched node output that the Manager holds in memory, a small result that came
- * inline, and return one. Return zero, and set data to NULL, when the Manager holds no copy of the file in memory, which
+/* Set data and length to the bytes of a fetched node output that the Manager holds in memory, a small result,
+ * and return one. Return zero, and set data to NULL, when the Manager holds no copy of the file in memory, which
  * vine_graph_executor_get_local_path() then provides. The bytes stay valid until the next call into the executor, so
  * the caller copies them at once. Reading them never writes the file. */
 int vine_graph_executor_get_local_data(struct vine_graph_executor *e, uint64_t file_id, const char **data, int64_t *length);
 
+/* Return non-zero if the owner may execute a fetched node output that the Manager holds in memory. */
+int vine_graph_executor_is_executable(struct vine_graph_executor *e, uint64_t file_id);
+
 /* Return a readable local path of a file, or NULL while none is available. A provided file is at its source path. A
- * node output is available once fetched, and its path stays valid while the output stays pinned. A fetched output that
- * the Manager holds in memory is written to its vault path first. */
+ * node output is available once fetched, and its path stays valid while the output stays pinned. An output in
+ * memory has no path (see vine_graph_executor_get_local_data()). */
 const char *vine_graph_executor_get_local_path(struct vine_graph_executor *e, uint64_t file_id);
 
 /* Advance the run and return its state. The wait ends once a node finished or a requested fetch became available, or
@@ -412,10 +390,8 @@ uint64_t vine_graph_executor_get_makespan_us(const struct vine_graph_executor *e
 uint64_t vine_graph_executor_get_completed_recovery_tasks(const struct vine_graph_executor *e);
 /* Return the workers connected now and their cores, at O(workers), or zeros for a NULL executor. */
 struct vine_graph_capacity vine_graph_executor_get_capacity(struct vine_graph_executor *e);
-/* Return the number of tiers of the vault, at least one, or zero for a NULL executor. */
-int vine_graph_executor_get_vault_tiers(const struct vine_graph_executor *e);
-/* Return what a tier of the vault holds, at O(tiers), or zeros for a NULL executor or a tier that does not exist. */
-struct vine_graph_vault_tier vine_graph_executor_get_vault_tier(const struct vine_graph_executor *e, int tier);
+/* Return what the vault holds, or zeros for a NULL executor. */
+struct vine_graph_vault_stats vine_graph_executor_get_vault(struct vine_graph_executor *e);
 /* Return how far durability lags behind completions, at O(1), or zeros for a NULL executor. */
 struct vine_graph_durability vine_graph_executor_get_durability(const struct vine_graph_executor *e);
 

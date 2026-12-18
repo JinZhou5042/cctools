@@ -29,6 +29,7 @@ struct vine_graph_mount {
 	struct vine_graph_node *node; // borrowed node that mounts the file
 	int pins;		      // on an output, frontend references that keep it from being released
 	unsigned local : 1;	      // on an output, a vault copy exists and is counted in the node's local_outputs
+	unsigned unsendable : 1;      // on an output, the vault cannot take it, as it takes no directory
 	unsigned after : 1;	      // on an input, it only orders the node after its producer: never sent to the task
 	char task_path[];	      // path inside the task sandbox
 };
@@ -55,24 +56,24 @@ struct vine_graph_node {
 	struct vine_graph_array parents;  // borrowed producers of input files, set by vine_graph_link_node
 	struct vine_graph_array children; // borrowed submitted consumers of output files, which grow as the graph grows
 
-	unsigned submitted : 1;	     // set once the node is linked, after which its mounts are fixed
-	unsigned completed : 1;	     // set once the node's own task succeeds
-	unsigned released : 1;	     // temporary outputs pruned; cleared when a restore writes them again
-	unsigned restoring : 1;	     // a new task of this completed node is recomputing its outputs
-	unsigned asked : 1;	     // restoring, because the frontend asked for it after its release
-	unsigned failed : 1;	     // the node cannot complete, or its outputs cannot be restored
-	unsigned let_go : 1;	     // the frontend no longer needs the node, which is removed once every child was removed
-	unsigned kept : 1;	     // ran again after its release, and kept until the frontend lets it go (never released meanwhile)
-	unsigned removed : 1;	     // removed from the graph, so only the entries counted in refs still hold the structure
-	unsigned reading : 1;	     // submitted and not finished, so counted in each parent's readers
-	unsigned unfit : 1;	     // waited for more than the largest Worker had at the last check
-	unsigned noticed : 1;	     // reported once by vine_graph_executor_next_unfit()
-	unsigned standalone : 1;     // runs its function as a standard task (vine_graph_executor_set_standalone())
-	unsigned open : 1;	     // submitted but never dispatched until sealed, and its inputs may still grow
-	unsigned off_cut : 1;	     // a large output was not queued for the vault when the node last completed, being off the cut
-	unsigned sync_wait : 1;	     // completed under checkpoint-sync and not anchored yet, so its children still count it as a
-				     // parent that has not completed (remaining_parents) and none of them starts
-	unsigned release_waits : 1;  // releasable while releases were held, and queued to be judged again when they resume
+	unsigned submitted : 1;	 // set once the node is linked, after which its mounts are fixed
+	unsigned completed : 1;	 // set once the node's own task succeeds
+	unsigned released : 1;	 // temporary outputs pruned; cleared when a restore writes them again
+	unsigned restoring : 1;	 // a new task of this completed node is recomputing its outputs
+	unsigned asked : 1;	 // restoring, because the frontend asked for it after its release
+	unsigned failed : 1;	 // the node cannot complete, or its outputs cannot be restored
+	unsigned let_go : 1;	 // the frontend no longer needs the node, which is removed once every child was removed
+	unsigned kept : 1;	 // ran again after its release, and kept until the frontend lets it go (never released meanwhile)
+	unsigned removed : 1;	 // removed from the graph, so only the entries counted in refs still hold the structure
+	unsigned reading : 1;	 // submitted and not finished, so counted in each parent's readers
+	unsigned unfit : 1;	 // waited for more than the largest Worker had at the last check
+	unsigned noticed : 1;	 // reported once by vine_graph_executor_next_unfit()
+	unsigned standalone : 1; // runs its function as a standard task (vine_graph_executor_set_standalone())
+	unsigned open : 1;	 // submitted but never dispatched until sealed, and its inputs may still grow
+	unsigned off_cut : 1;	 // a large output was not queued for the vault when the node last completed, being off the cut
+	unsigned sync_wait : 1;	 // completed under checkpoint-sync and not anchored yet, so its children still count it as a
+				// parent that has not completed (remaining_parents) and none of them starts
+	unsigned release_waits : 1; // releasable while releases were held, and queued to be judged again when they resume
 
 	int remaining_parents;	    // parents not completed yet
 	int depth;		    // longest path from a source, computed by vine_graph_link_node

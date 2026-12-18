@@ -5,7 +5,6 @@ See the file COPYING for details.
 */
 
 #include "vine_manager.h"
-#include "vine_manager_data_service.h"
 #include "vine_blocklist.h"
 #include "vine_counters.h"
 #include "vine_current_transfers.h"
@@ -111,6 +110,9 @@ See the file COPYING for details.
 
 /* Default value for number of times in a row a url or mini task can fail at its origin before tasks that need it return as input missing. */
 #define VINE_DEFAULT_MAX_ORIGIN_FAILURES 3
+
+/* Number of failures in a row after which a url given to vine_temp_set_source() is forgotten. */
+#define VINE_MAX_REMOTE_SOURCE_FAILURES 3
 
 /* Default value for maximum size of standard output from task.  (If larger, send to a separate file.) */
 #define MAX_TASK_STDOUT_STORAGE (1 * GIGABYTE)
@@ -275,13 +277,6 @@ static char *link_to_hash_key(struct link *link)
 	return string_format("0x%p", link);
 }
 
-/* Tell a worker the manager's data port. */
-
-static int send_manager_transfer_port(struct vine_manager *q, struct vine_worker_info *w)
-{
-	return vine_manager_send(q, w, "manager_transfer_port %d\n", vine_manager_data_service_port(q->ds));
-}
-
 /*
 This function sends a message to the worker and records the time the message is
 successfully sent. This timestamp is used to determine when to send keepalive checks.
@@ -399,10 +394,6 @@ static vine_msg_code_t handle_info(struct vine_manager *q, struct vine_worker_in
 		handle_library_update(q, w, value);
 	} else if (string_prefix_is(field, "transfer_port_bind_failed")) {
 		notice(D_VINE, "Worker %s (%s) could not bind transfer port; peer transfers disabled.", w->hostname, w->addrport);
-	} else if (string_prefix_is(field, "connect-back")) {
-		/* The Manager cannot reach this Worker's transfer port, so the Worker opens the connections that bring its
-		 * files to the data port. */
-		w->transfer_connect_back = atoi(value) != 0;
 	}
 
 	// Note we always mark info messages as processed, as they are optional.
@@ -498,6 +489,7 @@ static vine_msg_code_t handle_cache_update(struct vine_manager *q, struct vine_w
 			/* We now know the size of the file. */
 			f->size = size;
 			f->origin_failures = 0;
+			f->remote_source_failures = 0;
 
 			/* If the replica's type was a URL, it means the manager expected the destination worker to download it
 			 * from elsewhere. Now that it's physically present, we can resolve its type back to the original. */
@@ -554,6 +546,27 @@ static int failed_at_origin(struct vine_manager *q, struct vine_worker_info *w, 
 }
 
 /*
+A worker finished sending a temp file to a url, as requested by vine_temp_send().
+*/
+
+static vine_msg_code_t handle_sent(struct vine_manager *q, struct vine_worker_info *w, const char *line)
+{
+	char transfer_id[VINE_LINE_MAX];
+	int status;
+
+	if (sscanf(line, "sent %s %d", transfer_id, &status) != 2) {
+		return VINE_MSG_FAILURE;
+	}
+
+	if (status) {
+		debug(D_VINE, "%s (%s) could not send a file to a url: curl exit status %d", w->hostname, w->addrport, status);
+	}
+	vine_current_transfers_remove(q, transfer_id);
+
+	return VINE_MSG_PROCESSED;
+}
+
+/*
 A cache-invalid message coming from the worker means that a requested
 remote transfer or command did not succeed, and the intended file is
 not in the cache.  It is accompanied by a (presumably short) string
@@ -606,6 +619,10 @@ static vine_msg_code_t handle_cache_invalid(struct vine_manager *q, struct vine_
 
 		/* If the third argument was given, also remove the transfer record */
 		if (n >= 3) {
+			if (f && vine_current_transfers_is_from(q, transfer_id, f->remote_source) && ++f->remote_source_failures >= VINE_MAX_REMOTE_SOURCE_FAILURES) {
+				notice(D_VINE, "temp file %s could not be read from %s", cachename, f->remote_source);
+				vine_temp_set_source(q, f, NULL);
+			}
 			vine_current_transfers_set_failure(q, transfer_id, cachename);
 			vine_current_transfers_remove(q, transfer_id);
 		} else {
@@ -835,6 +852,11 @@ static vine_msg_code_t vine_manager_recv_no_retry(struct vine_manager *q, struct
 	time_t stoptime;
 	stoptime = time(0) + q->long_timeout;
 
+	/* The rest of a fetched file comes before the next message. */
+	if (vine_manager_is_receiving_fetch(w) && vine_manager_receive_fetch(q, w, stoptime) == VINE_MSG_FAILURE) {
+		return VINE_MSG_FAILURE;
+	}
+
 	int result = link_readline(w->link, line, length, stoptime);
 
 	if (result <= 0) {
@@ -844,16 +866,6 @@ static vine_msg_code_t vine_manager_recv_no_retry(struct vine_manager *q, struct
 	w->last_msg_recv_time = timestamp_get();
 
 	debug(D_VINE, "rx from %s (%s): %s", w->hostname, w->addrport, line);
-
-	/* The data of an inline reply follows its header, also from a worker that is being removed. */
-	if (string_prefix_is(line, "inline-")) {
-		return vine_manager_data_service_inline_reply(q, w, line) ? VINE_MSG_PROCESSED : VINE_MSG_FAILURE;
-	}
-
-	/* The answer to a store into the shared vault tier ends it also for a worker that is being removed. */
-	if (string_prefix_is(line, "vault-stored ")) {
-		return vine_manager_data_service_store_reply(q, w, line) ? VINE_MSG_PROCESSED : VINE_MSG_FAILURE;
-	}
 
 	if (!w || w->pending_removal) {
 		// message from zombie beyond the grave muahaha, marked it as processed and do nothing else.
@@ -891,6 +903,8 @@ static vine_msg_code_t vine_manager_recv_no_retry(struct vine_manager *q, struct
 		result = handle_cache_update(q, w, line);
 	} else if (string_prefix_is(line, "cache-invalid")) {
 		result = handle_cache_invalid(q, w, line);
+	} else if (string_prefix_is(line, "sent ")) {
+		result = handle_sent(q, w, line);
 	} else if (string_prefix_is(line, "transfer-hostport")) {
 		result = handle_transfer_hostport(q, w, line);
 	} else if (string_prefix_is(line, "transfer-port")) {
@@ -899,6 +913,8 @@ static vine_msg_code_t vine_manager_recv_no_retry(struct vine_manager *q, struct
 		result = handle_http_request(q, w, path, stoptime);
 	} else if (string_prefix_is(line, "complete")) {
 		result = handle_complete(q, w, line);
+	} else if (string_prefix_is(line, "file ") || string_prefix_is(line, "error ")) {
+		result = vine_manager_handle_fetch_reply(q, w, line);
 	} else {
 		// Message is not a status update: return it to the user.
 		result = VINE_MSG_NOT_PROCESSED;
@@ -917,10 +933,6 @@ vine_msg_code_t vine_manager_recv(struct vine_manager *q, struct vine_worker_inf
 	vine_msg_code_t result = VINE_MSG_PROCESSED;
 
 	do {
-		/* The reply follows the data of an inline reply that is still arriving. */
-		if (vine_manager_data_service_inline_read(q, w, time(0) + q->long_timeout) < 0) {
-			return VINE_MSG_FAILURE;
-		}
 		result = vine_manager_recv_no_retry(q, w, line, length);
 	} while (result == VINE_MSG_PROCESSED);
 
@@ -1233,8 +1245,6 @@ void vine_manager_remove_worker(struct vine_manager *q, struct vine_worker_info 
 
 	vine_txn_log_write_worker(q, w, 1, reason);
 
-	vine_manager_data_service_remove_worker(q->ds, w);
-
 	hash_table_remove(q->worker_table, w->hashkey);
 	hash_table_remove(q->workers_with_watched_file_updates, w->hashkey);
 	hash_table_remove(q->workers_idle_disconnecting, w->hashkey);
@@ -1244,10 +1254,12 @@ void vine_manager_remove_worker(struct vine_manager *q, struct vine_worker_info 
 	}
 
 	cleanup_worker(q, w);
-	vine_current_transfers_detach_host(q, w);
 
 	vine_manager_factory_worker_leave(q, w);
 
+	if (list_size(w->fetches) > 0) {
+		q->fetch_ended = 1;
+	}
 	vine_worker_delete(w);
 
 	find_max_worker(q);
@@ -1804,7 +1816,6 @@ static vine_msg_code_t handle_taskvine(struct vine_manager *q, struct vine_worke
 		free(w->version);
 
 	w->hostname = strdup(items[0]);
-	vine_current_transfers_attach_host(q, w);
 	w->os = strdup(items[1]);
 	w->arch = strdup(items[2]);
 	w->version = strdup(items[3]);
@@ -1833,9 +1844,6 @@ static vine_msg_code_t handle_taskvine(struct vine_manager *q, struct vine_worke
 		 * also, don't return VINE_MSG_PROCESSED, as it would trigger do-while loop in vine_manager_recv().
 		 * Must keep w pointer valid until message processing completes, then cleanup safely. */
 		w->draining = 1;
-		return VINE_MSG_FAILURE;
-	}
-	if (!send_manager_transfer_port(q, w)) {
 		return VINE_MSG_FAILURE;
 	}
 
@@ -2802,19 +2810,13 @@ static vine_result_code_t handle_worker(struct vine_manager *q, struct link *l)
 	if (!w)
 		return VINE_WORKER_FAILURE;
 
-	/* Read what arrived of an inline reply's data without waiting for the rest, so a partial reply never stalls the
-	 * manager. The next message is read only after the data. */
-	if (vine_manager_data_service_inline_pending(q, w)) {
-		if (vine_manager_data_service_inline_read(q, w, LINK_NOWAIT) < 0) {
-			q->stats->workers_lost++;
-			handle_worker_failure(q, w);
-			return VINE_WORKER_FAILURE;
-		}
-		return VINE_SUCCESS;
-	}
-
 	vine_msg_code_t mcode;
-	mcode = vine_manager_recv_no_retry(q, w, line, sizeof(line));
+	if (vine_manager_is_receiving_fetch(w)) {
+		strcpy(line, "contents of a file");
+		mcode = vine_manager_receive_fetch(q, w, LINK_NOWAIT);
+	} else {
+		mcode = vine_manager_recv_no_retry(q, w, line, sizeof(line));
+	}
 
 	// We only expect asynchronous status queries and updates here.
 
@@ -2875,17 +2877,12 @@ static int build_poll_table(struct vine_manager *q)
 	q->poll_table[0].link = q->manager_link;
 	q->poll_table[0].events = LINK_READ;
 	q->poll_table[0].revents = 0;
-	n = 1;
 
-	// The next item is the pipe that vine_wake() writes to from other threads.
-	q->poll_table[n].link = q->wake_link;
-	q->poll_table[n].events = LINK_READ;
-	q->poll_table[n].revents = 0;
-	n++;
-
-	// Then come the links of the data service.
-	vine_manager_data_service_poll(q->ds, &q->poll_table[n]);
-	n += VINE_DATA_POLL_LINKS;
+	// The second item is the pipe that vine_wake() writes to.
+	q->poll_table[1].link = q->wake_link;
+	q->poll_table[1].events = LINK_READ;
+	q->poll_table[1].revents = 0;
+	n = 2;
 
 	// For every worker in the hash table, add an item to the poll table
 	HASH_TABLE_ITERATE(q->worker_table, key, w)
@@ -3512,21 +3509,6 @@ static int should_resubmit_task(struct vine_manager *q, struct vine_worker_info 
 			return 0;
 		}
 
-		/* A declared local file that the vault cannot send fails the task, as a failed put at dispatch does. A file
-		 * that the worker holds was sent. */
-		struct vine_mount *m;
-		LIST_ITERATE(t->input_mounts, m)
-		{
-			struct vine_file_replica *replica = w ? vine_file_replica_table_lookup(w, m->file->cached_name) : NULL;
-			if (replica && replica->state == VINE_FILE_REPLICA_STATE_READY) {
-				continue;
-			}
-			if (vine_manager_data_service_vault_unsendable(q, m->file)) {
-				t->result = VINE_RESULT_INPUT_MISSING;
-				return 0;
-			}
-		}
-
 		/* forsaken tasks get a retry back as they are victims of circumstance */
 		t->try_count -= 1;
 		return 1;
@@ -3629,18 +3611,6 @@ static void reap_task_from_worker(struct vine_manager *q, struct vine_worker_inf
 	count_worker_resources(q, w);
 }
 
-/* Return non-zero when a large temporary file that the vault holds should still come from a peer: a worker holds a READY
- * copy that it may send, and only its transfers in flight keep it from sending now.
- * The task is considered again in the next pass, and a holder that is removed or fails a transfer leaves the vault to
- * serve it. Decided on 2026-10-23: two readers of a large output were dispatched about 20 ms apart, the first took
- * the producer as its source and put it at its byte budget, and the second read the vault's copy through manager://
- * at 22-55 MB/s, 6-7 s for 136-243 MB, where the peer would have sent it in 0.15-0.25 s once the first ended. On the
- * cluster, 20 of 21 vault reads above 8 MB in a logged run happened while a connected worker held a READY copy. */
-static int vault_read_waits_for_peer(struct vine_manager *q, struct vine_file *f)
-{
-	return f->type == VINE_TEMP && f->size > VINE_DATA_INLINE_BYTES && !(f->flags & VINE_PEER_NOSHARE) && f->cache_level > VINE_CACHE_LEVEL_TASK && vine_file_replica_table_has_holder(q, f->cached_name);
-}
-
 /*
 Determine whether there is transfer capacity to assign this task to this worker.
 Returns true on success, false if there are insufficient transfer sources.
@@ -3673,16 +3643,9 @@ int vine_manager_transfer_capacity_available(struct vine_manager *q, struct vine
 			m->substitute = NULL;
 		}
 
-		/* A small checkpoint in the vault goes with the task over the control connection, which costs less than a
-		 * transfer of its own from a peer or the data port and needs no transfer capacity. */
-		if (vine_manager_data_service_vault_small_file(q, m->file)) {
+		/* The manager sends small contents that it fetched, which costs less than a transfer between workers. */
+		if (m->file->type == VINE_TEMP && m->file->data && m->file->size <= VINE_SMALL_FILE_SIZE) {
 			continue;
-		}
-
-		/* A small file that comes inline into the vault goes with the task once it is published, which costs less
-		 * than a transfer from a peer. */
-		if (vine_manager_data_service_receiving_inline(q, m->file)) {
-			return 0;
 		}
 
 		/* Provide a substitute file object to describe the peer. */
@@ -3701,45 +3664,10 @@ int vine_manager_transfer_capacity_available(struct vine_manager *q, struct vine
 		}
 
 		/*
-		Files in the data service vault are delivered through the data port, whatever their type.
-		A VINE_FILE in the vault is Manager-local data, such as application inputs. A VINE_TEMP in the vault is
-		a task output with a checkpoint copy, so it stays recoverable after the copy is removed. Like any URL
-		source, the vault entry is limited by file-source-max-transfers.
-		A small VINE_FILE is the exception: the manager sends it at dispatch like any other local file.
-		*/
-		int small_local_file = m->file->type == VINE_FILE && m->file->size <= VINE_DATA_INLINE_BYTES;
-		/* A file in the shared vault tier is read by the worker from its path, which every worker reaches. */
-		char *shared_path;
-		if (vine_manager_data_service_vault_shared_path(q, m->file, &shared_path)) {
-			char *source = string_format("file://%s", shared_path);
-			if (vine_current_transfers_url_in_use(q, source) >= q->file_source_max_transfers) {
-				free(source);
-				return 0;
-			}
-			m->substitute = vine_file_substitute_url(m->file, source, NULL);
-			free(source);
-			debug(D_VINE, "vault hit in the shared tier: task %d file %s", t->task_id, m->file->cached_name);
-			continue;
-		}
-		if (!small_local_file && vine_manager_data_service_vault_contains(q, m->file)) {
-			if (vault_read_waits_for_peer(q, m->file)) {
-				return 0;
-			}
-			char *source = string_format("manager://%s", m->file->cached_name);
-			if (vine_current_transfers_url_in_use(q, source) >= q->file_source_max_transfers) {
-				free(source);
-				return 0;
-			}
-			m->substitute = vine_file_substitute_url(m->file, source, NULL);
-			free(source);
-			debug(D_VINE, "vault hit: task %d file %s", t->task_id, m->file->cached_name);
-			continue;
-		}
-
-		/*
 		If no match was found, the behavior depends on the original file type.
 		URLs can fetch from the original if capacity is available.
-		TEMPs can only fetch from peers, so no match is fatal.
+		TEMPs fall back to the copy that the application keeps, then to contents that the manager fetched.
+		Otherwise no match is fatal.
 		Any other kind can be provided by the manager at dispatch.
 		*/
 		if (m->file->type == VINE_URL) {
@@ -3749,7 +3677,12 @@ int vine_manager_transfer_capacity_available(struct vine_manager *q, struct vine
 			} else {
 				/* keep going */
 			}
-		} else if (m->file->type == VINE_TEMP) {
+		} else if (m->file->type == VINE_TEMP && m->file->remote_source) {
+			if (vine_current_transfers_url_in_use(q, m->file->remote_source) >= q->file_source_max_transfers) {
+				return 0;
+			}
+			m->substitute = vine_file_substitute_url(m->file, m->file->remote_source, NULL);
+		} else if (m->file->type == VINE_TEMP && !m->file->data) {
 			//  debug(D_VINE,"task %lld has no ready transfer source for temp %s",(long
 			//  long)t->task_id,m->file->cached_name);
 			return 0;
@@ -4470,30 +4403,22 @@ struct vine_manager *vine_ssl_create(int port, const char *key, const char *cert
 		link_address_local(q->manager_link, address, &q->port);
 	}
 
-	q->ds = vine_manager_data_service_create(runtime_dir);
-	int wake[2] = {-1, -1};
-	if (q->ds && pipe(wake) == 0) {
-		q->wake_link = link_attach_to_fd(wake[0]);
-	}
-	if (!q->wake_link) {
-		debug(D_NOTICE, "Could not create the data service or the wake pipe of the manager.");
-		if (wake[0] >= 0) {
-			close(wake[0]);
-			close(wake[1]);
-		}
-		vine_manager_data_service_delete(q->ds);
+	int wake[2];
+	if (pipe(wake) < 0) {
+		debug(D_NOTICE, "Could not create the wake pipe: %s", strerror(errno));
 		link_close(q->manager_link);
 		free(runtime_dir);
 		free(q);
-		return NULL;
+		return 0;
 	}
-	q->wake_fd = wake[1];
 	for (int i = 0; i < 2; i++) {
 		fcntl(wake[i], F_SETFD, FD_CLOEXEC);
 		fcntl(wake[i], F_SETFL, O_NONBLOCK);
 	}
+	q->wake_link = link_attach_to_fd(wake[0]);
+	q->wake_fd = wake[1];
 
-	debug(D_VINE, "manager start on port %d with data port %d", q->port, vine_manager_data_service_port(q->ds));
+	debug(D_VINE, "manager start");
 
 	q->runtime_directory = runtime_dir;
 
@@ -4541,7 +4466,6 @@ struct vine_manager *vine_ssl_create(int port, const char *key, const char *cert
 
 	q->factory_table = hash_table_create(0, 0);
 	q->current_transfer_table = hash_table_create(0, 0);
-	q->transfer_hosts = hash_table_create(0, 0);
 	q->task_group_table = itable_create(0);
 	q->group_id_counter = 1;
 	q->fetch_factory = 0;
@@ -4618,7 +4542,6 @@ struct vine_manager *vine_ssl_create(int port, const char *key, const char *cert
 
 	q->file_source_max_transfers = VINE_FILE_SOURCE_MAX_TRANSFERS;
 	q->worker_source_max_transfers = VINE_WORKER_SOURCE_MAX_TRANSFERS;
-	q->worker_source_max_checkpoints = VINE_WORKER_SOURCE_MAX_CHECKPOINTS;
 	q->perf_log_interval = VINE_PERF_LOG_INTERVAL;
 
 	q->temp_replica_count = 1;
@@ -4796,20 +4719,6 @@ int vine_port(struct vine_manager *q)
 	}
 }
 
-int vine_data_port(struct vine_manager *q)
-{
-	return q ? vine_manager_data_service_port(q->ds) : 0;
-}
-
-int vine_add_vault_tier(struct vine_manager *q, const char *path, int64_t limit_bytes, int shared)
-{
-	if (!q) {
-		errno = EINVAL;
-		return 0;
-	}
-	return vine_manager_data_service_vault_add_tier(q->ds, path, limit_bytes, shared);
-}
-
 void vine_set_scheduler(struct vine_manager *q, vine_schedule_t algorithm)
 {
 	q->worker_selection_algorithm = algorithm;
@@ -4912,8 +4821,6 @@ void vine_delete(struct vine_manager *q)
 	/* now that the manager is shutting down, worker removals are not an invalid event, so we
 	 * disable the immediate recovery to avoid submitting recovery tasks for lost files */
 	q->immediate_recovery = 0;
-	vine_manager_data_service_delete(q->ds);
-	q->ds = NULL;
 
 	vine_fair_write_workflow_info(q);
 
@@ -4953,7 +4860,6 @@ void vine_delete(struct vine_manager *q)
 
 	vine_current_transfers_clear(q);
 	hash_table_delete(q->current_transfer_table);
-	hash_table_delete(q->transfer_hosts);
 
 	vine_task_groups_clear(q);
 	itable_delete(q->task_group_table);
@@ -5001,12 +4907,12 @@ void vine_delete(struct vine_manager *q)
 	hash_table_delete(q->properties);
 
 	free(q->poll_table);
-	link_close(q->wake_link);
-	close(q->wake_fd);
 	free(q->ssl_cert);
 	free(q->ssl_key);
 
 	link_close(q->manager_link);
+	link_close(q->wake_link);
+	close(q->wake_fd);
 	if (q->perf_logfile) {
 		fclose(q->perf_logfile);
 	}
@@ -5599,7 +5505,7 @@ struct vine_task *vine_wait(struct vine_manager *q, int timeout)
 
 void vine_wake(struct vine_manager *q)
 {
-	/* Only the write touches the manager, so any thread may call this. A full pipe already holds a wake. */
+	/* A full pipe already holds a wake. */
 	ssize_t result = write(q->wake_fd, "x", 1);
 	(void)result;
 }
@@ -5653,18 +5559,16 @@ static int poll_active_workers(struct vine_manager *q, int stoptime)
 	int i;
 	int workers_failed = 0;
 
+	/* Several wakes before this poll end the same wait. */
 	if (q->poll_table[1].revents) {
-		/* Several wakes before this poll end the same wait. */
 		char buffer[64];
 		while (read(link_fd(q->wake_link), buffer, sizeof(buffer)) > 0) {
 		}
 		q->woken = 1;
 	}
 
-	vine_manager_data_service_handle(q, &q->poll_table[2]);
-
-	/* Consider all active connections of workers, which follow the other links. */
-	for (i = 2 + VINE_DATA_POLL_LINKS; i < n; i++) {
+	/* Consider all active connections of workers, which follow the manager link and the wake pipe. */
+	for (i = 2; i < n; i++) {
 
 		/* If there is pending input data on that connection. */
 		if (q->poll_table[i].revents) {
@@ -5831,6 +5735,7 @@ static struct vine_task *vine_wait_internal(struct vine_manager *q, int timeout,
 	   S time left?                                               No:  break
 	   - update catalog if appropriate
 	   - task completed or (prefer-dispatch and would busy wait)? Yes: return completed task to user
+	   - vine_wake called, or a fetch ended?                      Yes: break
 	   - retrieve workers status messages
 	   - retrieve available results for watched files
 	   - workers with complete tasks?                             Yes: retrieve max_retrievals tasks from worker
@@ -5866,9 +5771,6 @@ static struct vine_task *vine_wait_internal(struct vine_manager *q, int timeout,
 
 	int events = 0;
 	print_password_warning(q);
-
-	/* A wake that arrived during an earlier wait was answered when that wait returned. */
-	q->woken = 0;
 
 	// compute stoptime
 	time_t stoptime = (timeout == VINE_WAIT_FOREVER) ? 0 : time(0) + timeout;
@@ -5913,8 +5815,10 @@ static struct vine_task *vine_wait_internal(struct vine_manager *q, int timeout,
 			}
 		}
 
-		// return to the application, which another thread asked for with vine_wake.
-		if (q->woken) {
+		// return to the application if vine_wake was called, or a fetch ended and it can use the contents.
+		if (q->woken || q->fetch_ended) {
+			q->woken = 0;
+			q->fetch_ended = 0;
 			break;
 		}
 
@@ -6447,8 +6351,7 @@ void vine_set_manager_preferred_connection(struct vine_manager *q, const char *p
 
 /* The names that vine_tune() takes. vine_tune() refuses a name that is not listed before it looks at its branches, so
  * a name works only when it is both listed here and handled there, and the list stays complete. */
-static const char *const vine_tune_names[] = {
-		"attempt-schedule-depth", "category-steady-n-tasks", "default-transfer-rate", "disconnect-slow-worker-factor", "hungry-minimum", "hungry-minimum-factor", "immediate-recovery", "keepalive-interval", "keepalive-timeout", "long-timeout", "max-retrievals", "min-transfer-timeout", "monitor-interval", "prefer-dispatch", "force-proportional-resources", "proportional-resources", "force-proportional-resources-whole-tasks", "proportional-whole-tasks", "ramp-down-heuristic", "resource-submit-multiplier", "asynchrony-multiplier", "short-timeout", "temp-replica-count", "transfer-outlier-factor", "transfer-replica-per-cycle", "transfer-temps-recovery", "transient-error-interval", "wait-for-workers", "max-workers", "worker-retrievals", "file-source-max-transfers", "worker-source-max-transfers", "worker-source-max-checkpoints", "vault-disk-limit", "vault-memory-limit", "load-from-shared-filesystem", "perf-log-interval", "update-interval", "task-groups", "resource-management-interval", "max-task-stdout-storage", "max-new-workers", "large-task-check-interval", "option-blocklist-slow-workers-timeout", "watch-library-logfiles", "sandbox-grow-factor", "max-library-retries", "max-origin-failures", "disk-proportion-available-to-task", "enforce-worker-eviction-interval", "clean-redundant-replicas", "shift-disk-load", "hungry-interval", NULL};
+static const char *const vine_tune_names[] = {"asynchrony-multiplier", "attempt-schedule-depth", "category-steady-n-tasks", "clean-redundant-replicas", "default-transfer-rate", "disconnect-slow-worker-factor", "disk-proportion-available-to-task", "enforce-worker-eviction-interval", "file-source-max-transfers", "force-proportional-resources", "force-proportional-resources-whole-tasks", "hungry-interval", "hungry-minimum", "hungry-minimum-factor", "immediate-recovery", "keepalive-interval", "keepalive-timeout", "large-task-check-interval", "load-from-shared-filesystem", "long-timeout", "max-library-retries", "max-new-workers", "max-origin-failures", "max-retrievals", "max-task-stdout-storage", "max-workers", "min-transfer-timeout", "monitor-interval", "option-blocklist-slow-workers-timeout", "perf-log-interval", "prefer-dispatch", "proportional-resources", "proportional-whole-tasks", "ramp-down-heuristic", "resource-management-interval", "resource-submit-multiplier", "sandbox-grow-factor", "shift-disk-load", "short-timeout", "task-groups", "temp-replica-count", "transfer-outlier-factor", "transfer-replica-per-cycle", "transfer-temps-recovery", "transient-error-interval", "update-interval", "wait-for-workers", "watch-library-logfiles", "worker-retrievals", "worker-source-max-transfers", NULL};
 
 int vine_tune_known(const char *name)
 {
@@ -6565,17 +6468,6 @@ int vine_tune(struct vine_manager *q, const char *name, double value)
 	} else if (!strcmp(name, "worker-source-max-transfers")) {
 		q->worker_source_max_transfers = MAX(1, (int)value);
 
-	} else if (!strcmp(name, "worker-source-max-checkpoints")) {
-		q->worker_source_max_checkpoints = MAX(1, (int)value);
-
-	} else if (!strcmp(name, "vault-disk-limit")) {
-		/* Gigabytes of checkpoint data the data service vault may hold. Zero means unlimited. */
-		vine_manager_data_service_vault_set_limit(q->ds, (int64_t)(MAX(0, value) * 1e9));
-
-	} else if (!strcmp(name, "vault-memory-limit")) {
-		/* Gigabytes of small checkpoints the vault holds in memory before it writes them to disk. Zero writes all. */
-		vine_manager_data_service_vault_set_memory_limit(q->ds, (int64_t)(MAX(0, value) * 1e9));
-
 	} else if (!strcmp(name, "load-from-shared-filesystem")) {
 		q->load_from_shared_fs_enabled = !!((int)value);
 
@@ -6684,7 +6576,6 @@ void vine_get_stats(struct vine_manager *q, struct vine_stats *s)
 
 	// info about resources
 	s->bandwidth = vine_get_effective_bandwidth(q);
-	s->vault_bytes = vine_manager_data_service_vault_get_usage(q->ds);
 	struct vine_resources rtotal, rmin, rmax;
 	int64_t inuse_cache = 0;
 	aggregate_workers_resources(q, &rtotal, &rmin, &rmax, &inuse_cache, NULL);
@@ -7108,10 +6999,7 @@ int vine_prune_file(struct vine_manager *m, struct vine_file *f)
 
 	int pruned_replica_count = 0;
 
-	/* A vault entry of a temporary file is one of its replicas. A VINE_FILE vault entry is Manager-local data. */
-	if (f->type == VINE_TEMP) {
-		vine_manager_data_service_vault_remove(m->ds, f);
-	}
+	vine_temp_set_source(m, f, NULL);
 
 	/* delete all of the replicas present at remote workers. */
 	struct set *source_workers = hash_table_lookup(m->file_worker_table, f->cached_name);
@@ -7128,19 +7016,6 @@ int vine_prune_file(struct vine_manager *m, struct vine_file *f)
 	}
 
 	return pruned_replica_count;
-}
-
-int vine_checkpoint_file(struct vine_manager *m, struct vine_file *f)
-{
-	if (!m || !f) {
-		return VINE_CHECKPOINT_NO_SOURCE;
-	}
-	return vine_manager_data_service_checkpoint(m, f, NULL, NULL);
-}
-
-int vine_file_has_checkpoint(struct vine_manager *m, struct vine_file *f)
-{
-	return vine_manager_data_service_vault_contains(m, f);
 }
 
 /*
@@ -7172,11 +7047,6 @@ void vine_undeclare_file(struct vine_manager *m, struct vine_file *f)
 	*/
 	if (!m) {
 		return;
-	}
-
-	/* vine_prune_file() removes the vault entry of a temporary file itself. */
-	if (f->type != VINE_TEMP) {
-		vine_manager_data_service_vault_remove(m->ds, f);
 	}
 
 	/* First prune the file on all workers */
@@ -7360,17 +7230,6 @@ const char *vine_fetch_file(struct vine_manager *m, struct vine_file *f)
 					errno = EIO;
 					return 0;
 				}
-			} else if (vine_manager_data_service_vault_contains(m, f)) {
-				/* No worker holds the file, but its checkpoint in the vault does. */
-				char *path = vine_manager_data_service_vault_path(m, f);
-				size_t length;
-				int loaded = path && copy_file_to_buffer(path, &f->data, &length);
-				free(path);
-				if (!loaded) {
-					errno = EIO;
-					return 0;
-				}
-				return f->data;
 			} else {
 				/* No replicas were currently available, but you can try again later. */
 				errno = EAGAIN;
@@ -7381,6 +7240,19 @@ const char *vine_fetch_file(struct vine_manager *m, struct vine_file *f)
 	}
 
 	return 0;
+}
+
+int vine_fetch_file_async(struct vine_manager *m, struct vine_file *f)
+{
+	if (!m || !f) {
+		return 0;
+	}
+
+	if (f->data || f->fetch) {
+		return 1;
+	}
+
+	return vine_manager_start_fetch(m, f) ? 2 : 0;
 }
 
 void vine_log_debug_app(struct vine_manager *m, const char *entry)

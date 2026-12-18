@@ -39,7 +39,7 @@ from ndcctools.taskvine.manager import Manager
 from . import install, library, store as _store_module
 from .graph import (
     _LEAF_TYPE_SET, Command, Expand, File, Shared, TaskError, URL, _DEFAULT_OPTIONS, _FAILED, _EachRef, _FileRef, _Ref,
-    _link_or_copy, _place, _plain,
+    _Executable, _link_or_copy, _place, _plain,
 )
 from .runner import (
     COMMAND_ERROR_TAIL, EDATA_CACHE, EXECUTOR_SETTINGS, EXECUTOR_TUNING, MANAGER_TUNING, _COMPLETED_ENTRY, _INTERRUPT,
@@ -315,8 +315,13 @@ class _Workers(_Runner):
     def _start(self, port, name, library_modules, library_files, ssl, staging_path, run_info_path, run_info_template):
         if run_info_path and run_info_template:
             _remove_files(os.path.join(run_info_path, run_info_template))
+        # The vault listens in the range of the Manager's port, or in that of the environment, which the Manager clears.
+        # A single port leaves it none, so it takes any.
+        limits = {name: os.environ[name] for name in ("TCP_LOW_PORT", "TCP_HIGH_PORT") if name in os.environ}
+        low, high = port if isinstance(port, (list, tuple)) else (0, 0)
         self._manager = Manager(port=port, name=name, ssl=ssl, staging_path=staging_path, run_info_path=run_info_path,
                                 run_info_template=run_info_template)
+        os.environ.update(limits)
         for setting, value in MANAGER_TUNING.items():
             self._tune_manager(setting, value)
         self._work_dir = self._resources.enter_context(
@@ -329,8 +334,10 @@ class _Workers(_Runner):
         self._library_options = (library_modules, library_files, shared_path)
         if not self._library_pending:
             self._install_library(None)
+        vault_dir = os.path.join(self._work_dir, "vault")
+        os.mkdir(vault_dir)
         self._executor = capi.vine_graph_executor_create(self._manager._taskvine, self._library_name,
-                                                         library.run_node.__name__)
+                                                         library.run_node.__name__, vault_dir, low, high)
         if not self._executor:
             raise MemoryError("could not create the graph executor")
         for setting, value in EXECUTOR_TUNING.items():
@@ -396,7 +403,7 @@ class _Workers(_Runner):
         path = os.path.join(self._work_dir, library.EDATA_CACHE)
         install.save_objects(path, chosen)
         self._cached_edata = frozenset(chosen)
-        # Only the library file holds cached objects, so their staged files go now, and the vault never sees them.
+        # Only the library file holds cached objects, so their staged files go now.
         with self._lock:
             for name in chosen:
                 os.unlink(self._edata_names[name][1])
@@ -456,7 +463,7 @@ class _Workers(_Runner):
 
     def set_params(self, params):
         """Apply settings by name: graph executor settings (EXECUTOR_SETTINGS), and every other name as TaskVine
-        Manager tuning, such as vault-disk-limit. An unknown name or invalid value raises ValueError."""
+        Manager tuning, such as worker-source-max-transfers. An unknown name or invalid value raises ValueError."""
         _check_params(params)
         for setting, value in params.items():
             if setting == EDATA_CACHE:
@@ -798,9 +805,7 @@ class _Workers(_Runner):
                     self._url_files[identity[1]] = file
             elif source is None:
                 if identity[1] not in self._input_files:
-                    # A file or directory goes through the vault, so the data service sends it and a hung Worker
-                    # never holds the Manager.
-                    self._input_files[identity[1]] = self._declare_file(self._link_input(identity[1]), vault=True)
+                    self._input_files[identity[1]] = self._declare_file(self._link_input(identity[1]))
                 file = self._input_files[identity[1]]
             else:
                 file = source.files[identity[2]]
@@ -820,7 +825,7 @@ class _Workers(_Runner):
                 if name not in self._cached_edata:
                     file = self._edata_files.get(name)
                     if file is None:
-                        file = self._edata_files[name] = self._declare_file(path, vault=True)
+                        file = self._edata_files[name] = self._declare_file(path)
                     self._add_input(node, file, name)
             # The node owns its manifest, a buffer that the Manager sends with the task, and the C executor undeclares
             # it when it removes the node.
@@ -947,7 +952,7 @@ class _Workers(_Runner):
                 return identity[1]
             source = sources[identity[1]]
             fetched = data[(source.number, identity[2])]
-            if type(fetched) is not bytes:
+            if not isinstance(fetched, bytes):
                 return fetched
             path = os.path.join(self._work_dir, f"expand-{source.number}-{os.path.basename(identity[2])}")
             with open(path, "wb") as stream:
@@ -1040,7 +1045,7 @@ class _Workers(_Runner):
 
     def _complete_from_store(self, record):
         """Complete the node of a task that hit the store with the entry's files as its outputs, which the vault adopts
-        as their checkpoints, and return True, or False when the vault takes none of them, and the task runs."""
+        as their checkpoints, and return True, or False when the vault does not take one of them, such as a directory, and the task runs."""
         entry = record.store[1]
         executor = self._executor
         for file, name in _store_outputs(record).items():
@@ -1084,11 +1089,11 @@ class _Workers(_Runner):
             with open(context, "wb") as stream:
                 cloudpickle.dump([modules, library.SHARED if shared_path else None,
                                   library.EDATA_CACHE if edata_path else None, library.runtime_identity()], stream)
-            inputs = [(self._declare_file(context, vault=True), library.STANDALONE)]
+            inputs = [(self._declare_file(context), library.STANDALONE)]
             if shared_path:
-                inputs.append((self._declare_file(shared_path, vault=True), library.SHARED))
+                inputs.append((self._declare_file(shared_path), library.SHARED))
             if edata_path:
-                inputs.append((self._declare_file(edata_path, vault=True), library.EDATA_CACHE))
+                inputs.append((self._declare_file(edata_path), library.EDATA_CACHE))
             for local, remote in (files or {}).items():
                 inputs.append((self._declare_file(local), remote))
             self._standalone = inputs
@@ -1187,8 +1192,8 @@ class _Workers(_Runner):
         self._check(capi.vine_graph_executor_add_input(self._executor, node, file, task_path),
                     f"failed to mount {task_path!r}")
 
-    def _declare_file(self, path, vault=False):
-        file = capi.vine_graph_executor_declare_file(self._executor, path, int(vault))
+    def _declare_file(self, path):
+        file = capi.vine_graph_executor_declare_file(self._executor, path)
         if not file:
             raise RuntimeError(f"failed to declare file {path}")
         return file
@@ -1391,10 +1396,11 @@ class _Workers(_Runner):
             self._store_queue.put((record, list(items.items())))
 
     def _local_data(self, file):
-        """Return the bytes of a fetched output that the Manager holds in memory, so its vault entry is never written to
-        disk, or else its local path, or None."""
+        """Return the bytes of a fetched output that the Manager holds in memory, or else its local path, or None."""
         data = capi.vine_graph_executor_get_local_data(self._executor, file)
-        return data if data is not None else capi.vine_graph_executor_get_local_path(self._executor, file)
+        if data is None:
+            return capi.vine_graph_executor_get_local_path(self._executor, file)
+        return _Executable(data) if capi.vine_graph_executor_is_executable(self._executor, file) else data
 
     def _publish_finished(self):
         """Publish the tasks that completed or failed since the last call."""
@@ -1569,8 +1575,7 @@ class _Workers(_Runner):
         if not os.path.exists(local):
             fetched = self.fetched(record, path)
             if isinstance(fetched, bytes):
-                with open(local, "wb") as stream:
-                    stream.write(fetched)
+                _place(fetched, local)
             elif os.path.isdir(fetched):
                 shutil.copytree(fetched, local, symlinks=True, copy_function=_link_or_copy)
             else:
@@ -1601,15 +1606,13 @@ class _Workers(_Runner):
 
     def stats(self):
         """Return the makespan in seconds, the number of recovery tasks, how far durability lags behind
-        completions (see vine_graph_executor_get_durability()), and what the vault holds, as a list with one dictionary
-        for each of its tiers in order (see vine_graph_executor_get_vault_tier())."""
+        completions (see vine_graph_executor_get_durability()), and what the vault holds."""
         self._check_open()
         return self._call(lambda: {
             "makespan": capi.vine_graph_executor_get_makespan_us(self._executor) / 1e6,
             "recovery_tasks": capi.vine_graph_executor_get_completed_recovery_tasks(self._executor),
             "durability": _durability(capi.vine_graph_executor_get_durability(self._executor)),
-            "vault": [_vault_tier(capi.vine_graph_executor_get_vault_tier(self._executor, tier))
-                      for tier in range(capi.vine_graph_executor_get_vault_tiers(self._executor))],
+            "vault": _vault(capi.vine_graph_executor_get_vault(self._executor)),
         })
 
     def _link_input(self, source):
@@ -1669,15 +1672,10 @@ def _selections_read_from(task, readers):
     return selections
 
 
-_VAULT_TIER_FIELDS = (
-    "limit", "bytes", "entries", "reserved", "memory_bytes", "memory_entries", "state", "evicting",
-    "displaced_entries", "displaced_bytes", "displacements_failed", "removal_entries", "removal_bytes",
-    "shared", "stored_bytes", "store_seconds", "store_rate")
-
-
-def _vault_tier(tier):
-    """Return the fields of a C vine_graph_vault_tier as a dictionary."""
-    return {field: getattr(tier, field) for field in _VAULT_TIER_FIELDS}
+def _vault(stats):
+    """Return the fields of a C vine_graph_vault_stats as a dictionary."""
+    return {field: getattr(stats, field)
+            for field in ("bytes", "memory_bytes", "reserved", "entries", "memory_entries", "requests")}
 
 
 def _durability(durability):

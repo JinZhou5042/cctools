@@ -6,6 +6,7 @@ See the file COPYING for details.
 
 #include "vine_worker_info.h"
 #include "vine_counters.h"
+#include "vine_file.h"
 #include "vine_file_replica.h"
 #include "vine_protocol.h"
 #include "vine_resources.h"
@@ -35,6 +36,7 @@ struct vine_worker_info *vine_worker_create(struct link *lnk)
 	w->current_replicas = hash_table_create(0, 0);
 	w->current_tasks = itable_create(0);
 	w->current_libraries = itable_create(0);
+	w->fetches = list_create();
 
 	w->start_time = timestamp_get();
 	w->end_time = -1;
@@ -47,7 +49,6 @@ struct vine_worker_info *vine_worker_create(struct link *lnk)
 
 	w->incoming_xfer_counter = 0;
 	w->outgoing_xfer_counter = 0;
-	w->outgoing_checkpoints = 0;
 
 	return w;
 }
@@ -75,6 +76,9 @@ void vine_worker_delete(struct vine_worker_info *w)
 	hash_table_delete(w->current_replicas);
 	itable_delete(w->current_tasks);
 	itable_delete(w->current_libraries);
+
+	list_clear(w->fetches, (void *)vine_fetch_delete);
+	list_delete(w->fetches);
 
 	free(w);
 
