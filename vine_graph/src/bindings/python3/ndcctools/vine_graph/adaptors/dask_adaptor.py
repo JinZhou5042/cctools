@@ -2,7 +2,7 @@
 
 import graphlib
 
-from ..graph import _READ, Function
+from ..task import _READ, Function
 
 
 def _run(node, values):

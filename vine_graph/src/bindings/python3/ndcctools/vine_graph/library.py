@@ -50,7 +50,7 @@ import cloudpickle
 
 from ndcctools.taskvine import utils as library_utils
 
-from .graph import (
+from .task import (
     COMMAND_RESULT_LIMIT, URL, File, Shared, _Attribute, _EachRef, _NoSuchItem, _Ref, _Symbol, replace_symbols,
 )
 
@@ -101,7 +101,7 @@ def runtime_identity():
     """Return what a Worker must share with its Manager to run the Manager's tasks: the Python version, which tasks'
     code is compiled for, cloudpickle, which serializes them, and the vine_graph code that reads their manifests."""
     digest = hashlib.sha256()
-    for path in (Path(__file__), Path(__file__).with_name("graph.py")):
+    for path in (Path(__file__), Path(__file__).with_name("task.py")):
         digest.update(path.read_bytes())
     code = digest.hexdigest()[:12]
     return {"python": "%d.%d" % sys.version_info[:2], "cloudpickle": cloudpickle.__version__, "vine_graph library": code}
@@ -612,7 +612,7 @@ def _run_node():
             return entry
         if entry not in objects:
             if isinstance(entry, int):
-                # A number, None, or string is held as it is (workers._LITERAL_TYPES), and any other object as bytes.
+                # A number, None, or string is held as it is (remote._LITERAL_TYPES), and any other object as bytes.
                 value = manifest["objects"][entry]
                 objects[entry] = cloudpickle.loads(value) if type(value) is bytes else value
             elif entry in _edata:

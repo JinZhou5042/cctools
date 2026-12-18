@@ -82,6 +82,7 @@ include_package_parrot="parrot"
 include_package_poncho="poncho"
 include_package_resource_monitor="resource_monitor"
 include_package_taskvine="taskvine"
+include_package_vine_graph="vine_graph"
 include_package_work_queue="work_queue"
 
 swig_bindings=""
@@ -284,6 +285,9 @@ do
 		--without-system-taskvine)
 			include_package_taskvine=""
 			;;
+		--without-system-vine_graph)
+			include_package_vine_graph=""
+			;;
         --without-system-work_queue)
             include_package_workqueue=""
             ;;
@@ -350,6 +354,7 @@ And SYSTEM may be:
 	poncho
 	resource_monitor
 	taskvine
+	vine_graph
 	work_queue
 EOF
 			exit 0
@@ -1260,6 +1265,15 @@ then
 	fi
 fi
 
+if [ "${include_package_taskvine}" != taskvine -o ! -d taskvine ]
+then
+	if [ "${include_package_vine_graph}" = vine_graph -a -d vine_graph ]
+	then
+		echo "vine_graph cannot be built without taskvine"
+	fi
+	include_package_vine_graph=""
+fi
+
 if [ "${include_package_grow}" = grow ]
 then
 	if [ "$optstatic" = 1 ]
@@ -1273,7 +1287,7 @@ then
 	fi
 fi
 
-potential_packages="dttools batch_job ${include_package_taskvine} ${include_package_grow} ${include_package_makeflow} ${include_package_work_queue} ${include_package_ftplite} ${include_package_parrot} ${include_package_resource_monitor} ${include_package_chirp} ${include_package_deltadb} ${include_package_doc} ${include_package_poncho}"
+potential_packages="dttools batch_job ${include_package_taskvine} ${include_package_vine_graph} ${include_package_grow} ${include_package_makeflow} ${include_package_work_queue} ${include_package_ftplite} ${include_package_parrot} ${include_package_resource_monitor} ${include_package_chirp} ${include_package_deltadb} ${include_package_doc} ${include_package_poncho}"
 
 echo "checking for all the things I know how to build..."
 for p in $potential_packages
@@ -1371,6 +1385,7 @@ else
 fi
 
 swig_taskvine_bindings=""
+swig_vine_graph_bindings=""
 swig_workqueue_bindings=""
 swig_chirp_bindings=""
 swig_rmonitor_bindings=""
@@ -1381,6 +1396,11 @@ then
 		if [ -d taskvine/src/bindings/${binding} ]
 		then
 			swig_taskvine_bindings="$binding $swig_taskvine_bindings"
+		fi
+
+		if [ -d vine_graph/src/bindings/${binding} ]
+		then
+			swig_vine_graph_bindings="$binding $swig_vine_graph_bindings"
 		fi
 
 		if [ -d work_queue/src/bindings/${binding} ]
@@ -1477,6 +1497,7 @@ CCTOOLS_READLINE_LDFLAGS=${readline_ldflags}
 CCTOOLS_SWIG_AVAILABLE=${swig_avail}
 CCTOOLS_SWIG=${swig_exe}
 CCTOOLS_SWIG_TASKVINE_BINDINGS=${swig_taskvine_bindings}
+CCTOOLS_SWIG_VINE_GRAPH_BINDINGS=${swig_vine_graph_bindings}
 CCTOOLS_SWIG_WORKQUEUE_BINDINGS=${swig_workqueue_bindings}
 CCTOOLS_SWIG_CHIRP_BINDINGS=${swig_chirp_bindings}
 CCTOOLS_SWIG_RMONITOR_BINDINGS=${swig_rmonitor_bindings}

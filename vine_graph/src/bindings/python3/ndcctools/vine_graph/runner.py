@@ -4,7 +4,7 @@
 
 """What both runners of an Executor share: the C bindings, the submission of tasks to the C executor, which owns
 everything that is true about a task afterwards, the steps that this process does for it, serialization, and how sandboxes
-name files and commands. _Workers (workers.py) runs tasks on TaskVine Workers and _Local (local.py) in this process."""
+name files and commands. _Remote (remote.py) runs tasks on TaskVine Workers and _Local (local.py) in this process."""
 
 import atexit
 import base64
@@ -40,8 +40,8 @@ _taskvine = next(os.path.join(directory, "taskvine", "_cvine.so")
 ctypes.CDLL(_taskvine, mode=os.RTLD_NOW | os.RTLD_GLOBAL)
 
 from . import vine_graph_capi as capi  # noqa: E402
-from . import graph as _graph_module, library, store as _store_module  # noqa: E402
-from .graph import (  # noqa: E402
+from . import digest as _digest_module, library, task as _task_module  # noqa: E402
+from .task import (  # noqa: E402
     COMMAND_RESULT_LIMIT, URL, Command, File, Task, TaskError, _CACHE, _DEFAULT_OPTIONS, _Executable, _FileRef,
     _LIVE, _NEW, _RUNNING, _Ref, _builder_runs, _inherit, _kind, _label, _live_label,
     selection_key,
@@ -72,9 +72,9 @@ _STR_RESULT = 'import sys, cloudpickle; sys.stdout.write(str(cloudpickle.load(op
 # The Python code that reads str() of a selection that its producer wrote to a file (library.save_selection()), and
 # the code that selects from a whole result, that of a Python task or the text of a command, by the selection steps,
 # serialized and encoded in base64. A selection that the result lacks raises in the command, as in a Python task.
-_STR_SELECTION = ("import sys; from ndcctools.taskvine.vine_graph import library; "
+_STR_SELECTION = ("import sys; from ndcctools.vine_graph import library; "
                   "sys.stdout.write(str(library.load_selection(sys.argv[1])))")
-_STR_SELECTED = ("import base64, sys, cloudpickle; from ndcctools.taskvine.vine_graph import library; "
+_STR_SELECTED = ("import base64, sys, cloudpickle; from ndcctools.vine_graph import library; "
                  "value = (library.load_text_result if sys.argv[2] == 'text' else library.load_result)(sys.argv[1]); "
                  "sys.stdout.write(str(library._select(value, cloudpickle.loads(base64.b64decode(sys.argv[3])))))")
 
@@ -356,7 +356,7 @@ class _Runner:
         self._pickler = _Pickler()  # of the thread that creates the runner, which serializes submitted tasks
         # The output directory and the run directory in it, which holds the file paths that TaskFile.path returns, are
         # made when the first path is asked for (_output_directory()).
-        self._output_root = _graph_module._absolute(output_dir)
+        self._output_root = _task_module._absolute(output_dir)
         self._created_output_root = False
         self._run_dir = None
         self._released = False
@@ -759,7 +759,7 @@ class _Runner:
             return
         try:
             key = store.key(task)
-        except _store_module.NotCacheable as error:
+        except _digest_module.NotCacheable as error:
             store.notice(task, str(error))
             return
         entry = store.lookup(key, task.outputs)

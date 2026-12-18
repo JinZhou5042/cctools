@@ -25,15 +25,15 @@ every terminal with the environment activated can run programs and workers.
 Check the installation with the example, which ends by printing `vine_graph example: OK`.
 
 ```sh
-python3 taskvine/src/examples/vine_example_graph.py --local       # in this process
-python3 taskvine/src/examples/vine_example_graph.py --port 9200   # as a manager, and
-vine_worker localhost 9200                                         # in a second terminal
+python3 vine_graph/src/examples/vine_example_graph.py --local       # in this process
+python3 vine_graph/src/examples/vine_example_graph.py --port 9200   # as a manager, and
+vine_worker localhost 9200                                           # in a second terminal
 ```
 
 ## Quick start
 
 ```python
-import ndcctools.taskvine.vine_graph as vg
+import ndcctools.vine_graph as vg
 
 def square(value):
     return value * value
@@ -115,7 +115,7 @@ shell-quoted. A file becomes its path, a task `str()` of its result, and a list
 each of its elements.
 
 ```python
-import ndcctools.taskvine.vine_graph as vg
+import ndcctools.vine_graph as vg
 from pathlib import Path
 
 Path("words.txt").write_text("pear\napple\nfig\n")
@@ -141,7 +141,7 @@ A non-zero exit fails the task. Write `{{` and `}}` for literal braces.
   MiB), or `.save(path)`.
 
 ```python
-import ndcctools.taskvine.vine_graph as vg
+import ndcctools.vine_graph as vg
 from pathlib import Path
 
 def uppercase(path):
@@ -188,7 +188,7 @@ for one, and `task.done()` tells whether it finished. Decide what to run next
 with plain Python around results.
 
 ```python
-import ndcctools.taskvine.vine_graph as vg
+import ndcctools.vine_graph as vg
 
 def improve(guess, target):
     return (guess + target / guess) / 2
@@ -205,7 +205,7 @@ with vg.Executor(local=True) as ex:
 the tasks that read it.
 
 ```python
-import ndcctools.taskvine.vine_graph as vg
+import ndcctools.vine_graph as vg
 
 trial_tasks = [vg.Function(lambda s: s * 37 % 101, seed) for seed in range(50)]
 with vg.Executor(local=True) as ex:
@@ -227,7 +227,7 @@ listing, use `vg.Expand(builder, *args)`. Once its inputs finished,
 Expand's result is the list of their results, so other tasks can read it.
 
 ```python
-import ndcctools.taskvine.vine_graph as vg
+import ndcctools.vine_graph as vg
 
 def list_files(dataset):
     return [f"{dataset}/file{index}.root" for index in range(4)]
@@ -261,7 +261,7 @@ memory, would do so without end. Give it `retries=k`, and it fails with reason
 `ex.run()` and `task.result()` raise a `vg.TaskError`.
 
 ```python
-import ndcctools.taskvine.vine_graph as vg
+import ndcctools.vine_graph as vg
 
 number_tasks = [vg.Function(int, text) for text in ("1", "2.", "3")]
 total_task = vg.Function(sum, number_tasks)
@@ -397,8 +397,8 @@ need `dask.config.set({"dataframe.shuffle.method": "tasks"})`, since Dask's
 other methods pass data outside the graph.
 
 ```python
-import ndcctools.taskvine.vine_graph as vg
-from ndcctools.taskvine.vine_graph.adaptors import from_dask
+import ndcctools.vine_graph as vg
+from ndcctools.vine_graph.adaptors import from_dask
 
 def multiply(left, right):
     return left * right

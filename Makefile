@@ -17,12 +17,12 @@ config.mk:
 	@echo "You must run 'configure' before '${MAKE}'."
 	@exit 1
 
-batch_job chirp taskvine deltadb ftp_lite tlq makeflow makeflow_linker parrot resource_monitor work_queue grow: dttools
+batch_job chirp taskvine deltadb ftp_lite tlq makeflow makeflow_linker parrot resource_monitor work_queue grow vine_graph: dttools
 makeflow: batch_job
 parrot: ftp_lite grow
 batch_job parrot: chirp
 batch_job makeflow: work_queue
-batch_job makeflow: taskvine
+batch_job makeflow vine_graph: taskvine
 
 clean-config:
 	rm -f .configure.tmp.o cctools.test.log cctools.test.fail cctools.test.tmp configure.rerun
@@ -49,13 +49,13 @@ install: $(INSTALL_PACKAGES)
 test: $(CCTOOLS_PACKAGES)
 	./run_all_tests.sh
 
-PACKAGES_TO_LINT = taskvine resource_monitor batch_job dttools poncho
+PACKAGES_TO_LINT = taskvine vine_graph resource_monitor batch_job dttools poncho
 LINT_PACKAGES = $(PACKAGES_TO_LINT:%=lint-%)
 $(LINT_PACKAGES): config.mk
 	@$(MAKE) -C $(@:lint-%=%) lint
 lint: $(LINT_PACKAGES)
 
-PACKAGES_TO_FORMAT = taskvine resource_monitor batch_job dttools devel/pledge
+PACKAGES_TO_FORMAT = taskvine vine_graph resource_monitor batch_job dttools devel/pledge
 FORMAT_PACKAGES = $(PACKAGES_TO_FORMAT:%=format-%)
 $(FORMAT_PACKAGES): config.mk
 	@$(MAKE) -C $(@:format-%=%) format
