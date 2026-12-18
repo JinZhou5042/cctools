@@ -922,6 +922,12 @@ void vine_graph_executor_set_state(struct vine_graph_executor *e, struct vine_gr
 	if (!(vine_graph_next_states[node->state] & 1 << state)) {
 		vine_graph_executor_fail_run(e, string_format("node %" PRIu64 " cannot change from %s to %s", node->node_id, vine_graph_state_names[node->state], vine_graph_state_names[state]));
 	}
+	int exposed = node->outputs.count - node->stored_outputs;
+	if (node->state == VINE_GRAPH_NODE_DONE) {
+		e->outputs.exposed -= exposed;
+	} else if (state == VINE_GRAPH_NODE_DONE) {
+		e->outputs.exposed += exposed;
+	}
 	if (node->state != VINE_GRAPH_NODE_NEW) {
 		e->state_counts[node->state]--;
 	}
@@ -965,7 +971,6 @@ static void vine_graph_executor_reset_output(struct vine_graph_executor *e, stru
 	struct vine_graph_mount *mount = vine_graph_find_output(e->graph, file);
 	vine_graph_vault_remove(e->vault, file);
 	vine_graph_output_withdraw(&e->outputs, mount);
-	vine_graph_executor_recount(e, mount->node);
 	vine_temp_reset(e->manager, file);
 }
 
@@ -1531,7 +1536,7 @@ static void vine_graph_executor_answer_stats(struct vine_graph_executor *e, stru
 		s.vault = vine_graph_vault_get_stats(e->vault);
 	}
 	s.durability = e->durability;
-	s.durability.exposed = e->exposed_outputs;
+	s.durability.exposed = e->outputs.exposed;
 	s.durability.pending = e->outputs.pending;
 	s.durability.cut = e->outputs.cut;
 	s.makespan_us = e->time_last_task_retrieved > e->time_first_task_dispatched ? e->time_last_task_retrieved - e->time_first_task_dispatched : 0;
@@ -1692,8 +1697,6 @@ static void vine_graph_executor_remove_node(struct vine_graph_executor *e, struc
 	if (node->task_id) {
 		itable_remove(e->task_id_to_node, (uint64_t)node->task_id);
 	}
-	e->exposed_outputs -= node->exposed;
-	node->exposed = 0;
 	struct vine_graph_mount *mount;
 	for (int i = 0; i < node->outputs.count; i++) {
 		mount = node->outputs.items[i];

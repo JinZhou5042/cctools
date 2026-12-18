@@ -1308,7 +1308,6 @@ static int vine_graph_executor_has_copy(struct vine_graph_executor *e, struct vi
 	struct vine_graph_mount *mount = vine_graph_find_output(e->graph, file);
 	vine_graph_vault_remove(e->vault, file);
 	vine_graph_output_withdraw(&e->outputs, mount);
-	vine_graph_executor_recount(e, mount->node);
 	return 0;
 }
 

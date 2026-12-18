@@ -4,8 +4,9 @@ This software is distributed under the GNU General Public License.
 See the file COPYING for details.
 */
 
-/* What keeps the results of a run through lost Workers and failed tasks: which outputs go to the vault and when, which are
- * released, and what becomes of a node when its task ends, which runs again, completes, or fails with its dependents. */
+/* What keeps the results of a run through lost Workers and failed tasks. It asks the vault for the copies that
+ * vine_graph_output.c chooses, carries out the releases that it decides, and settles what becomes of a node when its task
+ * ends, which runs again, completes, or fails with its dependents. */
 
 #include "vine_graph_internal.h"
 
@@ -51,12 +52,11 @@ static void vine_graph_executor_sync_release(struct vine_graph_executor *e, stru
 /* Release and checkpoints */
 /*************************************************************/
 
-/* With a journal, a later run goes on where this one died. Its death is like the loss of every Worker at once: the
- * release rule leaves what unfinished nodes read in the vault, and the journal tells which nodes are done. A node goes
- * into the journal once it is anchored or released, before any file that it needed is deleted. Its key is the same in
- * every run that computes the same. Some readers come again in a later run: the frontend, a node that failed or has no
- * key, and the step of a client node. The files of what they read stay until a run ends well, while the graph releases
- * and removes the nodes. */
+/* With a journal, a later run goes on where this one died. The journal tells which nodes are done, by keys that are the
+ * same in every run that computes the same. A node goes into it once all its outputs are stored, or once it is released
+ * because nothing needs it, not even a later run. One thread of the vault writes the files, then the journal, and then
+ * deletes files, in the order in which this file asks for it. The files stay until a run ends well, while the graph
+ * releases and removes the nodes. */
 
 /* Return the owned name that an output has in every run, or NULL. */
 char *vine_graph_executor_saved_name(struct vine_graph_executor *e, struct vine_file *file)
@@ -66,43 +66,29 @@ char *vine_graph_executor_saved_name(struct vine_graph_executor *e, struct vine_
 	return saved ? string_format("%s.%d", saved->key, mount->index) : NULL;
 }
 
-static void vine_graph_executor_log_node(struct vine_graph_executor *e, struct vine_graph_saved *saved)
+/* Tell the journal that a node is done for a later run too. */
+static void vine_graph_executor_log_node(struct vine_graph_executor *e, const struct vine_graph_node *node)
 {
-	if (!saved->logged) {
+	struct vine_graph_saved *saved = vine_graph_executor_get_saved(e, node);
+	if (saved && !saved->logged) {
 		saved->logged = 1;
 		vine_graph_journal_add(e->journal, saved->key);
 	}
 }
 
-/* Bring the executor's count of exposed outputs up to date with the state of a node: its outputs are exposed while it
- * is DONE and they are not anchored, and a node that is anchored is done for a later run too. Called after every change
- * of that, any number of times, at O(1). */
-void vine_graph_executor_recount(struct vine_graph_executor *e, struct vine_graph_node *node)
-{
-	int exposed = 0;
-	if (node->state == VINE_GRAPH_NODE_DONE) {
-		exposed = node->outputs.count - node->stored_outputs;
-		struct vine_graph_saved *saved = exposed ? NULL : vine_graph_executor_get_saved(e, node);
-		if (saved) {
-			vine_graph_executor_log_node(e, saved);
-		}
-	}
-	e->exposed_outputs += exposed - node->exposed;
-	node->exposed = exposed;
-}
-
-/* Count an output that the vault holds now. */
+/* Take in that the vault has a copy of an output, whose file is written before the journal gets the node. */
 static void vine_graph_executor_count_stored(struct vine_graph_executor *e, struct vine_graph_mount *output)
 {
 	struct vine_file *file = output->file;
 	char *name = vine_graph_executor_saved_name(e, file);
 	if (name) {
-		/* Before the journal gets the node. */
 		vine_graph_vault_save(e->vault, file, name, file->mode);
 		free(name);
 	}
 	vine_graph_output_stored(&e->outputs, output);
-	vine_graph_executor_recount(e, output->node);
+	if (vine_graph_node_is_stored(output->node)) {
+		vine_graph_executor_log_node(e, output->node);
+	}
 	if (vine_graph_file_is_large(file)) {
 		e->window.large_anchor++;
 	}
@@ -174,7 +160,7 @@ void vine_graph_executor_measure(struct vine_graph_executor *e)
 {
 	struct vine_graph_window *w = &e->window;
 	timestamp_t now = timestamp_get();
-	w->exposure_area += (double)e->exposed_outputs * (double)(now - w->sampled) / 1e6;
+	w->exposure_area += (double)e->outputs.exposed * (double)(now - w->sampled) / 1e6;
 	w->sampled = now;
 	if (now - w->start < VINE_GRAPH_WINDOW_SECONDS * 1000000ULL) {
 		return;
@@ -203,11 +189,10 @@ void vine_graph_executor_release(struct vine_graph_executor *e)
 	struct vine_graph_node *node;
 	vine_graph_verdict_t verdict;
 	while ((node = vine_graph_output_next_release(&e->outputs, &verdict))) {
-		struct vine_graph_saved *saved = vine_graph_executor_get_saved(e, node);
 		if (verdict == VINE_GRAPH_VERDICT_PASS) {
 			vine_graph_output_parents_read_again(&e->outputs, node);
-		} else if (saved) {
-			vine_graph_executor_log_node(e, saved);
+		} else {
+			vine_graph_executor_log_node(e, node);
 		}
 		for (int i = 0; i < node->outputs.count; i++) {
 			struct vine_graph_mount *mount = node->outputs.items[i];
@@ -216,7 +201,6 @@ void vine_graph_executor_release(struct vine_graph_executor *e)
 		}
 		vine_graph_executor_set_state(e, node, VINE_GRAPH_NODE_RELEASED);
 		vine_graph_output_changed(&e->outputs, node);
-		vine_graph_executor_recount(e, node);
 		if (node->let_go) {
 			vine_graph_id_queue_push(&e->removable, node->node_id);
 		}
@@ -397,7 +381,7 @@ void vine_graph_executor_process_vault(struct vine_graph_executor *e)
 	vine_graph_executor_release(e);
 }
 
-/* Admit queued files from each queue in priority order until the vault refuses. Failed files return to the queue once
+/* Ask the vault for the outputs of each queue in their order until it refuses. Failed files return to the queue once
  * their retry time passed. FULL means no vault space and stops admission. Large and small files wait in queues of
  * their own, because they wait for different slots: a small output whose producer ran briefly would otherwise wait
  * behind every large output that finds no receive slot. */
@@ -437,7 +421,6 @@ void vine_graph_executor_start_restore(struct vine_graph_executor *e, struct vin
 	debug(D_VINE, "node %" PRIu64 " runs again to restore %s", node->node_id, vine_file_cached_name(file));
 	node->asked = asked && node->state == VINE_GRAPH_NODE_RELEASED;
 	vine_graph_executor_set_state(e, node, VINE_GRAPH_NODE_RERUNNING);
-	vine_graph_executor_recount(e, node);
 }
 
 /* Cancel a task that is still active in the Manager. The Manager returns it later, and the executor ignores it. */
@@ -512,7 +495,6 @@ static void vine_graph_executor_mark_failed(struct vine_graph_executor *e, struc
 	if (node->let_go) {
 		vine_graph_id_queue_push(&e->removable, node->node_id);
 	}
-	vine_graph_executor_recount(e, node);
 	/* A failed node is never anchored. Its children start, or fail when they read an output that exists nowhere. */
 	vine_graph_executor_sync_release(e, node, NULL);
 }
@@ -863,7 +845,10 @@ static void vine_graph_executor_handle_success(struct vine_graph_executor *e, st
 		 * completion of the node it was restored for releases it again. */
 		node->wanted = node->wanted || node->asked;
 	}
-	vine_graph_executor_recount(e, node);
+	if (node->outputs.count == 0) {
+		/* No copy of an output will tell that it is done. */
+		vine_graph_executor_log_node(e, node);
+	}
 	vine_graph_output_written(&e->outputs, node);
 	for (int i = 0; i < node->outputs.count; i++) {
 		struct vine_graph_mount *mount = node->outputs.items[i];
@@ -921,7 +906,9 @@ void vine_graph_executor_complete_node(struct vine_graph_executor *e, struct vin
 			vine_graph_id_queue_push(&e->removable, node->node_id);
 		}
 	}
-	vine_graph_executor_recount(e, node);
+	if (node->outputs.count == 0) {
+		vine_graph_executor_log_node(e, node);
+	}
 	vine_graph_output_reader_end(&e->outputs, node);
 	vine_graph_output_changed(&e->outputs, node);
 	vine_graph_executor_release(e);

@@ -62,11 +62,15 @@ int vine_graph_file_is_large(struct vine_file *file)
 /* Change the state of an output. Every change goes through here, so the counts are always right. */
 static void vine_graph_output_set_state(struct vine_graph_outputs *o, struct vine_graph_mount *output, vine_graph_output_state_t state)
 {
+	struct vine_graph_node *node = output->node;
+	int stored = (state == VINE_GRAPH_OUTPUT_STORED) - (output->state == VINE_GRAPH_OUTPUT_STORED);
 	o->pending -= vine_graph_output_is_pending(output);
-	output->node->stored_outputs -= output->state == VINE_GRAPH_OUTPUT_STORED;
 	output->state = state;
 	o->pending += vine_graph_output_is_pending(output);
-	output->node->stored_outputs += output->state == VINE_GRAPH_OUTPUT_STORED;
+	node->stored_outputs += stored;
+	if (node->state == VINE_GRAPH_NODE_DONE) {
+		o->exposed -= stored;
+	}
 }
 
 /*************************************************************/

@@ -10,7 +10,7 @@ order, and when the outputs of a node are deleted. It only keeps states, queues,
 happened, with the events below, and carries out what it decides, so it calls neither the vault, nor the journal, nor the
 Manager.
 
-Where the copy of an output stands:
+These are the states of the copy of an output.
 
  PLAIN -----> QUEUED --> ASKED ----> STORED
    |          ^ |  ^      | ^  \
@@ -21,7 +21,7 @@ An output goes back to PLAIN when its copy is withdrawn, because the node is rel
 when the output is lost before it was copied. A copy that a read brought makes any output STORED, and the vault may
 refuse any output that it was asked for.
 
-When a node is released, once its task succeeded:
+This is what happens to a node whose task succeeded.
 
  who needs it | all STORED | some pending | some neither STORED nor pending
  -------------+------------+--------------+--------------------------------
@@ -106,6 +106,7 @@ struct vine_graph_outputs {
 	int paused;			// holds of the frontend, during which nodes are listed and not judged
 
 	int64_t pending; // outputs that wait for a copy, from QUEUED to ASKED
+	int64_t exposed; // outputs of nodes that are done of which the vault has no copy, counted with each change of either state
 };
 
 /* Start without outputs and with the default settings. The graph is borrowed. */

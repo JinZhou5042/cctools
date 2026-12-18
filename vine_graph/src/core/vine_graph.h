@@ -113,20 +113,20 @@ struct vine_graph_node {
 	struct vine_graph_array parents;  // borrowed producers of input files, set by vine_graph_link_node
 	struct vine_graph_array children; // borrowed submitted consumers of output files, which grow as the graph grows
 
-	unsigned asked : 1;	    // runs again because the frontend asked for it after its release
-	unsigned let_go : 1;	    // the frontend no longer needs the node, which is removed once every child was removed
-	unsigned wanted : 1;	    // the frontend asked for its outputs and may ask again, so they are kept until it lets go
-	unsigned has_reader : 1;    // a node that reads it and is not hidden was submitted at some time
-	unsigned reading : 1;	    // submitted and not finished, so counted in each parent's readers
-	unsigned unfit : 1;	    // waited for more than the largest Worker had at the last check
-	unsigned runner : 1;	    // its command runs a function of the frontend and reports as a call of the library does
-	unsigned open : 1;	    // a client node whose step or second submission is still to come, so it has no task
-	unsigned stepped : 1;	    // its step was handed to the frontend, or queued for it
-	unsigned keyed : 1;	    // a later run knows it by a key, which only a run with a journal gives
-	unsigned read_again : 1;    // it has a key, and something that a later run does again read it
-	unsigned sync_wait : 1;	    // completed under checkpoint-sync and not anchored yet, so its children still count it as a
-				    // parent that has not completed (remaining_parents) and none of them starts
-	unsigned listed : 1;	    // on the list of nodes that the release rule judges next
+	unsigned asked : 1;	 // runs again because the frontend asked for it after its release
+	unsigned let_go : 1;	 // the frontend no longer needs the node, which is removed once every child was removed
+	unsigned wanted : 1;	 // the frontend asked for its outputs and may ask again, so they are kept until it lets go
+	unsigned has_reader : 1; // a node that reads it and is not hidden was submitted at some time
+	unsigned reading : 1;	 // submitted and not finished, so counted in each parent's readers
+	unsigned unfit : 1;	 // waited for more than the largest Worker had at the last check
+	unsigned runner : 1;	 // its command runs a function of the frontend and reports as a call of the library does
+	unsigned open : 1;	 // a client node whose step or second submission is still to come, so it has no task
+	unsigned stepped : 1;	 // its step was handed to the frontend, or queued for it
+	unsigned keyed : 1;	 // a later run knows it by a key, which only a run with a journal gives
+	unsigned read_again : 1; // it has a key, and something that a later run does again read it
+	unsigned sync_wait : 1;	 // completed under checkpoint-sync and not anchored yet, so its children still count it as a
+				 // parent that has not completed (remaining_parents) and none of them starts
+	unsigned listed : 1;	 // on the list of nodes that the release rule judges next
 
 	int linked_inputs;	    // inputs whose producers vine_graph_link_node() linked
 	int remaining_parents;	    // parents not completed yet
@@ -134,7 +134,6 @@ struct vine_graph_node {
 	int failures;		    // failed attempts, bounded by the executor's retry limit
 	int stored_outputs;	    // outputs of which the vault has a copy
 	int settled_children;	    // the release rule's check: every child before this index was settled when checked
-	int exposed;		    // outputs the executor counts as exposed: completed, neither anchored nor released
 	int readers;		    // submitted children that have not finished, before which large checkpoints wait
 	int exit_code;		    // exit status of the last attempt of its command, or 0
 	uint64_t execution_time_us; // latest successful execution time on a Worker
