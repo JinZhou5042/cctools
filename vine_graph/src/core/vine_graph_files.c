@@ -79,7 +79,7 @@ int vine_graph_name_files(struct vine_graph_input *inputs, int count, const char
 	enum { LONGEST = 255 };
 	struct hash_table *uses = hash_table_create(0, 0); // name -> how many files would take it, and whether one was given it
 	char **bases = xxcalloc(count + 1, sizeof(*bases));
-	char(*names)[LONGEST + 1] = xxcalloc(count + 1, sizeof(*names));
+	char (*names)[LONGEST + 1] = xxcalloc(count + 1, sizeof(*names));
 	char *error = NULL;
 	for (int i = 0; i < count && !error; i++) {
 		const char *given = vine_graph_given(inputs[i].task_path);

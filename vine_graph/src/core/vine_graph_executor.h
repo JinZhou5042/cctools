@@ -18,26 +18,30 @@
  *     w = vine_graph_executor_watch(e, 0);
  *     vine_graph_watch_add(w, node);
  *     while (vine_graph_watch_next(w, 1000, &node) == VINE_GRAPH_WAIT_TIMEOUT) look whether to stop;
- *     while ((how = vine_graph_executor_read(e, node, 0, VINE_GRAPH_READ_KEEP, 1000, &data)) == VINE_GRAPH_WAIT_TIMEOUT) look whether to stop;
+ *     do how = vine_graph_executor_read(e, node, 0, VINE_GRAPH_READ_KEEP, 1000, &data);
+ *     while (how == VINE_GRAPH_WAIT_TIMEOUT), and look whether to stop;
  *     if (how == VINE_GRAPH_WAIT_DONE) use data and call vine_graph_data_free(&data);
  *     if (how == VINE_GRAPH_WAIT_FAILED) vine_graph_executor_get_failure(e, node, &failure);
+ *
  *     vine_graph_watch_delete(w);
  *     vine_graph_executor_drop(e, node);
  *     vine_graph_executor_stop(e);
  *     join the thread;
  *     vine_graph_executor_delete(e);
  *
- * Threads. vine_graph_executor_run() belongs to one thread, which it keeps until the executor is stopped, and which
- * alone uses the Manager meanwhile. Every other call may come from any thread at any time, and successive calls of one
- * logical thread may come from different threads of the system, since nothing is kept per thread. A call that has no
- * timeout takes a few microseconds and never waits for the Manager.
+ * The program vine_graph/src/examples/vine_graph_example.c is a whole frontend.
+ *
+ * Threads. vine_graph_executor_run() belongs to one thread, any one, which it keeps until the executor is stopped, and
+ * which alone uses the Manager meanwhile. Every other call may come from any thread at any time, and successive calls
+ * of one logical thread may come from different threads of the system, since nothing is kept per thread. A call that
+ * has no timeout takes a few microseconds and never waits for the Manager.
  *
  * Waiting. A call with a timeout in milliseconds ends when what it waits for happened, when the time passed, when the
- * run is over, or when its thread got a signal, and says which (vine_graph_wait_t). At a timeout or a signal the frontend
- * looks at whatever its runtime wants it to look at and calls again. A runtime that cannot interrupt a thread in C waits
- * in slices as short as it wants to react. The timeout 0 only looks. The executor handles no signal, installs no
- * handler, and never ends the process. The child of a fork shares nothing with the run, so there every call does
- * nothing and returns failure at once.
+ * run is over, or when its thread got a signal, and says which (vine_graph_wait_t). At a timeout or a signal the
+ * frontend looks at whatever its runtime wants it to look at and calls again. A runtime that cannot interrupt a thread
+ * in C waits in slices as short as it wants to react, or uses vine_graph_watch_get_fd(). The timeout 0 only looks. The
+ * executor handles no signal, installs no handler, and never ends the process. The child of a fork shares nothing with
+ * the run, so there every call does nothing and returns failure at once.
  *
  * Ids. Nodes are numbers that the executor gives, starting from one. Zero means failure. They are valid only
  * for the executor that gave them, and they are never used again.
@@ -62,9 +66,11 @@
  *
  * Runners. There are three ways to run a node, and one graph may mix them. In each, the task starts in an empty
  * directory of its own on the Worker, which holds the inputs of the node under the names that the submission gave them,
- * and must leave there every output under its name. An input may be read only. A node succeeds when its task exited
- * with status 0 and every output exists, and the outputs of an attempt that failed are never used. All that the task
- * wrote to its standard output and standard error becomes the message of a failure, and is dropped otherwise.
+ * and must leave there every output under its name. A name may hold a slash, and its directories are then made for an
+ * input. An input may be read only, a file keeps its permission to be executed, and bytes have it. A node succeeds when
+ * its task exited with status 0 and every output exists, and the outputs of an attempt that failed are never used. All
+ * that the task wrote to its standard output and standard error becomes the message of a failure, and is dropped
+ * otherwise.
  *
  * 1. A command of the user, which is a shell script. What it prints to its standard output is the first output of the
  *    node, so the message of a failure holds only its standard error. A status other than 0 fails the node as COMMAND with
@@ -78,9 +84,10 @@
  *    in a way that should be tried again if the profile has retries left, or with any other status from 1 to 127 when
  *    it should not. Both fail as FUNCTION. A signal that kills it fails the node as SIGNAL.
  * 3. A call of one function of a TaskVine library, which stays loaded on the Worker, so a task starts without starting
- *    a program. The node has no command. The library gets the name of the function and no arguments, so what to run is
- *    an input too, under a name on which the frontend and its library agreed. The process of the call exits as a runner
- *    does.
+ *    a program. The node has no command, and a call that runs is never stopped. Past its time limit or cancelled, it
+ *    still keeps its cores until it returns. The library gets the name of the function and no arguments, so what to run
+ *    is an input too, under a name on which the frontend and its library agreed. The process of the call exits as a
+ *    runner does.
  *
  * A task finds the cores that it requested in the variable CORES, which a program that starts threads should respect, and
  * the memory in MEMORY if it requested any. The names infile and outfile and names that start with .taskvine.,
@@ -103,23 +110,23 @@
  * frontend gives the digest with the node (vine_graph_task.digest). It is any string that is the same in every run as
  * long as the node runs the same, and different otherwise. It covers the command, or the code of the function and its
  * arguments, every input that is given as bytes, every file in vine_graph_executor_get_directory(), and for a client
- * node all that its step reads besides its inputs. It says where each input is used, as in "the second argument is the third input", but not what the input
- * holds, since the executor takes care of that. A local file counts as the same while its path, size, and time of
- * change are, a directory while those of its files are, and a URL while its address is. The name and the profile of a
- * node do not count. Equal nodes, such as ten simulations without a seed, are told apart by the order in which they
- * are submitted, so a frontend submits in the same order in every run as far as it can. Nodes that are submitted
- * while the step of a client node is done name that node (vine_graph_task.step), which makes the order of steps
- * irrelevant.
+ * node all that its step reads besides its inputs. It says where each input is used, as in "the second argument is the
+ * third input", but not what the input holds, since the executor takes care of that. A local file counts as the same
+ * while its path, size, and time of change are, a directory while those of its files are, and a URL while its address
+ * is. The name and the profile of a node do not count. Equal nodes, such as ten simulations without a seed, are told
+ * apart by the order in which they are submitted, so a frontend submits in the same order in every run as far as it
+ * can. Nodes that are submitted while the step of a client node is done name that node (vine_graph_task.step), which
+ * makes the order of steps irrelevant.
  *
  * A node without a digest runs in every run, and so does every node that reads one. The steps of client nodes are done
  * again in every run, and their second submission completes at once when an earlier run completed it. When the program
  * ended as it should, the frontend calls vine_graph_executor_finish() before vine_graph_executor_stop(), and the
  * directory is emptied unless a node failed. In any other case it stays. Without that option, all of this has no effect.
  *
- * Strings and structures. What a call is given is copied before it returns. What a call returns through a structure
- * belongs to the caller when a function is named that frees it, and is otherwise valid as said there. A frontend clears
- * a structure before it fills it, since zero is the default of every member, also of those that a later version adds at
- * the end. */
+ * Strings and structures. An empty string counts as NULL. What a call is given is copied before it returns. What a
+ * call returns through a structure belongs to the caller when a function is named that frees it, and is otherwise valid
+ * as said there. A frontend clears a structure before it fills it, since zero is the default of every member, also of
+ * those that a later version adds at the end. */
 
 #include <stddef.h>
 #include <stdint.h>
@@ -153,8 +160,8 @@ typedef enum {
 				       * sandbox. */
 	VINE_GRAPH_FAILURE_TIMEOUT,   /* It ran longer than the time limit of its profile. */
 	VINE_GRAPH_FAILURE_STEP,      /* The step of a client node failed, or a result that it reads could not be brought. */
-	VINE_GRAPH_FAILURE_OUTPUT     /* It completed, but its Worker cannot send an output, such as a directory with an entry that nobody
-				       * can read. */
+	VINE_GRAPH_FAILURE_OUTPUT     /* It completed, but its Worker cannot send an output, such as a directory with an entry
+				       * that nobody can read. */
 } vine_graph_failure_t;
 
 /* Failures of a node's own task, as bits of vine_graph_profile.retry. */
@@ -173,7 +180,7 @@ typedef enum {
 	VINE_GRAPH_WAIT_TIMEOUT = 0, /* Nothing yet: the time passed, or a signal came. Call again. */
 	VINE_GRAPH_WAIT_DONE,	     /* It happened. */
 	VINE_GRAPH_WAIT_FAILED,	     /* It never will. Only a read ends so, and vine_graph_executor_get_failure() says why. */
-	VINE_GRAPH_WAIT_STOPPED	     /* The run is over: vine_graph_executor_get_error() says why it failed, or returns NULL after a stop. */
+	VINE_GRAPH_WAIT_STOPPED	     /* The run is over. vine_graph_executor_get_error() says why, or NULL after a stop. */
 } vine_graph_wait_t;
 
 /* A Manager of TaskVine, as taskvine.h declares it. */
@@ -188,7 +195,8 @@ struct vine_graph_profile {
 	int cores;	    /* cores, or library slots of a function call, or 0 for one */
 	int64_t memory;	    /* MB of memory the task requests, or 0 for none */
 	int gpus;	    /* GPUs the task requests, or 0 for none; a task without GPUs sees CUDA_VISIBLE_DEVICES empty */
-	int64_t time_limit; /* seconds the task may run, or 0 for no limit; a task past it fails as TIMEOUT */
+	int64_t time_limit; /* seconds the task may run, or 0 for no limit; a task past it fails as TIMEOUT,
+			     * which an idle Worker may notice 5 seconds late */
 	int retries;	    /* new attempts after failures of the task itself that retry covers, 0 for none; when not 0, each
 			     * attempt also fails as WORKERS once it loses its Worker after that many more tries, and otherwise
 			     * a task runs again after a lost Worker without limit */
@@ -219,7 +227,7 @@ struct vine_graph_input {
  * core. */
 struct vine_graph_task {
 	const char *name;		   /* for messages, or NULL */
-	const char *command;		   /* a command line, or NULL to call the function of the library */
+	const char *command;		   /* a script for /bin/sh, or NULL to call the function of the library */
 	struct vine_graph_profile profile; /* what it requests */
 	int flags;			   /* VINE_GRAPH_TASK_* bits */
 	size_t print_limit;		   /* bytes to which the first output of a command is cut, or 0 for all */
@@ -368,8 +376,9 @@ struct vine_graph_executor *vine_graph_executor_create(struct vine_manager *mana
 int vine_graph_executor_set_library(struct vine_graph_executor *e, const char *function, const struct vine_graph_task *library);
 
 /* Run the graph until vine_graph_executor_stop(), also while it is empty or failed as a whole, so Workers stay
- * connected and nodes can follow. Then it cancels what still runs, undeclares every file, and ends a Manager that
- * vine_graph_executor_open() made, with its directory. Other files of the frontend stay. */
+ * connected and nodes can follow. Then it stops the tasks that still run, whose nodes stay RUNNING for ever, undeclares
+ * every file, and ends a Manager that vine_graph_executor_open() made, with its directory. Other files of the frontend
+ * stay. */
 void vine_graph_executor_run(struct vine_graph_executor *e);
 
 /* Say that the program ended as it should, so no later run goes on from this one. When the run ends, its resume_path is
@@ -377,8 +386,9 @@ void vine_graph_executor_run(struct vine_graph_executor *e);
  * can go on from there. Without resume_path it does nothing. */
 void vine_graph_executor_finish(struct vine_graph_executor *e);
 
-/* End the run and every wait. It does not wait for vine_graph_executor_run() to return, which the frontend does before
- * it deletes a Manager of its own. Afterwards nodes still tell how they ended, and every other call fails. */
+/* End the run and every wait. Those and all later ones return VINE_GRAPH_WAIT_STOPPED. It does not wait for
+ * vine_graph_executor_run() to return, which the frontend does before it deletes a Manager of its own. Afterwards nodes
+ * still tell how they ended, and every other call fails. */
 void vine_graph_executor_stop(struct vine_graph_executor *e);
 
 /* Free an executor whose run returned or never began, after its watches. No thread may use it anymore. */
