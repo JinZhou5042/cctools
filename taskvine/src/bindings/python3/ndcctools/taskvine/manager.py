@@ -595,6 +595,24 @@ class Manager(object):
         return cvine.vine_disable_peer_transfers(self._taskvine)
 
     ##
+    # Enable recovery tasks, which run again the tasks whose temporary files were lost. On by default.
+    # Applies to tasks submitted from now on.
+    #
+    # @param self Reference to the current manager object.
+    def enable_recovery_tasks(self):
+        return cvine.vine_enable_recovery_tasks(self._taskvine)
+
+    ##
+    # Disable recovery tasks, so that the application recovers lost temporary files.
+    # A task that needs a temporary file that was created and then lost is returned by @ref wait with the result
+    # "input missing". To create the file again, call @ref reset_temp and submit a new task that writes it.
+    # Applies to tasks submitted from now on.
+    #
+    # @param self Reference to the current manager object.
+    def disable_recovery_tasks(self):
+        return cvine.vine_disable_recovery_tasks(self._taskvine)
+
+    ##
     # Change the project name for the given manager.
     #
     # @param self   Reference to the current manager object.

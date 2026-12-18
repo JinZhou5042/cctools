@@ -1268,6 +1268,17 @@ The application deletes each returned recovery task with @ref vine_task_delete.
 By default, recovery tasks are handled internally by the manager. **/
 int vine_enable_external_recovery_handling(struct vine_manager *m);
 
+/** Enable recovery tasks, which run again the tasks whose temporary files were lost. This is the default.
+Applies to tasks submitted from now on. **/
+int vine_enable_recovery_tasks(struct vine_manager *m);
+
+/** Disable recovery tasks, so that the application recovers lost temporary files.
+A task that needs a temporary file that was created and then lost is returned by @ref vine_wait with
+VINE_RESULT_INPUT_MISSING. To create the file again, call @ref vine_temp_reset and submit a new task that writes it.
+New tasks that read the file can be submitted right away, and wait for it.
+Applies to tasks submitted from now on. **/
+int vine_disable_recovery_tasks(struct vine_manager *m);
+
 /** When enabled, resources to tasks in are assigned in proportion to the size
 of the worker. If a resource is specified (e.g. with @ref vine_task_set_cores),
 proportional resources never go below explicit specifications. This mode is most

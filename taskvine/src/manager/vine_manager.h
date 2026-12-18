@@ -187,6 +187,8 @@ struct vine_manager {
 	int worker_source_max_transfers;
 	int worker_source_max_checkpoints; /* Checkpoints that one worker sends to the data service at once. */
 
+	int recovery_tasks_enabled;        /* If true, lost temp files are created again by recovery tasks. Otherwise, tasks that need them are returned. */
+
 	/* Hungry call optimization */
 	timestamp_t time_last_hungry;      /* Last time vine_hungry_computation was called. */
 	int tasks_to_sate_hungry;          /* Number of tasks that would sate the queue since last call to vine_hungry_computation. */
