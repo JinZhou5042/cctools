@@ -5670,7 +5670,13 @@ static struct vine_task *vine_wait_internal(struct vine_manager *q, int timeout,
 		// or we are still waiting for workers, or all workers are full,
 		// we set the nothing_happened_last_wait_cycle flag so that link_poll waits for some time
 		// the next time around, or return retrieved tasks if there some available.
-		if ((!skip_list_get(q->ready_tasks_cr, NULL) || waiting_for_workers || !vine_schedule_any_worker_has_room(q)) && list_size(q->retrieved_list) < 1) {
+		// With full workers the list is still walked to its end once a second, as tasks in it may have expired.
+		int walked = !skip_list_get(q->ready_tasks_cr, NULL);
+		if (walked) {
+			q->time_last_ready_walk = current_time;
+		}
+		int walked_recently = current_time - q->time_last_ready_walk < ONE_SECOND;
+		if ((walked || waiting_for_workers || (walked_recently && !vine_schedule_any_worker_has_room(q))) && list_size(q->retrieved_list) < 1) {
 			q->nothing_happened_last_wait_cycle = 1;
 		}
 	}
