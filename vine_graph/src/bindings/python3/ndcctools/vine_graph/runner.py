@@ -41,8 +41,8 @@ ctypes.CDLL(_taskvine, mode=os.RTLD_NOW | os.RTLD_GLOBAL)
 from . import vine_graph_capi as capi  # noqa: E402
 from . import library, task as _task_module  # noqa: E402
 from .task import (  # noqa: E402
-    COMMAND_RESULT_LIMIT, Command, Expand, Task, TaskError, _DEFAULT_SETTINGS, _Executable, _Lasting, _LIVE, _NEW,
-    _RUNNING, _Selection, _Symbol, _building, _inherit, _label, _references, _resolve, selection_key,
+    COMMAND_RESULT_LIMIT, Command, Expand, Task, TaskError, _CANCELLED, _DEFAULT_SETTINGS, _Executable, _Lasting, _LIVE,
+    _NEW, _Selection, _Symbol, _building, _inherit, _label, _references, _resolve, selection_key,
 )
 
 # The C functions themselves, without the generated Python wrappers, for the calls of every task.
@@ -568,8 +568,9 @@ class _Runner:
             problem = self._expand_into(task, tasks)
         if problem is not None:
             self._end_step(task._node, capi.VINE_GRAPH_FAILURE_STEP, problem)
-        elif self.state(task) != _RUNNING:
-            # It was cancelled meanwhile, and what it expanded into is cancelled with it.
+        elif self.state(task) == _CANCELLED:
+            # It was cancelled meanwhile, and what it expanded into is cancelled with it. In a resumed run it may also have
+            # completed, since an earlier run did, while some of these tasks still run.
             for child in task._children:
                 child.cancel()
 
