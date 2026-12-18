@@ -168,8 +168,9 @@ static int vine_graph_copy_file(const char *source, const char *target)
 	if (!S_ISREG(info.st_mode)) {
 		return EINVAL;
 	}
+	/* A full disk may end a copy early, which then returns the bytes it wrote. */
 	errno = 0;
-	return copy_file_to_file(source, target) < 0 ? (errno ? errno : EIO) : 0;
+	return copy_file_to_file(source, target) != info.st_size ? (errno ? errno : EIO) : 0;
 }
 
 /* Link a file to a new path, or copy it where links fail, such as across file systems, or when it lasts. Return zero or
