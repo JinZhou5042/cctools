@@ -13,6 +13,12 @@ def _run(node, values):
 def from_dask(dsk):
     """Convert a Dask graph, a dictionary of Dask collections or of tasks by key, into tasks, and return {Dask key:
     Task}, each after the tasks it reads. Give the tasks to run, such as list(tasks.values()), to an Executor."""
+    import dask
+    from packaging.version import Version
+
+    if Version(dask.__version__) < Version("2024.12.0"):
+        raise ImportError(f"from_dask() needs Dask 2024.12.0 or later, and this is Dask {dask.__version__}")
+
     from dask import _task_spec as spec
     from dask.base import is_dask_collection
     from dask.highlevelgraph import HighLevelGraph
