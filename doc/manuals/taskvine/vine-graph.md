@@ -331,6 +331,42 @@ or through others. A module that changed while the Executor was open is not
 trusted, so its tasks run. Tasks whose code imports modules by a computed name
 are never cached.
 
+### Going on after a crash
+
+With `vg.Executor(resume="/scratch/my-run")`, the directory keeps what the same
+program needs to go on if the manager dies, such as when its host runs out of
+memory or its batch job reaches its time limit. Start the program again with the
+same directory. Tasks whose results are safe there do not run again, and neither
+do earlier tasks that nothing needs anymore. Only tasks that had not finished
+run, with the few whose results had not reached the directory yet.
+
+```python
+with vg.Executor(port=9123, resume="/scratch/my-run") as ex:
+    print(ex.run(total_task).result())
+```
+
+- A run that ends well empties the directory. It stays when a task failed, when
+  an exception ended the program, or when the program never closed the Executor.
+  So you can repair a function that failed and start again, and the results it
+  reads are still there.
+- Tasks are known by their code, arguments, and input files, as with `store`. A
+  changed task runs again with everything that reads it. Results that it reads
+  and that were freed already are computed again.
+- A URL counts as unchanged while its address is the same. If the content behind
+  it changed, delete the directory.
+- Results of tasks that are gone from the program stay until a run ends well or
+  you delete the directory, and they count against `vault-disk-limit`. So do
+  results that the program read.
+- Some tasks run in every run. They are tasks that read a `vg.Shared` object or
+  whose code imports modules by a computed name, with everything that reads them,
+  and a message names them. A task that writes a directory runs again while its
+  result is needed, and so does the builder of a `vg.Expand`, but not the tasks
+  it returned.
+- The directory must be empty or come from an earlier run, and one Executor can
+  use it at a time. `resume` cannot be combined with `store` or `local=True`.
+- If the host itself crashes, the last seconds may be lost, and those tasks run
+  again.
+
 ### How long results are kept
 
 Results that were read, and those of tasks nothing reads, are kept while the
@@ -384,6 +420,7 @@ with vg.Executor(local=True) as ex:
 | `library_files` | `None` | Local files sent to workers, as `{local_path: name}`. |
 | `shared` | `None` | Objects loaded once per worker, as `{name: object}`. |
 | `store` | `None` | Directory for results of `cache=True` tasks. |
+| `resume` | `None` | Directory that lets the program go on after the manager died. See [Going on after a crash](#going-on-after-a-crash). |
 | `output_dir` | `./outputs` | Where `task.file(name).path` places files. |
 | `params` | `None` | TaskVine tuning, such as `{"max-retries": 5}`, the failed attempts allowed per task for reasons outside the task. |
 | `ssl`, `staging_path`, `run_info_path`, `run_info_template` | | TLS key and certificate, staging directory, and log location of the manager. |
