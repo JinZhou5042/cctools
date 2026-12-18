@@ -6,7 +6,6 @@
 through one runner, _Remote (remote.py) on TaskVine Workers or _Local (local.py) in this process, whose C executor knows
 how far every task is."""
 
-import collections
 import dataclasses
 import os
 import re
@@ -16,14 +15,11 @@ import weakref
 
 from . import digest as _digest_module, library
 from .task import (
-    CONTENT_LIMIT, CancelledError, Each, Task, TaskError, _CACHE, _CANCELLED, _FAILED, _LIVE, _NoSuchItem,
-    _RUNNING, _Selection, _Symbol, TaskFile, _a, _label, _undeclared,
+    CONTENT_LIMIT, CancelledError, Task, TaskError, _CANCELLED, _FAILED, _LIVE, _NoSuchItem, _RUNNING, _a, _label,
+    _references, _undeclared,
 )
 from .local import _Local
-from .runner import (
-    COMMAND_ERROR_TAIL, _Lock, _Watch, _check_params, _collect, _load_result, _milliseconds, _read_file, _references,
-    capi,
-)
+from .runner import COMMAND_ERROR_TAIL, _Lock, _Watch, _check_params, _load_result, _milliseconds, _read_file, capi
 from .remote import _Remote
 
 # What TaskError.reason says for each kind of failure that C tells apart.
@@ -124,35 +120,15 @@ def _targets(tasks, method):
     Executor.run(), or raise TypeError for anything but a Task or an iterable of Tasks."""
     if isinstance(tasks, Task):
         return True, [tasks]
-    takes = f"Executor.{method}() takes a task or an iterable of tasks, such as vg.Function(f, x) or [a_task, b_task]"
-    if isinstance(tasks, _Symbol):
-        raise TypeError(f"{takes}, not {tasks!r}; {_give_task(tasks)}")
-    if isinstance(tasks, collections.abc.Mapping):
-        raise TypeError(f"{takes}, not a dictionary; give it the tasks, such as list(tasks.values())")
-    if callable(tasks) and getattr(tasks, "__name__", None):
-        raise TypeError(f"{takes}; wrap {tasks.__name__} as vg.Function({tasks.__name__})")
-    if isinstance(tasks, (str, bytes)):
-        raise TypeError(f"{takes}, not {tasks!r}")
     try:
         targets = list(tasks)
     except TypeError:
-        raise TypeError(f"{takes}, not {tasks!r}") from None
+        targets = [tasks]
     for task in targets:
         if not isinstance(task, Task):
-            hint = f"; {_give_task(task)}" if isinstance(task, _Symbol) else ""
-            raise TypeError(f"{takes}, not an iterable that holds {task!r}{hint}")
+            raise TypeError(f"Executor.{method}() takes a task or an iterable of tasks, such as vg.Function(f, x) or "
+                            f"[a_task, b_task], not {task!r}")
     return False, targets
-
-
-def _give_task(symbol):
-    """Return what to do instead of giving Executor.submit() or Executor.run() a selection or a file of a task."""
-    if isinstance(symbol, TaskFile):
-        return "give it the task itself, and read the file from task.file(name)"
-    if isinstance(symbol, _Selection):
-        return "give it the task itself, and select from task.result()"
-    if isinstance(symbol, Each):
-        return "give it the tasks themselves"
-    return "give it a task"
 
 
 class Executor:
@@ -182,10 +158,10 @@ class Executor:
     import them as modules. progress_bar draws a progress bar while run() waits, when standard output is a terminal.
     output_dir holds the directory of the file paths that TaskFile.path returns, which stay after the Executor closed,
     and is made when the first is asked for. params is the escape hatch to TaskVine tuning: settings by name, applied
-    once, whose names follow TaskVine and may change with it. They are those of the graph executor (vine_graph_executor.h)
-    and those of TaskVine Manager tuning. resume is a directory that keeps what the same program needs to go on from
-    there when its process died. ssl, staging_path, run_info_path and run_info_template are passed to the TaskVine
-    Manager. All arguments are keyword-only.
+    once, whose names follow TaskVine and may change with it. They are those of the graph executor
+    (vine_graph_executor.h) and those of TaskVine Manager tuning. resume is a directory that keeps what the same program
+    needs to go on from there when its process died. ssl, staging_path, run_info_path and run_info_template are passed
+    to the TaskVine Manager. All arguments are keyword-only.
 
     Results. The result of a task that can still be asked for without a new task is kept: a task that no task read
     when it was submitted, until a task that reads it is submitted, a task with a declared file that no task reads,
@@ -225,7 +201,7 @@ class Executor:
         runner = self._runner
         if exc_type is not None:
             # A block that raised discards its results.
-            runner.discard()
+            runner.close(remove_all=True)
             return
         try:
             # Tasks that still run finish first.
@@ -328,17 +304,7 @@ class Executor:
         # A with block holds only calls: Python may raise an interrupt at the backward jump of a loop, which the
         # block's clean-up does not cover when the jump follows a branch, and the lock would stay held.
         with self._lock:
-            self._submit_locked(targets)
-
-    def _submit_locked(self, targets):
-        order, readers = _collect(targets, self)
-        if not order:
-            return
-        if self._runner._store is None:
-            for task in order:
-                if task._flags & _CACHE:
-                    raise ValueError(f"{task!r} has cache=True, which needs a store: vg.Executor(store=path)")
-        self._runner.submit(self, order, readers)
+            self._runner.submit(self, targets)
 
     # What finished.
 
@@ -486,7 +452,7 @@ def task_error(task):
     executor = task._executor
     failure = executor._runner.failure(task)
     source = executor._source_of(task, failure)
-    message, reason = failure.message or "it failed", _REASONS.get(failure.kind)
+    message, reason = failure.message, _REASONS.get(failure.kind)
     exception = library.load_exception(failure.data)
     exit_code = failure.exit_code if failure.exit_code >= 0 else None
     task_label, source_label = _label(task), _label(source)

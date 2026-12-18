@@ -21,6 +21,7 @@ when that process is gone.
 
 import collections
 import dis
+import functools
 import hashlib
 import importlib.machinery
 import importlib.util
@@ -30,13 +31,12 @@ import os
 import shutil
 import sys
 import sysconfig
-import threading
 import time
 import types
 
 import cloudpickle
 
-from .task import URL, Command, Expand, File, Shared, _EachRef, _FileRef, _Ref, _kind, _plain, replace_symbols
+from .task import Command, Expand, _Packed, _Symbol, _references
 from . import library
 
 # What the key covers besides the task: the format of the key, and the Python and cloudpickle that serialize it.
@@ -250,6 +250,7 @@ class Keys:
 
     def __init__(self, library_files=None):
         self._modules = _Modules()
+        self._noticed = set()
         files = []
         for path, name in (library_files or {}).items():
             # Tasks may read such a file without naming it, unless it is a module, which counts where it is imported.
@@ -270,27 +271,18 @@ class Keys:
             raise NotCacheable(f"it cannot be serialized: {error}") from None
         return hashlib.sha256(data + repr(self._modules.files(modules)).encode()).hexdigest()
 
+    def notice(self, task, what, reason):
+        """Say what happens to tasks of a function or command line, and why, once for each."""
+        func = task._func
+        name = func if type(func) is str else getattr(func, "__name__", None)
+        if name not in self._noticed:
+            self._noticed.add(name)
+            print(f"vine_graph: tasks of {name} {what}: {reason}", file=sys.stderr, flush=True)
+
     def key(self, task, key_of):
         """Return the key of a task, or raise NotCacheable. key_of(parent) returns the key of a task that it reads, or
         raises NotCacheable."""
-        parents = {parent.key: parent for parent in task._parents}
-
-        def replace(ref):
-            kind = type(ref)
-            if kind is _Ref:
-                return _Read("task", key_of(parents[ref.key]), ref.steps)
-            if kind is _FileRef:
-                return _Read("task file", key_of(parents[ref.key]), ref.path)
-            if kind is _EachRef:
-                return _Read("each", None, tuple(replace(each) for each in ref.refs))
-            if kind is File:
-                return _Read("file", None, self.file_key(task, ref))
-            if kind is URL:
-                return self.url_key(ref)
-            if kind is Shared:
-                raise NotCacheable("it reads a shared object")
-            raise NotCacheable(f"it reads {ref!r}")
-
+        read = functools.partial(self._read, task, _references(task), key_of)
         command = isinstance(task, Command)
         values = [None if command else task._func, *task._args, *task._kwargs.values()]
         parts = [self._base, task._func if command else None, tuple(task._outputs or ()), len(task._args), tuple(task._kwargs)]
@@ -303,21 +295,38 @@ class Keys:
                 parts.append(("again", first[id(value)]))
             else:
                 try:
-                    parts.append(self.value_key(value, replace))
+                    parts.append(self.value_key(value, read))
                 except NotCacheable as error:
                     problem = problem or str(error)
         if problem is not None:
             raise NotCacheable(problem)
         return hashlib.sha256(repr(parts).encode("utf-8", "surrogatepass")).hexdigest()
 
-    def value_key(self, value, replace):
-        """Return what the key takes of an argument, whose symbols replace() stands in for."""
-        return self.digest(replace_symbols((value,), replace, _plain))
+    def _read(self, task, parents, key_of, wire):
+        """Return what stands in for a tuple in the arguments of a task."""
+        kind, what, *rest = wire
+        if kind == "result" or kind == "output":
+            return _Read(kind, key_of(parents[what]), *rest)
+        if kind == "each":
+            return _Read(kind, None, tuple(self._read(task, parents, key_of, each) for each in what))
+        if kind == "input":
+            return _Read(kind, None, self.file_key(task, what, *rest))
+        if kind == "url":
+            return self.url_key(what, *rest)
+        raise NotCacheable("it reads a shared object")
 
-    def file_key(self, task, file):
-        return _file_key(file.path, file.name)
+    def value_key(self, value, read):
+        """Return what the key takes of an argument, for whose symbols read() gives what stands in."""
+        if isinstance(value, _Symbol):
+            value = read(value._wire())
+        elif type(value) is _Packed:
+            value = value.load(read)
+        return self.digest(value)
 
-    def url_key(self, url):
+    def file_key(self, task, path, name):
+        return _file_key(path, name)
+
+    def url_key(self, url, name):
         raise NotCacheable("it reads a URL, whose content may change")
 
 
@@ -329,28 +338,22 @@ class Digests(Keys):
     def __init__(self, library_files, staged):
         super().__init__(library_files)
         self._staged = staged
-        self._noticed = set()
 
     def of(self, task):
         """Return the digest of a task, or None for a task that runs again in every run, which is said once for each
         function or command line."""
-        places = {parent.key: place for place, parent in enumerate(task._parents)}
+        places = {parent: place for place, parent in enumerate(task._parents)}
         try:
-            key = self.key(task, lambda parent: places[parent.key])
+            key = self.key(task, places.__getitem__)
         except (NotCacheable, OSError) as error:
-            func = task._func
-            name = func if type(func) is str else getattr(func, "__name__", None)
-            if name not in self._noticed:
-                self._noticed.add(name)
-                print(f"vine_graph: tasks of {name} run again in a later run: {error}", file=sys.stderr, flush=True)
+            self.notice(task, "run again in a later run", error)
             return None
-        return hashlib.sha256(repr((key, _kind(task).__name__, tuple(task._chains or ()))).encode()).hexdigest()
+        return hashlib.sha256(repr((key, type(task).__name__, tuple(task._chains or ()))).encode()).hexdigest()
 
-    def value_key(self, value, replace):
-        replaced = replace_symbols((value,), replace, _plain)[0]
-        staged = self._staged(value) if replaced is value else None
+    def value_key(self, value, read):
+        staged = None if isinstance(value, (_Symbol, _Packed)) else self._staged(value)
         if staged is None:
-            return self.digest(replaced)
+            return super().value_key(value, read)
         # Tasks run the staged copy, so a later change of the object does not matter.
         if staged.digest is None:
             try:
@@ -361,12 +364,12 @@ class Digests(Keys):
             raise NotCacheable(str(staged.digest))
         return staged.digest
 
-    def file_key(self, task, file):
+    def file_key(self, task, path, name):
         # A builder reads its files in this process, so C does not see them.
-        return super().file_key(task, file) if _kind(task) is Expand else (file.path, file.name)
+        return super().file_key(task, path, name) if isinstance(task, Expand) else (path, name)
 
-    def url_key(self, url):
-        return _Read("url", None, (url.url, url.name))
+    def url_key(self, url, name):
+        return _Read("url", None, (url, name))
 
 
 # Values whose repr() tells all.
@@ -374,8 +377,8 @@ _LITERALS = frozenset((int, float, bool, complex, type(None), str, bytes))
 
 
 class Store:
-    """A store directory, which one Executor reads and writes. Keys are made in the thread that submits; entries are
-    written by a thread of the store, so a miss costs the run nothing while its outputs are copied."""
+    """A store directory, which one Executor reads and writes. Keys are made by the threads that submit, one at a time,
+    and entries are written by the thread of the steps, so a miss costs the run nothing while its outputs are copied."""
 
     def __init__(self, path, library_files=None):
         self._keys = Keys(library_files)
@@ -384,9 +387,7 @@ class Store:
         self.hits = 0
         self.stored = 0
         self.not_cacheable = 0
-        self._noticed = set()
         self._numbers = itertools.count(1)
-        self._lock = threading.Lock()
         self._remove_interrupted()
 
     def _remove_interrupted(self):
@@ -429,14 +430,8 @@ class Store:
 
     def notice(self, task, reason):
         """Count a task of cache=True without a key, and say why once per function or command line."""
-        func = task._func
-        with self._lock:
-            self.not_cacheable += 1
-            name = func if type(func) is str else getattr(func, "__name__", None)
-            if name in self._noticed:
-                return
-            self._noticed.add(name)
-        print(f"vine_graph: tasks of {name} are not cached: {reason}", file=sys.stderr, flush=True)
+        self.not_cacheable += 1
+        self._keys.notice(task, "are not cached", reason)
 
     # Entries.
 
@@ -448,8 +443,7 @@ class Store:
         for path in outputs:
             if not os.path.lexists(os.path.join(directory, FILES, path)):
                 return None
-        with self._lock:
-            self.hits += 1
+        self.hits += 1
         return directory
 
     @staticmethod
@@ -499,8 +493,7 @@ class Store:
         except BaseException:
             shutil.rmtree(temporary, ignore_errors=True)
             raise
-        with self._lock:
-            self.stored += 1
+        self.stored += 1
         return True
 
     def summary(self):

@@ -12,7 +12,6 @@ import contextlib
 import ctypes
 import errno
 import importlib.util
-import io
 import math
 import os
 import queue
@@ -42,9 +41,8 @@ ctypes.CDLL(_taskvine, mode=os.RTLD_NOW | os.RTLD_GLOBAL)
 from . import vine_graph_capi as capi  # noqa: E402
 from . import digest as _digest_module, library, task as _task_module  # noqa: E402
 from .task import (  # noqa: E402
-    COMMAND_RESULT_LIMIT, URL, Command, File, Task, TaskError, _CACHE, _DEFAULT_OPTIONS, _Executable, _FileRef,
-    _Lasting, _LIVE, _NEW, _RUNNING, _Ref, _builder_runs, _inherit, _kind, _label, _live_label,
-    selection_key,
+    COMMAND_RESULT_LIMIT, Command, Task, TaskError, _DEFAULT_SETTINGS, _Executable, _Lasting, _LIVE, _NEW, _RUNNING, _Selection,
+    _Symbol, _building, _inherit, _label, _references, _resolve, selection_key,
 )
 
 # The C functions themselves, without the generated Python wrappers, for the calls of every task.
@@ -54,35 +52,25 @@ _capi = capi._vine_graph_capi
 # and otherwise the thread sees it after this time.
 WAIT_SLICE = 500
 
-
 # Characters of standard error that the TaskError of a failed command keeps, from its end.
 COMMAND_ERROR_TAIL = 4096
-
 
 # The directory in the run directory for what goes at close in any case, which a local runner has.
 _WORK = ".tasks"
 
-# The Python code that the shell of a command task runs to read str() of a Python task's result, which the result file
-# holds serialized. Workers run it with the python3 of their environment, and local runs with this interpreter.
-_STR_RESULT = 'import sys, cloudpickle; sys.stdout.write(str(cloudpickle.load(open(sys.argv[1], "rb"))["Result"]))'
-# The Python code that reads str() of a selection that its producer wrote to a file (library.save_selection()), and
-# the code that selects from a whole result, that of a Python task or the text of a command, by the selection steps,
-# serialized and encoded in base64. A selection that the result lacks raises in the command, as in a Python task.
-_STR_SELECTION = ("import sys; from ndcctools.vine_graph import library; "
-                  "sys.stdout.write(str(library.load_selection(sys.argv[1])))")
-_STR_SELECTED = ("import base64, sys, cloudpickle; from ndcctools.vine_graph import library; "
-                 "value = (library.load_text_result if sys.argv[2] == 'text' else library.load_result)(sys.argv[1]); "
-                 "sys.stdout.write(str(library._select(value, cloudpickle.loads(base64.b64decode(sys.argv[3])))))")
+# The Python code that the shell of a command task runs to read str() of the whole result of a Python task, which loads
+# only cloudpickle, and of anything else (library.print_value()). Workers run it with the python3 of their environment,
+# and local runs with this interpreter.
+_PRINT_RESULT = 'import sys, cloudpickle; sys.stdout.write(str(cloudpickle.load(open(sys.argv[1], "rb"))["Result"]))'
+_PRINT_VALUE = "from ndcctools.vine_graph import library; library.print_value()"
 
 
 class _Lock(_thread.RLock):
     """The reentrant lock of an Executor's shared state, which a KeyboardInterrupt never leaves held.
 
     Python raises an interrupt in the main thread after a built-in call returns, so with the built-in lock an interrupt
-    right after a with statement took the lock, or right after Condition.wait() released it, leaves it held for good,
-    and close() waits for the background thread forever. This lock gives the lock back when an interrupt stops the call
-    that took it, and takes it back when one stops the release for a wait. Use it in with statements, not through the
-    Condition, whose own __enter__ and __exit__ an interrupt may stop before they reach the lock."""
+    right after a with statement took the lock leaves it held for good, and close() waits for the background thread
+    forever. This lock gives the lock back when an interrupt stops the call that took it."""
 
     __slots__ = ()
 
@@ -103,98 +91,6 @@ class _Lock(_thread.RLock):
             raise
         return True
 
-    def _release_save(self):
-        count = self._recursion_count()
-        try:
-            return _thread.RLock._release_save(self)
-        except BaseException:
-            # Condition.wait() releases the lock before its block that takes it back, and the with block around the
-            # wait releases it again.
-            if not self._is_owned():
-                for _ in range(count):
-                    self.acquire()
-            raise
-
-
-def _written_size(data):
-    """Return the bytes of a piece that a pickler writes: bytes, or, for a large buffer such as the data of a NumPy
-    array or a bytearray, a pickle.PickleBuffer, which has no len()."""
-    if isinstance(data, bytes):
-        return len(data)
-    with memoryview(data) as view:
-        return view.nbytes
-
-
-class _Pickler:
-    """The cloudpickle Picklers of the thread that creates them, reused for every object that thread serializes,
-    because constructing one costs more than pickling a small object such as a manifest. dump() writes to a target,
-    and dumps() returns bytes. Each dump starts and ends with an empty memo, so a Pickler keeps no object alive. Other
-    threads, and a dump nested in another, use a Pickler of their own.
-
-    A memo table keeps the capacity of its largest dump, and clearing it touches every slot, so a Pickler whose dump
-    wrote more than LARGE_DUMP bytes, about 1,000 memo entries at most, is replaced by a new one."""
-
-    LARGE_DUMP = 1 << 12
-
-    def __init__(self):
-        self._thread = threading.get_ident()
-        self._target = None
-        self._busy = False
-        self._written = 0
-        self._stream_pickler = cloudpickle.Pickler(self, protocol=cloudpickle.DEFAULT_PROTOCOL)
-        self._buffer = io.BytesIO()
-        self._bytes_pickler = cloudpickle.Pickler(self._buffer, protocol=cloudpickle.DEFAULT_PROTOCOL)
-
-    def write(self, data):
-        self._written += _written_size(data)
-        return self._target.write(data)
-
-    def dump(self, value, target):
-        if self._busy or threading.get_ident() != self._thread:
-            cloudpickle.dump(value, target, protocol=cloudpickle.DEFAULT_PROTOCOL)
-            return
-        self._target = target
-        self._written = 0
-        try:
-            self._run(self._stream_pickler, value)
-        finally:
-            self._target = None
-            if self._written > self.LARGE_DUMP:
-                self._stream_pickler = cloudpickle.Pickler(self, protocol=cloudpickle.DEFAULT_PROTOCOL)
-
-    def dumps(self, value):
-        if self._busy or threading.get_ident() != self._thread:
-            return cloudpickle.dumps(value, protocol=cloudpickle.DEFAULT_PROTOCOL)
-        buffer = self._buffer
-        # An interrupt may have ended an earlier dump between its own clean-up steps, so the buffer is emptied first:
-        # leftover bytes would otherwise come first in the result, and the reader would load an earlier manifest.
-        buffer.seek(0)
-        buffer.truncate()
-        try:
-            self._run(self._bytes_pickler, value)
-            return buffer.getvalue()
-        finally:
-            large = buffer.tell() > self.LARGE_DUMP
-            buffer.seek(0)
-            buffer.truncate()
-            if large:
-                self._buffer = io.BytesIO()
-                self._bytes_pickler = cloudpickle.Pickler(self._buffer, protocol=cloudpickle.DEFAULT_PROTOCOL)
-
-    def _run(self, pickler, value):
-        self._busy = True
-        # The memo is cleared before each dump too: an interrupt between the clean-up steps of an earlier dump may have
-        # left it filled, and a dump that refers to memo entries of another pickle loads wrong objects or fails.
-        pickler.clear_memo()
-        pickler.globals_ref = {}
-        try:
-            pickler.dump(value)
-        finally:
-            self._busy = False
-            pickler.clear_memo()
-            # cloudpickle shares the globals of functions it pickles by value within one pickle.
-            pickler.globals_ref = {}
-
 
 # Held while a runner makes its run directory, which threads that ask for file paths may do at once, or removes an empty
 # output directory, in which another one may be about to make its own.
@@ -213,54 +109,33 @@ def _check_owner(task, executor):
                      f"the tasks it reads")
 
 
-# Marks a task that _collect() did not reach yet.
-_UNSEEN = object()
-
-
 def _collect(targets, executor):
-    """Return (order, readers) for tasks that executor is to make live: order lists the tasks among targets, and
-    among the tasks they read, directly or through others, that are not live, each once and after the tasks it reads,
-    and readers maps each of them to the list of the tasks of order that read it, or to None. A live task ends the
-    walk, since the tasks it reads are live, and one of another Executor raises. The walk keeps its own stack, so a
-    chain of any depth is walked, and it visits each new task and each of its arguments once."""
+    """Return (order, readers) for tasks that executor is to make live: order lists the tasks among targets, and among
+    the tasks they read, directly or through others, that are not live, each once and after the tasks it reads, and
+    readers maps each of them to the list of the tasks of order that read it. A live task ends the walk, since the tasks
+    it reads are live, and one of another Executor raises. The walk keeps its own stack, so a chain of any depth is
+    walked, and it visits each new task and each of its arguments once."""
     order = []
     readers = {}
-    for target in targets:
-        if target._flags & _LIVE:
-            _check_owner(target, executor)
-            continue
-        if target in readers:
-            continue
-        readers[target] = None
-        stack = [(target, iter(target._parents))]
-        while stack:
-            task, parents = stack[-1]
-            for parent in parents:
-                if parent._flags & _LIVE:
-                    _check_owner(parent, executor)
-                    continue
-                known = readers.get(parent, _UNSEEN)
-                if known is _UNSEEN:
-                    readers[parent] = [task]
-                    stack.append((parent, iter(parent._parents)))
-                    break
-                if known is None:
-                    readers[parent] = [task]
-                else:
-                    known.append(task)
-            else:
-                stack.pop()
+    stack = [(None, iter(targets))]
+    while stack:
+        task, parents = stack[-1]
+        for parent in parents:
+            if parent._flags & _LIVE:
+                _check_owner(parent, executor)
+                continue
+            known = readers.get(parent)
+            if known is None:
+                readers[parent] = [] if task is None else [task]
+                stack.append((parent, iter(parent._parents)))
+                break
+            if task is not None:
+                known.append(task)
+        else:
+            stack.pop()
+            if task is not None:
                 order.append(task)
     return order, readers
-
-
-def _no_shared(name):
-    raise TypeError("the builder of an Expand runs in this process, where vg.Shared objects are not loaded")
-
-
-def _references(task):
-    """Return {key: Task} of the tasks a task reads, by the keys that the references in its arguments hold."""
-    return {parent.key: parent for parent in task._parents}
 
 
 class _Watch:
@@ -320,6 +195,9 @@ def _close_open_runners():
             pass
 
 
+_NO_CONTEXT = contextlib.nullcontext()
+
+
 class _Runner:
     """What both runners share: the C executor, the submission of tasks, the steps that this process does for the run,
     the run directory, and how sandboxes name files. A subclass says what a task runs (_plan()), and what a step is
@@ -332,23 +210,25 @@ class _Runner:
     # The name of the thread that does the steps, and what it does first.
     _step_role = "vine-graph-steps"
     _set_up_steps = None
+    _task_lock = _NO_CONTEXT  # held while a function of the program runs in this process
+    _digests = None  # makes what a later run knows tasks by (vine_graph_task.digest), or None
     _executor = None  # opaque C executor, until the runner is collected
     _released = True  # nothing is left to close
 
     def __init__(self, output_dir, shared, store):
-        self._closed = False  # takes no more calls
+        self.closed = False  # takes no more calls
         self._closing = _Lock()  # of the thread that closes the runner
         self._process = os.getpid()
-        self._opening = None  # the C executor while it is opened
-        self._driver = None  # job of the thread that runs the C executor
+        self._driver = None  # _Driver, the job of the thread that runs the C executor
         self._stepper = None  # job of the thread that does the steps, started for the first
-        # C node id -> what to do once C hands its step out: the Task, or a _StoreWrite
+        # C node id -> what its step works for: the Task whose node it is or whose results it stores, or, for the second
+        # step of a local Expand, the list of the tasks whose results it gathers
         self._steps = {}
         self._store = store
         self._shared = _serialize_shared(shared)  # name -> serialized shared object
-        self._profiles = {_DEFAULT_OPTIONS: None}  # _Options -> its vine_graph_profile, one per distinct value
+        # what tasks request, the settings but for cache and name -> its vine_graph_profile, one per distinct value
+        self._profiles = {_DEFAULT_SETTINGS[:-2]: None}
         self._kept = False  # TaskFile.path returned a path in the run directory, which stays after close
-        self._pickler = _Pickler()  # of the thread that creates the runner, which serializes submitted tasks
         # The output directory and the run directory in it, which holds the file paths that TaskFile.path returns, are
         # made when the first path is asked for (_output_directory()).
         self._output_root = _task_module._absolute(output_dir)
@@ -361,7 +241,7 @@ class _Runner:
     def __del__(self, delete=_capi.vine_graph_executor_delete):
         # An interrupt may have stopped the close of a runner whose construction raised.
         if not self._released:
-            self._close(True)
+            self.close(True)
         # Tasks and waits may ask a closed runner how tasks ended, so the C executor goes when nothing has it anymore.
         executor = self._executor
         if executor is not None and self._released:
@@ -371,31 +251,19 @@ class _Runner:
     def _open(self, options=None):
         """Start the thread that opens the C executor, with a Manager of its own when options are given, and runs it until
         the runner closes. No interrupt reaches that thread, so none can lose what it opens."""
-        self._opening = _Opening(options)
-        self._driver = _Job(_drive, self._opening)
+        self._driver = _Driver(options)
         _start_thread("vine-graph-executor", self._driver)
-        self._executor = self._opening.wait()
+        self._executor = self._driver.opened()
         if self._executor is None:
             raise RuntimeError("the graph executor did not start" if options is None else options.error)
-
-    @property
-    def closed(self):
-        return self._closed
-
-    def close(self):
-        """Cancel unfinished tasks and release every task result. File paths that TaskFile.path returned stay in
-        output_dir. Closing a closed runner does nothing."""
-        self._close(False)
 
     def finish(self):
         """The program ended as it should, so no later run goes on from this one. Called before close()."""
         _capi.vine_graph_executor_finish(self._executor)
 
-    def discard(self):
-        """Close, and remove the run directory with the file paths that TaskFile.path returned."""
-        self._close(True)
-
-    def _close(self, remove_all):
+    def close(self, remove_all=False):
+        """Cancel unfinished tasks and release every task result. File paths that TaskFile.path returned stay in
+        output_dir unless remove_all is set. Closing a closed runner does nothing."""
         # The child of a fork has none of the threads, and what it would remove belongs to its parent.
         if os.getpid() != self._process:
             return
@@ -414,12 +282,12 @@ class _Runner:
         """Close the runner, or go on with a close that an interrupt stopped."""
         if self._released:
             return
-        self._closed = True
+        self.closed = True
         if self._driver is not None:
             # An interrupt may have stopped the start of a thread.
             if not self._driver.started:
                 _start_thread("vine-graph-executor", self._driver)
-            self._executor = self._opening.wait()
+            self._executor = self._driver.opened()
             if self._executor is not None:
                 _capi.vine_graph_executor_stop(self._executor)
         if self._stepper is not None:
@@ -446,7 +314,7 @@ class _Runner:
         """Release what a subclass holds, after its threads ended. An interrupt may stop it, and it is then called again."""
 
     def check_open(self):
-        if self._closed:
+        if self.closed:
             raise RuntimeError(f"the Executor is closed{self.closed_because()}")
 
     def check_running(self):
@@ -506,22 +374,25 @@ class _Runner:
 
     # Submission, under the lock of the Executor.
 
-    def submit(self, owner, order, readers):
-        """Make the tasks of order live for the Executor owner, each after the tasks it reads. readers maps each to the
-        tasks of order that read it, or to None. A task that cannot be submitted, such as when an argument cannot be
-        serialized, fails, and its readers fail with it. An interrupt leaves out the tasks that follow."""
-        self._send_all(((task, self._plan_or_fail(task, readers[task])) for task in order
-                        if self._take(owner, task, readers[task])), len(order) > 1)
-
-    def _send_all(self, plans, several):
-        """Submit tasks, given with what _plan() returned for each. Several tasks read each other and run while the rest is
-        submitted, so a result whose readers so far are all done is released only after the last of them was
-        submitted."""
+    def submit(self, owner, targets):
+        """Make tasks live for the Executor owner, with the tasks they read that are not, each after the tasks it reads.
+        A task that cannot be submitted, such as when an argument cannot be serialized, fails, and its readers fail with
+        it. An interrupt leaves out the tasks that follow."""
+        self.check_open()
+        order, readers = _collect(targets, owner)
+        if self._store is None:
+            for task in order:
+                if task._settings.cache:
+                    raise ValueError(f"{task!r} has cache=True, which needs a store: vg.Executor(store=path)")
+        # Several tasks read each other and run while the rest is submitted, so a result whose readers so far are all
+        # done is released only after the last of them was submitted.
+        several = len(order) > 1
         try:
             if several:
                 _capi.vine_graph_executor_hold_releases(self._executor)
-            for task, plan in plans:
-                self._send(task, plan)
+            for task in order:
+                if self._take(owner, task, readers[task]):
+                    self._send(task, self._plan_or_fail(task, readers[task]))
         finally:
             if several:
                 _capi.vine_graph_executor_resume_releases(self._executor)
@@ -530,8 +401,6 @@ class _Runner:
         """Give a task its node, and number its outputs: the result, the selections that its readers read, and the files
         that it declares. Return False for a task that is live already, as when an interrupt came right after it was
         submitted."""
-        if task._flags & _LIVE:
-            return False
         if task._node:
             if task._executor is owner and self.state(task) != _NEW:
                 task._flags |= _LIVE
@@ -573,15 +442,14 @@ class _Runner:
         raise NotImplementedError
 
     def _digest(self, task):
-        """Return what a later run knows a task by (vine_graph_task.digest), or None."""
-        return None
+        return None if self._digests is None else self._digests.of(task)
 
     def _send(self, task, plan, step=0):
         """Submit the node of a task, which makes the task live. step is the node of the Expand that returned it."""
         command, flags, inputs, adopt, error = plan
         if flags & capi.VINE_GRAPH_TASK_CLIENT:
             self._expect(task._node, task)
-        self._submit_node(task._node, (_live_label(task), command, self._profile(task._options), flags,
+        self._submit_node(task._node, (_label(task), command, self._profile(task._settings), flags,
                                        self._outputs(task), inputs, adopt, error,
                                        self._digest(task) if error is None else None, step, COMMAND_RESULT_LIMIT))
         task._flags |= _LIVE
@@ -591,18 +459,24 @@ class _Runner:
             self.check_open()
             raise RuntimeError("could not submit a task")
 
-    def _profile(self, options):
-        """Return what options request as C takes it, one object for each distinct value."""
-        profile = self._profiles.get(options, False)
+    def _profile(self, settings):
+        """Return what settings request as C takes it, one object for each distinct value."""
+        requests = settings[:-2]
+        profile = self._profiles.get(requests, False)
         if profile is False:
-            profile = capi.vine_graph_profile()
-            profile.cores = options.cores
-            profile.memory = options.memory or 0
-            profile.gpus = options.gpus
-            profile.time_limit = options.time_limit or 0
-            profile.retries = options.retries
-            profile.retry = _retry_bits(options)
-            self._profiles[options] = profile
+            profile = self._profiles[requests] = capi.vine_graph_profile()
+            profile.cores = settings.cores
+            profile.memory = settings.memory or 0
+            profile.gpus = settings.gpus
+            profile.time_limit = settings.time_limit or 0
+            profile.retries = settings.retries
+            # Each failure counts as the exception that stands for it. The library matches the errors of functions.
+            profile.retry = capi.VINE_GRAPH_RETRY_FUNCTION
+            for error_class, bit in ((TimeoutError, capi.VINE_GRAPH_RETRY_TIMEOUT),
+                                     (MemoryError, capi.VINE_GRAPH_RETRY_RESOURCES),
+                                     (subprocess.CalledProcessError, capi.VINE_GRAPH_RETRY_COMMAND)):
+                if settings.retries_cover(error_class):
+                    profile.retry |= bit
         return profile
 
     def let_go(self, task):
@@ -611,7 +485,7 @@ class _Runner:
         node, held = task._node, task._held
         task._node = 0
         task._held = None
-        if not self._closed and _capi.vine_graph_executor_drop(self._executor, node) == 0:
+        if not self.closed and _capi.vine_graph_executor_drop(self._executor, node) == 0:
             self._forget(node, held)
 
     def _forget(self, node, held):
@@ -650,19 +524,31 @@ class _Runner:
     def _end_step(self, node, failure=capi.VINE_GRAPH_FAILURE_NONE, message=None, exit_code=0):
         _capi.vine_graph_executor_end_step(self._executor, node, failure, exit_code, message)
 
-    def _expand(self, task, load_task_result, file_path, builder_lock):
+    def _load(self, task):
+        """Return the result of a task that the step at hand reads."""
+        raise NotImplementedError
+
+    def _output_path(self, file):
+        """Return a local path of a TaskFile that the step at hand reads."""
+        raise NotImplementedError
+
+    def _expand(self, task):
         """Run the builder of an Expand once, submit the tasks that it returned, and then the node of the Expand again,
         which gathers their results. A failure fails the Expand, and then none of the tasks is submitted."""
-        _builder_runs(1)
+        parents = _references(task)
+        read = library.reader(
+            lambda key: self._load(parents[key]),
+            lambda wire: self._output_path(task._reads[wire]) if wire[0] == "output" else wire[1], None, {})
+        _building.on = True
         try:
-            with builder_lock:
-                tasks = library.run_task(task._func, task._args, task._kwargs, load_task_result, file_path, _no_shared)
+            with self._task_lock:
+                args, kwargs = _resolve(task, read)
+                tasks = task._func(*args, **kwargs)
         except BaseException as error:
-            self._end_step(task._node, capi.VINE_GRAPH_FAILURE_STEP,
-                           library.failure_report(error, __file__, library.__file__))
+            self._end_step(task._node, capi.VINE_GRAPH_FAILURE_STEP, library.failure_report(error))
             return
         finally:
-            _builder_runs(-1)
+            _building.on = False
         with task._executor._lock:
             problem = self._expand_into(task, tasks)
         if problem is not None:
@@ -699,17 +585,16 @@ class _Runner:
         plans = []
         try:
             for child in order:
-                _inherit(child, task._options, task._name, bool(task._flags & _CACHE))
+                _inherit(child, task)
                 if self._take(owner, child, readers[child]):
                     plans.append((child, self._plan(child, readers[child])))
-            gathering = self._plan_gather(task, tasks)
+            flags, inputs, digest = self._plan_gather(task, tasks)
         except Exception as error:
             for child in order:
                 if child._node:
                     self.let_go(child)
             message = "".join(traceback.format_exception_only(error)).strip()
             return f"a task that its builder returned could not be submitted: {message}"
-        flags, inputs, digest = gathering
         _capi.vine_graph_executor_hold_releases(self._executor)
         try:
             for child, plan in plans:
@@ -718,13 +603,11 @@ class _Runner:
             self._submit_node(task._node, (None, None, None, flags, (), inputs, None, None, digest))
         finally:
             _capi.vine_graph_executor_resume_releases(self._executor)
-        if not flags & capi.VINE_GRAPH_TASK_CLIENT:
-            del self._steps[task._node]
         return None
 
     def _plan_gather(self, task, tasks):
-        """Return the flags, the inputs, and the digest of the second submission of the node of an Expand, which gathers the results of
-        the tasks that its builder returned."""
+        """Return the flags, the inputs, and the digest of the second submission of the node of an Expand, which gathers
+        the results of the tasks that its builder returned, and note what its step works for then, if it has one."""
         raise NotImplementedError
 
     def closed_because(self):
@@ -751,7 +634,7 @@ class _Runner:
         runs as usual, and the store says why once per function."""
         task._store = None
         store = self._store
-        if not task._flags & _CACHE:
+        if not task._settings.cache:
             return
         try:
             key = store.key(task)
@@ -762,6 +645,15 @@ class _Runner:
         if entry is not None and task._chains:
             store.add_selections(entry, task._chains)
         task._store = (key, entry)
+
+    def _store_outputs(self, task, outputs):
+        """Write the outputs of a task, given as bytes or local paths in their order, as its entry in the store."""
+        try:
+            self._store.write(task._store[0], zip(_store_names(task), outputs))
+        except Exception as error:
+            if not self.closed:
+                print(f"vine_graph: the store could not keep the result of {_label(task)}: {error}", file=sys.stderr,
+                      flush=True)
 
     def save(self, fetched, path):
         """Put an output that fetch() returned at a local path, replacing a file there."""
@@ -785,109 +677,86 @@ class _Runner:
         return path
 
     @staticmethod
-    def _file_names(task, identities):
-        """Return {file identity: sandbox name} of the files a task reads, given by identity."""
-        files = []
-        for identity in identities:
-            if identity[0] == "output":
-                files.append((identity[2], None))
-            else:
-                files.append((identity[1], identity[2]))
+    def _file_names(task):
+        """Return {tuple: sandbox name} of the files a task reads, by the tuples that stand for them in its
+        arguments."""
+        if not task._reads:
+            return {}
+        files = [(wire[2], None) if wire[0] == "output" else wire[1:] for wire in task._reads]
         try:
             names = _capi.vine_graph_name_files(files, tuple(task._outputs or ()))
         except ValueError as error:
             raise ValueError(f"{task!r} {error}") from None
-        return dict(zip(identities, names))
+        return dict(zip(task._reads, names))
 
-    def _command_line(self, task, python, selection_files=False):
-        """Return the shell script of a Command task and what it mounts: (sandbox path of each result it reads,
-        Task, selection key of the producer's selection file or None for its whole result), and (file identity, sandbox path,
-        Task that writes it or None) of each file.
-        Placeholders take the shell-quoted path of a file in the sandbox, the text of a task result, which the shell
-        reads into a variable first, without its trailing newlines, str() of a value selected from a result, as a
-        Python task selects it, and str() of any other value. With selection_files, a selection that the producer writes
-        to a file of its own is read from that file. A list or tuple
-        renders each element so, separated by spaces."""
-        kwargs = task._kwargs
-        fields = kwargs  # every placeholder has a value, and every value a placeholder
-        parents = _references(task) if task._parents else None
-        # The names of the files depend on all the files of the task, so they are found first.
-        identities = {}
-        for name in fields:
-            value = kwargs[name]
-            for element in (value if type(value) is list or type(value) is tuple else (value,)):
-                kind = type(element)
-                if kind is File or kind is _FileRef or kind is URL:
-                    identities.setdefault(library.file_identity(element), None)
-        names = self._file_names(task, identities) if identities else None
+    @staticmethod
+    def _selected_output(task, parent):
+        """Return which output of parent holds all that a task reads of its result, a selection that parent writes to a
+        file of its own, or None when the task needs the whole result."""
+        selection = (task._selections or {}).get(parent.key)
+        if selection is None or not parent._chains or selection[0] not in parent._chains:
+            return None
+        return parent._chains[selection[0]][0]
+
+    def _command_line(self, task, python, names):
+        """Return the shell script of a Command task, and {sandbox path: (Task, output)} of the results it reads.
+        Placeholders take the shell-quoted name of a file, given by names (_file_names()), the text of a task result,
+        which the shell reads into a variable first, without its trailing newlines, str() of a value selected from a
+        result, as a Python task selects it, and str() of any other value. A list or tuple renders each element so,
+        separated by spaces."""
         prelude = []
-        # (node of a task whose result the task reads, selection key or () for the whole result) -> the shell
-        # variable of its text
+        # (Task whose result the task reads, selection key or () for the whole result) -> the shell variable of its text
         variables = {}
-        # sandbox path of a result or selection file the task reads -> (its Task, selection key of a selection file
-        # of the producer, or None for the whole result)
         results = {}
-        files = {}  # identity -> (identity, sandbox path, Task that writes it or None)
 
-        read_once = task._selections
+        def read(value):
+            """Return the shell variable that holds the text of a result or of a selection from it."""
+            source, steps = (value.source, value.steps) if isinstance(value, _Selection) else (value, ())
+            # A chain that has no key, such as a step of another type, is told apart by the place it is read at.
+            chain = selection_key(steps)
+            slot = (source, id(value) if chain is None else chain)
+            if slot in variables:
+                return variables[slot]
+            variable = variables[slot] = f"vine_graph_value_{len(prelude) + 1}"
+            output = self._selected_output(task, source) if steps else None
+            if output is not None:
+                kind, path, steps = "selection", f"vine-graph-selection-{source._node}", ()
+            else:
+                kind, path = "text" if isinstance(source, Command) else "result", f"vine-graph-result-{source._node}"
+            results[path] = (source, output or 0)
+            if kind == "text" and not steps:
+                reading = f"cat {path}"
+            elif kind == "result" and not steps:
+                reading = f"{python} -c {shlex.quote(_PRINT_RESULT)} {path}"
+            else:
+                encoded = base64.b64encode(cloudpickle.dumps(steps)).decode()
+                reading = f"{python} -c {shlex.quote(_PRINT_VALUE)} {path} {kind} {encoded}"
+            problem = shlex.quote(f"vine_graph: could not read the result of task {_label(source)}")
+            prelude.append(f"{variable}=$({reading}) || {{ echo {problem} >&2; exit 1; }}")
+            return variable
 
         def render(value):
-            kind = type(value)
-            if kind is _Ref:
-                ref = value.key
-                source = parents[ref]
-                steps = value.steps
-                chain = selection_key(steps) if steps else ()
-                # A chain that has no key, such as a step of another type, is told apart by the place it is read at.
-                slot = (source._node, chain if chain is not None else id(value))
-                variable = variables.get(slot)
-                if variable is None:
-                    variable = variables[slot] = f"vine_graph_value_{len(prelude) + 1}"
-                    if not steps:
-                        path = f"vine-graph-result-{source._node}"
-                        read = f"cat {path}" if _kind(source) is Command else \
-                            f"{python} -c {shlex.quote(_STR_RESULT)} {path}"
-                        results[path] = (source, None)
-                    elif selection_files and read_once and ref in read_once and chain is not None and \
-                            source._chains and chain in source._chains:
-                        # The producer writes the selection to a file of its own, which the task mounts instead of the
-                        # whole result, as a Python task that reads the same selection does.
-                        path = f"vine-graph-selection-{source._node}"
-                        read = f"{python} -c {shlex.quote(_STR_SELECTION)} {path}"
-                        results[path] = (source, chain)
-                    else:
-                        path = f"vine-graph-result-{source._node}"
-                        encoded = base64.b64encode(cloudpickle.dumps(steps)).decode()
-                        read = (f"{python} -c {shlex.quote(_STR_SELECTED)} {path} "
-                                f"{'text' if _kind(source) is Command else 'pickle'} {encoded}")
-                        results[path] = (source, None)
-                    prelude.append(f"{variable}=$({read}) || {{ echo {shlex.quote(f'vine_graph: could not read the result of task {_label(source)}')} >&2; exit 1; }}")
-                return f'"${variable}"'
-            if kind is File or kind is _FileRef or kind is URL:
-                identity = library.file_identity(value)
-                path = names[identity]
-                if identity not in files:
-                    source = parents[value.key] if kind is _FileRef else None
-                    files[identity] = (identity, path, source)
-                return shlex.quote(path)
-            return shlex.quote(str(value))
+            if isinstance(value, (Task, _Selection)):
+                return f'"${read(value)}"'
+            return shlex.quote(names[value._wire()] if isinstance(value, _Symbol) else str(value))
 
-        values = {}
-        for name in fields:
-            value = kwargs[name]
-            if type(value) is list or type(value) is tuple:
-                values[name] = " ".join(render(element) for element in value)
-            else:
-                values[name] = render(value)
-        results = [(path, source, chain) for path, (source, chain) in results.items()]
-        files = list(files.values())
-        return "\n".join([*prelude, task._func.format_map(values)]), results, files
+        command = task._func.format_map({
+            name: " ".join(map(render, value)) if type(value) in (list, tuple) else render(value)
+            for name, value in task.kwargs.items()})
+        return "\n".join([*prelude, command]), results
+
+
+def _store_names(task):
+    """Return the names in a store entry of the outputs of a task of cache=True, in their order: its result, the
+    selections that its readers mount, and its declared files."""
+    return (_digest_module.RESULT, *map(_digest_module.Store.selection_name, task._chains or ()),
+            *(os.path.join(_digest_module.FILES, path) for path in task._outputs or ()))
 
 
 def _load_result(task, fetched):
     """Load a task result: the text of a command's standard output, or the object a Python task returned, from its
     bytes, which the Manager held in memory, or from a path."""
-    if _kind(task) is Command:
+    if isinstance(task, Command):
         if isinstance(fetched, bytes):
             return fetched[:COMMAND_RESULT_LIMIT].decode("utf-8", "replace")
         return library.load_text_result(fetched)
@@ -907,24 +776,20 @@ def _read_file(local, path, limit):
     if os.path.isdir(local):
         raise IsADirectoryError(errno.EISDIR, "the task wrote a directory, which has no content", path)
     if os.path.getsize(local) > limit:
-        raise ValueError(_too_large(path, limit))
+        raise ValueError(f"the file {path!r} holds more than {limit >> 20} MiB, more than TaskFile.content reads; pass "
+                         f"the file to a task instead, or use TaskFile.path")
     with open(local, "rb") as stream:
         return stream.read()
 
 
-def _too_large(path, limit):
-    return (f"the file {path!r} holds more than {limit >> 20} MiB, more than TaskFile.content reads; pass the file to a "
-            f"task instead, or use TaskFile.path")
-
-
 def _check_task(task, shared):
     """Raise the error that keeps a task from running, such as a shared object that its Executor does not hold."""
-    for name in task._shared or ():
+    for name in task._shared:
         if name not in shared:
             raise KeyError(f"no shared object named {name!r}; give it to the Executor as shared={{...}}")
-    for ref in task._reads or ():
-        if isinstance(ref, File):
-            _check_input_file(ref.path)
+    for wire in task._reads:
+        if wire[0] == "input" and not os.path.exists(wire[1]):
+            raise FileNotFoundError(errno.ENOENT, "a File must name an existing file or directory", wire[1])
 
 
 def _check_params(params):
@@ -933,12 +798,6 @@ def _check_params(params):
         problem = capi.vine_graph_executor_tune(None, str(setting), str(value))
         if problem:
             raise ValueError(f"invalid value {value!r} for {setting}: {problem}")
-
-
-def _check_input_file(path):
-    """Raise an error that says why a File cannot be read by tasks: it does not exist."""
-    if not os.path.exists(path):
-        raise FileNotFoundError(errno.ENOENT, "a File must name an existing file or directory", path)
 
 
 def _serialize_shared(shared):
@@ -956,22 +815,7 @@ def _serialize_shared(shared):
     return serialized
 
 
-def _retry_bits(options):
-    """Return the VINE_GRAPH_RETRY_* bits of the failures that the retries of options cover, each seen as the exception
-    that stands for it. The library itself tells which errors of functions they cover."""
-    bits = capi.VINE_GRAPH_RETRY_FUNCTION
-    if options.retries_cover(TimeoutError):
-        bits |= capi.VINE_GRAPH_RETRY_TIMEOUT
-    if options.retries_cover(MemoryError):
-        bits |= capi.VINE_GRAPH_RETRY_RESOURCES
-    if options.retries_cover(subprocess.CalledProcessError):
-        bits |= capi.VINE_GRAPH_RETRY_COMMAND
-    return bits
-
-
 _INTERRUPT = (signal.SIGINT,)
-_NO_CONTEXT = contextlib.nullcontext()
-
 
 # Role -> jobs of the thread of that role that finished its job for a closed runner and waits for the next one
 # (_start_thread()), at most one per role.
@@ -993,6 +837,9 @@ class _Job:
         self._owner = {}
         self._done = threading.Event()
 
+    def work(self):
+        self.target(*self.args)
+
     def run(self):
         ident = threading.get_ident()
         # This is one step of the interpreter.
@@ -1000,7 +847,7 @@ class _Job:
             return
         self.ident = ident
         try:
-            self.target(*self.args)
+            self.work()
         finally:
             self.ident = None
             self._done.set()
@@ -1040,38 +887,33 @@ def _serve(role, jobs):
                 return
 
 
-class _Opening:
-    """A C executor that another thread opens."""
+class _Driver(_Job):
+    """Opens a C executor, with a Manager of its own when options are given, and runs it until it is stopped, which also
+    ends that Manager. It holds no runner, so one that nothing else refers to is collected, which closes it."""
 
-    __slots__ = ("options", "executor", "_ready")
+    __slots__ = ("options", "_executor", "_opened")
 
     def __init__(self, options):
+        super().__init__(None)
         self.options = options
-        self.executor = None
-        self._ready = threading.Event()
+        self._executor = None
+        self._opened = threading.Event()
 
-    def open(self):
+    def work(self):
         try:
             if self.options is None:
-                self.executor = _capi.vine_graph_executor_create(None, None, 0, 0)
+                self._executor = _capi.vine_graph_executor_create(None, None, 0, 0)
             else:
-                self.executor = capi.vine_graph_executor_open(self.options)
+                self._executor = capi.vine_graph_executor_open(self.options)
         finally:
-            self._ready.set()
-        return self.executor
+            self._opened.set()
+        if self._executor is not None:
+            _capi.vine_graph_executor_run(self._executor)
 
-    def wait(self):
-        """Return the C executor, or None when it could not be opened."""
-        self._ready.wait()
-        return self.executor
-
-
-def _drive(opening):
-    """Open a C executor and run it until it is stopped, which also ends its Manager. The thread holds no runner, so one
-    that nothing else refers to is collected, which closes it."""
-    executor = opening.open()
-    if executor is not None:
-        _capi.vine_graph_executor_run(executor)
+    def opened(self):
+        """Wait for the C executor, and return it, or None when it could not be opened."""
+        self._opened.wait()
+        return self._executor
 
 
 def _serve_steps(runner_reference, executor, set_up):
@@ -1082,12 +924,12 @@ def _serve_steps(runner_reference, executor, set_up):
     while True:
         status, node, ended = _capi.vine_graph_executor_next_step(executor, 1000)
         runner = runner_reference()
-        if runner is None or runner._closed or status == capi.VINE_GRAPH_WAIT_STOPPED:
+        if runner is None or runner.closed or status == capi.VINE_GRAPH_WAIT_STOPPED:
             return
         if node:
             runner._step(node, ended)
         # Letting go of the step may have collected the Executor, which closed the runner without waiting for this thread.
-        if runner._closed:
+        if runner.closed:
             return
         runner._between_steps()
         del runner
