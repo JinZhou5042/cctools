@@ -2,69 +2,43 @@
 # This software is distributed under the GNU General Public License.
 # See the file COPYING for details.
 
-"""The public Executor, which makes the tasks it takes live (submit(tasks), run(tasks)). It works through one runner,
-_Workers (workers.py) on TaskVine Workers or _Local (local.py) in this process, and applies what the runner publishes
-to the records of the tasks under its lock in whichever thread asks how far a task is, waits for one, or iterates
-as_completed()."""
+"""The public Executor, which makes the tasks it takes live (submit(tasks), run(tasks)) and tells how they ended. It works
+through one runner, _Workers (workers.py) on TaskVine Workers or _Local (local.py) in this process, whose C executor knows
+how far every task is."""
 
 import collections
-import ctypes
 import dataclasses
 import os
 import re
 import sys
 import time
-import traceback
 import weakref
 
 from . import library, store as _store_module
 from .graph import (
-    CONTENT_LIMIT, CancelledError, Each, Task, TaskError, _CACHE, _CANCELLED, _COMPLETED, _FAILED, _FileRef,
-    _NoSuchItem, _RUNNING, _Selection, _Symbol, TaskFile, _a, _label, _revive, _undeclared,
+    CONTENT_LIMIT, CancelledError, Each, Task, TaskError, _CACHE, _CANCELLED, _FAILED, _LIVE, _NoSuchItem,
+    _RUNNING, _Selection, _Symbol, TaskFile, _a, _label, _undeclared,
 )
 from .local import _Local
 from .runner import (
-    COMMAND_ERROR_TAIL, EDATA_CACHE, _FINAL, _HISTORY_END, _ORPHAN, _ORPHAN_NOTE, _SINK, _Lock, _Record,
-    _block_interrupts, _check_params, _collect, _references, capi, cvine,
+    COMMAND_ERROR_TAIL, _Lock, _Watch, _check_params, _collect, _load_result, _milliseconds, _read_file, _references,
+    capi,
 )
 from .workers import _Workers
+
+# What TaskError.reason says for each kind of failure that C tells apart.
+_REASONS = {
+    capi.VINE_GRAPH_FAILURE_FUNCTION: "function", capi.VINE_GRAPH_FAILURE_COMMAND: "command",
+    capi.VINE_GRAPH_FAILURE_SIGNAL: "signal", capi.VINE_GRAPH_FAILURE_WORKERS: "workers",
+    capi.VINE_GRAPH_FAILURE_INPUT: "input", capi.VINE_GRAPH_FAILURE_RETRIES: "retries",
+    capi.VINE_GRAPH_FAILURE_CANCELLED: "cancelled", capi.VINE_GRAPH_FAILURE_SUBMIT: "submit",
+    capi.VINE_GRAPH_FAILURE_RESOURCES: "resources", capi.VINE_GRAPH_FAILURE_TIMEOUT: "timeout",
+    capi.VINE_GRAPH_FAILURE_STEP: "expand",
+}
 
 # A line that the library runtime logs to a function call's standard output (stdout_timed_message()): its progress,
 # which a failure message leaves out, or an error, of which it keeps the text after the prefix.
 LIBRARY_LOG_LINE = re.compile(r"^\d\d/\d\d/\d\d \d\d:\d\d:\d\d\.\d+ (?:TASK \d+ (?=error:)|.*\n?)", re.MULTILINE)
-
-
-# The C library, whose standard output the progress bar writes to.
-_libc = ctypes.CDLL(None)
-
-
-class _ProgressBar:
-    """The progress bar that Executor.run() draws over the tasks that did not finish when it started and those made
-    live since, while standard output, which the C library writes it to, is a terminal."""
-
-    def __init__(self, total, done):
-        self.bar = capi.progress_bar_init("Executing Tasks")
-        capi.progress_bar_set_update_interval(self.bar, 0.1)
-        self.total = total
-        self.done = 0
-        self.part = capi.progress_bar_create_part("Tasks", total)
-        capi.progress_bar_bind_part(self.bar, self.part)
-        self.show(total, done)
-
-    def show(self, total, done):
-        if total != self.total:
-            self.total = total
-            capi.progress_bar_set_part_total(self.bar, self.part, total)
-        if done > self.done:
-            capi.progress_bar_update_part(self.bar, self.part, done - self.done)
-            self.done = done
-
-    def finish(self):
-        sys.stdout.flush()
-        capi.progress_bar_finish(self.bar)
-        capi.progress_bar_delete(self.bar)
-        # The bar writes to the C library's standard output, which Python's own buffer does not flush.
-        _libc.fflush(None)
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -89,49 +63,17 @@ class Progress:
     waiting: int
 
 
-class _Count:
-    """The tasks that one Executor.run() waits for: how many of them did not finish. The thread that applies the
-    outcome of one counts it (Executor._finish()), which costs O(1) per finished task."""
-
-    __slots__ = ("left",)
-
-    def __init__(self):
-        self.left = 0
-
-    def finished(self, record):
-        """Count a task that finished. Called with the Executor lock held."""
-        self.left -= 1
-
-
-class _Watch:
-    """The tasks of one as_completed() call: those that did not finish wait in pending, by record, and the thread that
-    applies the outcome of one moves it to ready (Executor._finish()), which costs O(calls that wait for it) per
-    finished task. members holds the tasks of pending and ready by record, so that add() ignores a task it holds in
-    O(1)."""
-
-    __slots__ = ("pending", "ready", "members")
-
-    def __init__(self):
-        self.pending = set()
-        self.ready = collections.deque()
-        self.members = {}
-
-    def finished(self, record):
-        """Move a task that finished from pending to ready. Called with the Executor lock held."""
-        self.pending.discard(record)
-        self.ready.append(self.members[record])
-
-
 class _AsCompleted:
     """The iterator that Executor.as_completed() returns. It yields each of its tasks once as it finishes, and add()
     gives it another task. The iteration ends when no task is left, and an iteration that ended continues after a later
     add(). The timeout of as_completed() covers the whole iteration."""
 
-    __slots__ = ("_executor", "_watch", "_deadline")
+    __slots__ = ("_executor", "_watch", "_members", "_deadline")
 
     def __init__(self, executor, deadline):
         self._executor = executor
-        self._watch = _Watch()
+        self._watch = _Watch(executor._runner)
+        self._members = {}  # node -> Task that was not yielded yet
         self._deadline = deadline
 
     def __iter__(self):
@@ -139,29 +81,15 @@ class _AsCompleted:
 
     def __len__(self):
         """Return the number of tasks not yielded yet."""
-        return len(self._watch.members)
+        return len(self._members)
 
     def add(self, task):
         """Add a live task of this Executor, which is yielded once it finished, or next when it finished already. A task
         the iterator holds and did not yield yet is ignored. Safe to call from another thread than the iteration."""
-        executor = self._executor
-        executor._check_task(task)
-        watch = self._watch
-        record = task._record
-        finished = False
-        with executor._lock:
-            if record in watch.members:
-                return
-            watch.members[record] = task
-            if record.state == _RUNNING:
-                watch.pending.add(record)
-                executor._watched.setdefault(record, []).append(watch)
-            else:
-                watch.ready.append(task)
-                finished = True
-        if finished:
-            # A wait of another thread yields it now.
-            executor._runner.poke()
+        self._executor._check_task(task)
+        if self._members.setdefault(task._node, task) is task:
+            # A task that was added before is handed out twice, and the second time is ignored.
+            self._watch.add(task)
 
     def update(self, tasks):
         """Add each of tasks, as add() does."""
@@ -169,26 +97,26 @@ class _AsCompleted:
             self.add(task)
 
     def __next__(self):
-        executor = self._executor
-        runner = executor._runner
-        watch = self._watch
-        while True:
-            with executor._lock:
-                if not watch.ready:
-                    if not watch.pending:
-                        raise StopIteration
-                    executor._apply(runner.take_events())
-                if watch.ready:
-                    task = watch.ready.popleft()
-                    del watch.members[task._record]
+        members = self._members
+        task = None
+        try:
+            while members:
+                node = self._watch.next(self._deadline)
+                task = members.get(node)
+                if task is not None:
+                    del members[node]
                     return task
-                pending = len(watch.pending)
-                # An add() of a finished task after this point ends the wait below.
-                pokes = runner._pokes
-            remaining = None if self._deadline is None else self._deadline - time.monotonic()
-            if remaining is not None and remaining <= 0:
-                raise TimeoutError(f"{pending} tasks did not finish in time")
-            runner.wait_events(0.5 if remaining is None else min(remaining, 0.5), pokes)
+                if not node and self._deadline is not None and time.monotonic() >= self._deadline:
+                    raise TimeoutError(f"{len(members)} tasks did not finish in time")
+        except KeyboardInterrupt:
+            # It may have come after the watch handed out a task, which a new watch does again.
+            if task is not None:
+                members[task._node] = task
+            self._watch = _Watch(self._executor._runner)
+            for task in list(members.values()):
+                self._watch.add(task)
+            raise
+        raise StopIteration
 
 
 def _targets(tasks, method):
@@ -254,7 +182,7 @@ class Executor:
     import them as modules. progress_bar draws a progress bar while run() waits, when standard output is a terminal.
     output_dir holds the directory of the file paths that TaskFile.path returns, which stay after the Executor closed,
     and is made when the first is asked for. params is the escape hatch to TaskVine tuning: settings by name, applied
-    once, whose names follow TaskVine and may change with it. They are those of the graph executor (EXECUTOR_SETTINGS),
+    once, whose names follow TaskVine and may change with it. They are those of the graph executor (vine_graph_executor.h),
     edata-cache, a budget in bytes of function and argument objects of the first submission that the library loads
     when it starts, and every other name as TaskVine Manager tuning. ssl, staging_path, run_info_path and
     run_info_template are passed to the TaskVine Manager. Every other Manager setting is a TaskVine tuning name in
@@ -267,43 +195,27 @@ class Executor:
     again, which the caller does not see. A task is let go when its Task is collected, and a Task keeps the Tasks it
     reads."""
 
-    def __init__(self, *, port=cvine.VINE_DEFAULT_PORT, name=None, local=False, progress_bar=True, shared=None,
+    def __init__(self, *, port=capi.VINE_GRAPH_DEFAULT_PORT, name=None, local=False, progress_bar=True, shared=None,
                  params=None, library_modules=(), library_files=None, output_dir="./outputs", ssl=None,
                  staging_path=None, run_info_path="vine-run-info", run_info_template=None, store=None):
         self._runner = None
         params = dict(params or {})
         # A bad setting raises before a Manager starts for it.
         _check_params(params)
-        edata_cache = params.pop(EDATA_CACHE, 0)
         self._progress_bar = bool(progress_bar)
         self._local = bool(local)
-        # Held while task states change, which happens in the thread that holds it.
-        self._lock = _Lock()
-        # Tasks that this Executor made live, and how many of them completed, failed, and were cancelled, for progress().
-        self._started = 0
-        self._completed = 0
-        self._failed = 0
-        self._cancelled = 0
-        # record of a live task that did not finish -> the _Watch of each as_completed(), and the _Count of each run(),
-        # that waits for it
-        self._watched = {}
-        # number of a record -> the Task found or made for it when an error named it (_task_of()), while it exists
+        self._lock = _Lock()  # held while tasks go live
+        # node of a task whose failure an error named -> its Task, while it exists (_source_of())
         self._known = weakref.WeakValueDictionary()
-        self._store = None if store is None else _store_module.Store(store)
+        store = None if store is None else _store_module.Store(store)
         if local:
             # A local runner has no Manager, so it takes only what it uses.
-            runner = _Local(output_dir=output_dir, shared=shared, store=self._store)
+            self._runner = _Local(output_dir=output_dir, shared=shared, store=store)
         else:
-            runner = _Workers(port, name, output_dir=output_dir, library_modules=library_modules,
-                              library_files=library_files, shared=shared, edata_cache=edata_cache, ssl=ssl,
-                              staging_path=staging_path, run_info_path=run_info_path,
-                              run_info_template=run_info_template, store=self._store)
-        try:
-            runner.set_params(params)
-        except BaseException:
-            runner.discard()
-            raise
-        self._runner = runner
+            self._runner = _Workers(port, name, output_dir=output_dir, library_modules=library_modules,
+                                    library_files=library_files, shared=shared, params=params, ssl=ssl,
+                                    staging_path=staging_path, run_info_path=run_info_path,
+                                    run_info_template=run_info_template, store=store)
 
     def __enter__(self):
         return self
@@ -319,8 +231,6 @@ class Executor:
             if not runner.closed:
                 try:
                     runner.drain()
-                    with self._lock:
-                        self._apply(runner.take_events())
                 except RuntimeError:
                     pass
         finally:
@@ -364,20 +274,15 @@ class Executor:
         """Return the Workers connected and their resources as a Capacity with the fields workers, cores, memory (MB),
         and gpus, read about once a second. A local Executor has one Worker of one core, and None for memory and
         gpus."""
-        self._check_open()
+        self._runner.check_open()
         return Capacity(*self._runner.capacity())
 
     def progress(self):
         """Return how far the tasks are that this Executor made live, as a Progress with the fields total, completed,
         failed, cancelled, and waiting, the tasks that did not finish yet."""
-        self._poll()
         # The tasks that Expands expanded into count as they go live.
-        total = self._started + self._runner._spawned
-        completed, failed, cancelled = self._completed, self._failed, self._cancelled
-        return Progress(total, completed, failed, cancelled, max(total - completed - failed - cancelled, 0))
-
-    def _check_open(self):
-        self._runner._check_open()
+        progress = capi.vine_graph_executor_get_progress(self._runner._executor)
+        return Progress(progress.total, progress.completed, progress.failed, progress.cancelled, progress.running)
 
     # Submission.
 
@@ -401,11 +306,11 @@ class Executor:
         self._wait_all(targets)
         cancelled = None
         for task in targets:
-            state = task._record.state
+            state = self._state(task)
             if state == _FAILED:
-                # A source that completed, and whose output could not be recomputed, has no error of its own.
-                source = self._source_of(task)
-                raise task_error(source if source._record.state == _FAILED else task)
+                source = self._source_of(task, self._runner.failure(task))
+                # A source that completed, and whose output could not be recomputed, did not fail itself.
+                raise task_error(source if self._state(source) == _FAILED else task)
             if state == _CANCELLED and cancelled is None:
                 cancelled = task
         if cancelled is not None:
@@ -414,7 +319,7 @@ class Executor:
 
     def _submit(self, targets):
         """Make tasks live with the tasks they read that are not, each after the tasks it reads."""
-        self._check_open()
+        self._runner.check_open()
         # A with block holds only calls: Python may raise an interrupt at the backward jump of a loop, which the
         # block's clean-up does not cover when the jump follows a branch, and the lock would stay held.
         with self._lock:
@@ -424,190 +329,35 @@ class Executor:
         order, readers = _collect(targets, self)
         if not order:
             return
-        if self._store is None:
+        if self._runner._store is None:
             for task in order:
                 if task._flags & _CACHE:
                     raise ValueError(f"{task!r} has cache=True, which needs a store: vg.Executor(store=path)")
-        with self._runner.first_submission():
-            if len(order) == 1:
-                self._start_all(order, readers)
-                return
-            # The tasks read each other and run while the rest is submitted, so a result whose readers so far are all
-            # done is released only after the last task of the call was submitted.
-            try:
-                self._runner.hold_releases()
-                self._start_all(order, readers)
-            finally:
-                self._runner.resume_releases()
-
-    def _start_all(self, order, readers):
-        for task in order:
-            # A task that an interrupt leaves out is not live, and the next submission takes it.
-            self._start(task, readers[task])
-
-    def _start(self, task, readers):
-        """Make a task live: number it, submit it after the tasks it reads, and record why its result is kept. readers
-        lists the tasks submitted with it that read it, or is None. A task whose parent failed or was cancelled fails
-        or is cancelled at once without running, and so does one that cannot be submitted. Called with the lock
-        held."""
-        if task._record is not None:
-            return
-        task._executor = self
-        # The number is taken before anything is queued, so a submission that an interrupt stopped after queuing, whose
-        # task is submitted again under a new record, never shares its number, by which the runner knows records.
-        record = _Record(task, self._runner.next_number())
-        for parent in task._parents:
-            source = parent._record
-            if source.child == _ORPHAN:
-                self._settle(task, record, (_FAILED, record, f"it reads {parent!r}, {_ORPHAN_NOTE}", "submit", None))
-                return
-            if source.state >= _FAILED:
-                if source.state == _CANCELLED:
-                    self._settle(task, record, (_FAILED, source, "it was cancelled", "cancelled", None))
-                else:
-                    self._settle(task, record, (_FAILED, source.finished[1] or source, None, source.finished[3], None))
-                return
-        # A result that may be asked for without a new task is pinned from the start: nothing reads it yet, or its
-        # task writes a file that no task reads. Any other result is left to the release rule, and is computed again
-        # when it is asked for after all.
-        record.keep = 0 if readers else _SINK
-        if record.outputs and _writes_unread_file(task, readers):
-            record.keep |= _FINAL
-        try:
-            self._runner.submit(task, record, readers, self._commit)
-        except KeyboardInterrupt:
-            raise
-        except Exception as error:
-            # The task cannot run, such as when an argument cannot be serialized, and its readers fail with it.
-            message = "".join(traceback.format_exception_only(error)).strip()
-            self._settle(task, record, (_FAILED, record, f"it could not be submitted: {message}", "submit", None))
-
-    def _commit(self, task, record):
-        """Make a task live that its runner queued. The runner calls this with its lock held and interrupts held back,
-        right after it queued the task, so a task is never queued without being live."""
-        self._started += 1
-        task._record = record
-        # A task that now has a reader is no sink anymore, and the release rule waits for its reader.
-        for parent in task._parents:
-            source = parent._record
-            if source.keep & _SINK:
-                source.keep &= ~_SINK
-                if not source.keep:
-                    self._runner.unpin(source)
-
-    def _settle(self, task, record, entry):
-        """Make a task live that finished without running: cancelled, when entry says so, or failed with entry, the
-        (_FAILED, record of the source, message, reason, exit code) that a runner publishes. Called with the lock
-        held."""
-        restore_interrupts = _block_interrupts()
-        try:
-            self._started += 1
-            record.finished = entry
-            if entry[3] == "cancelled":
-                record.state = _CANCELLED
-                self._cancelled += 1
-            else:
-                record.state = _FAILED
-                self._failed += 1
-            task._record = record
-        finally:
-            restore_interrupts()
+        self._runner.submit(self, order, readers)
 
     # What finished.
 
-    def _apply(self, events):
-        """Apply what finished to the records, from the runner's queue of events, and remove each event once it was
-        applied. An interrupt that stops this leaves the events after it for the next call, and one between applying an
-        event and removing it is harmless, since an event applies only to a running task. Called with the lock held."""
-        while events:
-            self._apply_event(*events[0])
-            events.popleft()
-
-    def _apply_event(self, record, entry):
-        if record.state != _RUNNING:
-            # A task that was cancelled stays cancelled whatever its submission did.
-            return
-        if entry[0] == _COMPLETED:
-            record.state = _COMPLETED
-            self._completed += 1
-        elif entry[3] == "cancelled":
-            # A task that reads a cancelled task is cancelled with it.
-            record.state = _CANCELLED
-            self._cancelled += 1
-        else:
-            record.state = _FAILED
-            self._failed += 1
-        self._finish(record)
-
-    def _finish(self, record):
-        """Hand a live task that finished to the as_completed() and run() calls that wait for it. Called with the lock
-        held."""
-        waiting = self._watched.pop(record, None)
-        if waiting:
-            for watch in waiting:
-                watch.finished(record)
-
-    def _poll(self):
-        """Apply what finished, without waiting, for a caller that asks how far a task is."""
-        if self._runner.closed:
-            return
-        try:
-            with self._lock:
-                self._apply(self._runner.take_events())
-        except RuntimeError:
-            # A run that stopped as a whole finishes nothing more, which result() reports.
-            pass
-
-    def _wait(self, task, deadline):
-        """Wait until a live task finished, applying what finishes meanwhile."""
-        runner = self._runner
-        record = task._record
-        while True:
-            with self._lock:
-                self._apply(runner.take_events())
-            if record.state != _RUNNING:
-                return
-            remaining = None if deadline is None else deadline - time.monotonic()
-            if remaining is not None and remaining <= 0:
-                raise TimeoutError(f"{task!r} did not finish in time")
-            runner.wait_events(0.5 if remaining is None else min(remaining, 0.5))
+    def _state(self, task):
+        return self._runner.state(task)
 
     def _wait_all(self, tasks):
-        """Wait until every one of live tasks finished, applying what finishes meanwhile, with a progress bar over the
-        tasks of the Executor that did not finish when the wait started and those made live since."""
-        runner = self._runner
-        count = _Count()
-        bar = None
+        """Wait until every one of live tasks finished, with a progress bar over the tasks of the Executor that did not
+        finish when the wait started and those made live since."""
+        waiting = [task for task in dict.fromkeys(tasks) if self._state(task) == _RUNNING]
+        if not waiting:
+            return
+        # C draws the bar on the standard output of the process, which Python's own buffer is not part of.
+        sys.stdout.flush()
+        watch = _Watch(self._runner, capi.VINE_GRAPH_WATCH_PROGRESS_BAR if self._progress_bar else 0)
         try:
-            with self._lock:
-                before = self._count(tasks, count)
-            while count.left:
-                if self._progress_bar and (bar is not None or _stdout_is_terminal()):
-                    total = self._started + runner._spawned - before
-                    done = self._completed + self._failed + self._cancelled - before
-                    if bar is None:
-                        bar = _ProgressBar(total, done)
-                    else:
-                        bar.show(total, done)
-                runner.wait_events(0.5)
-                with self._lock:
-                    self._apply(runner.take_events())
-            if bar is not None:
-                bar.show(self._started + runner._spawned - before,
-                         self._completed + self._failed + self._cancelled - before)
+            for task in waiting:
+                watch.add(task)
+            left = len(waiting)
+            while left:
+                if watch.next(None):
+                    left -= 1
         finally:
-            if bar is not None:
-                bar.finish()
-
-    def _count(self, tasks, count):
-        """Apply what finished, make count wait for the tasks that still run, and return how many tasks finished so
-        far. Called with the lock held, as the only statement of its with block (see _submit())."""
-        self._apply(self._runner.take_events())
-        for record in {task._record for task in tasks}:
-            if record.state == _RUNNING:
-                count.left += 1
-                self._watched.setdefault(record, []).append(count)
-        return self._completed + self._failed + self._cancelled
+            watch.close()
 
     def as_completed(self, tasks, timeout=None):
         """Return an iterator over live tasks of this Executor that yields each as it finishes, whatever its outcome,
@@ -628,153 +378,112 @@ class Executor:
         """Raise unless task is a live task of this Executor."""
         if not isinstance(task, Task):
             raise TypeError("as_completed() takes Tasks")
-        if task._record is None:
+        if not task._flags & _LIVE:
             raise ValueError(f"{task!r} has not been submitted; submit it first")
         if task._executor is not self:
             raise ValueError(f"{task!r} belongs to another Executor")
 
     def _cancel(self, task):
-        """Cancel a live task that did not finish, and return whether it was cancelled. The runner cancels the live
-        tasks that read it, which report it, and a task that reads it is cancelled when it is submitted."""
-        self._poll()
-        record = task._record
-        with self._lock:
-            if record.state != _RUNNING:
-                return False
-            restore_interrupts = _block_interrupts()
-            try:
-                record.state = _CANCELLED
-                self._cancelled += 1
-                self._finish(record)
-                self._runner.cancel([record])
-            finally:
-                restore_interrupts()
-            return True
+        """Cancel a live task that did not finish, and return whether it was cancelled. C cancels the tasks that read it
+        with it, and a task that reads it is cancelled when it is submitted."""
+        cancelled = self._runner.cancel(task)
+        if cancelled:
+            # Nothing but the Expand asks for the tasks that it expanded into.
+            children = list(task._children or ())
+            while children:
+                child = children.pop()
+                if self._runner.cancel(child):
+                    children.extend(child._children or ())
+        return cancelled
 
     # Results.
 
-    def _completed_record(self, task, deadline, what="result"):
-        """Return the record of a completed task, waiting for a task that still runs, or raise why the task has no
-        result."""
+    def _read(self, task, output, timeout, what, use):
+        """Return use(fetched) of an output of a live task, as its bytes or a local path, once the task completed and the
+        output came, within timeout seconds when one is given. Raise why the task has no such output otherwise."""
         runner = self._runner
-        record = task._record
-        if record.state == _RUNNING and not runner.closed:
-            self._wait(task, deadline)
-        if record.state == _FAILED:
-            raise task_error(task)
-        if record.state == _CANCELLED:
-            raise CancelledError(f"{task!r} was cancelled, so it has no result")
-        if runner.closed:
-            cause = runner.closed_because()
-            raise RuntimeError(f"The Executor that ran {task!r} is closed{cause}, so its {what} is gone. Read results "
-                               f"before close() or the end of the with block.")
-        if record.child == _ORPHAN:
-            raise RuntimeError(f"{task!r} is {_ORPHAN_NOTE}")
-        return record
+        deadline = None if timeout is None else time.monotonic() + timeout
+        while True:
+            state = self._state(task)
+            if state == _FAILED:
+                raise task_error(task)
+            if state == _CANCELLED:
+                raise CancelledError(f"{task!r} was cancelled, so it has no result")
+            if runner.closed:
+                raise RuntimeError(f"The Executor that ran {task!r} is closed{runner.closed_because()}, so its {what} is "
+                                   f"gone. Read results before close() or the end of the with block.")
+            slice_ = _milliseconds(deadline)
+            with runner.waiting():
+                fetched = runner.fetch(task, output, slice_)
+            if fetched is not None:
+                try:
+                    return use(fetched)
+                except FileNotFoundError:
+                    # A path goes when another thread closes the Executor, which the next round reports.
+                    if not runner.closed:
+                        raise
+            elif deadline is not None and slice_ == 0:
+                raise TimeoutError(f"{task!r} did not finish in time" if state == _RUNNING else
+                                   f"the {what} of {task!r} did not arrive in time")
 
     def _result(self, task, timeout):
-        deadline = None if timeout is None else time.monotonic() + timeout
-        record = self._completed_record(task, deadline)
-        try:
-            value = self._runner.result(record, None if deadline is None else max(deadline - time.monotonic(), 0))
-        except TaskError as error:
-            self._name_tasks(error, task)
-            raise
         # The Task keeps the result it returned, so it stays readable after the Executor closed.
-        task._value = value
+        value = task._value = self._read(task, 0, timeout, "result", lambda fetched: _load_result(task, fetched))
         return value
 
     def _file(self, file, what, destination=None):
-        task = file.task
-        record = self._completed_record(task, None, f"file {file.name!r}")
-        if file.name not in record.outputs:
-            raise ValueError(_undeclared(task, file.name))
-        try:
+        task, name = file.task, file.name
+        if file.output is None:
+            raise ValueError(_undeclared(task, name))
+
+        def use(fetched):
             if what == "path":
-                return self._runner.file_path(record, file.name)
+                return self._runner.keep_file(task, file.output, name, fetched)
             if what == "save":
-                return self._runner.save_file(record, file.name, destination)
-            return self._runner.file_bytes(record, file.name, CONTENT_LIMIT)
-        except TaskError as error:
-            self._name_tasks(error, task)
-            raise
+                return self._runner.save(fetched, destination)
+            if not isinstance(fetched, bytes):
+                return _read_file(fetched, name, CONTENT_LIMIT)
+            return bytes(fetched)
 
-    def _name_tasks(self, error, task):
-        """Give a TaskError that a runner raised about the result of a task its Tasks, which a runner does not hold:
-        the task, and as its source the task that failed, when its output was lost and could not be made again."""
-        if error.task is None:
-            error.task = task
-            entry = task._record.finished
-            error.source = self._source_of(task) if entry is not None and entry[0] == _FAILED else task
+        return self._read(task, file.output, None, f"file {name!r}", use)
 
-    def _source_of(self, task):
-        """Return the Task whose own failure explains that of a task whose record says that it failed: the task
-        itself, or the task of the record that its entry names as the source."""
-        source = task._record.finished[1]
-        if source is None or source is task._record:
-            return task
-        return self._task_of(source, task)
+    def _lost_error(self, task):
+        """Return the TaskError of a completed task whose output was lost and cannot be made again."""
+        failure = self._runner.failure(task)
+        source = task if failure is None else self._source_of(task, failure)
+        because = "" if source is task and failure is None else \
+            f" because {'it' if source is task else f'task {_label(source)}'} failed: {failure.message}"
+        return TaskError(f"task {_label(task)} completed, but its output was lost, and it cannot be recreated{because}",
+                         task, source, "result")
 
-    def _task_of(self, source, task):
-        """Return the Task of source, the record of the task whose failure made a task fail. Records hold no Tasks,
-        but a Task holds the Tasks it reads, and each task on the way from the task to the source failed for the same
-        source, so the way is found from the task, once for each source, O(tasks on the way and their arguments). The
-        Task of a task that an Expand expanded into, which exists only for the Expand, is made from its record."""
-        known = self._known.get(source.number)
-        if known is not None:
-            return known
-        found = None
+    def _source_of(self, task, failure):
+        """Return the Task whose own failure explains that of a task. C names its node. A Task holds the Tasks it reads
+        and those it expanded into, and each task on the way from the task to the source failed for the same source, so the
+        way is found from the task, once for each source, O(tasks on the way and their arguments)."""
+        node = failure.node
+        source = self._known.get(node)
+        if source is not None:
+            return source
         current = task
-        while found is None:
-            for parent in current._parents:
-                record = parent._record
-                if record is source:
-                    found = parent
-                    break
-                entry = record.finished
-                if entry is not None and entry[0] == _FAILED and entry[1] is source:
-                    current = parent
+        while current._node != node:
+            for other in (*current._parents, *(current._children or ())):
+                found = self._runner.failure(other)
+                if found is not None and found.node == node:
+                    current = other
                     break
             else:
-                break
-        if found is None:
-            # The way ends at the Expand whose expansion the source is a task of, or at a Task made for a task of
-            # one, which holds the Task that lets go of the expansion, as the new Task does.
-            found = _revive(source, self, getattr(current, "_owner", None) or current)
-        return self._known.setdefault(source.number, found)
-
-
-def _writes_unread_file(task, readers):
-    """Return whether a task declared a file that none of readers, the tasks submitted with it that read it, reads,
-    which only the caller can ask for."""
-    if not readers:
-        return True
-    read = set()
-    key = task.key
-    for reader in readers:
-        for ref in reader._reads or ():
-            if type(ref) is _FileRef and ref.key == key:
-                read.add(ref.path)
-    return len(read) < len(task._outputs)
+                return task
+        return self._known.setdefault(node, current)
 
 
 def task_error(task):
     """Return the TaskError of a failed task, which names the task whose own failure explains it."""
-    record = task._record
-    entry = record.finished
-    if entry is None or entry[0] != _FAILED:
-        entry = (_FAILED, record, "it failed", None, None)
-    source = task._executor._source_of(task) if entry[1] is not None and entry[1] is not record else task
-    # A source that completed, and whose output could not be recomputed, has no error of its own.
-    source_entry = source._record.finished
-    if source_entry is None or source_entry[0] != _FAILED:
-        source_entry = entry
-    message, reason, exit_code = source_entry[2], source_entry[3], source_entry[4]
-    message, exception = library.load_failure(message or "")
-    # A task that was tried again says how its attempts failed before the error of its last one.
-    history = None
-    if message.startswith("it failed ") and _HISTORY_END in message:
-        history, _, message = message.partition(_HISTORY_END)
+    executor = task._executor
+    failure = executor._runner.failure(task)
+    source = executor._source_of(task, failure)
+    message, reason = failure.message or "it failed", _REASONS.get(failure.kind)
+    exception = library.load_exception(failure.data)
+    exit_code = failure.exit_code if failure.exit_code >= 0 else None
     task_label, source_label = _label(task), _label(source)
     if isinstance(exception, _NoSuchItem):
         # The message names the two tasks, which the Worker that raised it cannot, and needs no traceback, because
@@ -793,8 +502,9 @@ def task_error(task):
         message = f" {message}"
     else:
         message = _failure_text(message, exception, exit_code, source_label)
-        if history is not None:
-            message = f" {history}{_HISTORY_END.rstrip()}:{message}"
+        if failure.history:
+            # A task that was tried again says how its attempts failed before the error of its last one.
+            message = f" it failed {failure.attempts} times: {failure.history}, {reason}; the last time:{message}"
     if source is task:
         return TaskError(f"task {task_label} failed:{message}", task, source, reason, exception, exit_code)
     return TaskError(f"task {task_label} did not run because task {source_label} failed:{message}", task, source,
@@ -839,12 +549,3 @@ def _missing_module_note(exception):
     return (f"The module {name!r} is a local file of this program ({origin}), which Workers do not have. Give it to the "
             f"Executor with library_files={{{origin!r}: {os.path.basename(origin)!r}}} and "
             f"library_modules=[{name!r}], or install it in the environment of the Workers.")
-
-
-def _stdout_is_terminal():
-    """Return whether the standard output of the process, which the C library writes the progress bar to, is a
-    terminal."""
-    try:
-        return os.isatty(1)
-    except OSError:
-        return False

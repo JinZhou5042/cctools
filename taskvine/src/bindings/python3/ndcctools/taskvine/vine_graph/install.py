@@ -2,21 +2,19 @@
 # This software is distributed under the GNU General Public License.
 # See the file COPYING for details.
 
-"""Install the library of an Executor on its Manager, from the process that runs the Executor.
+"""Write the files of the library of an Executor, which library.py defines and C installs, in the process that runs the
+Executor."""
 
-installed() declares the library that library.py defines, with the modules, files, shared objects, and cached edata
-it loads when it starts, and removes the library and the code the Manager generated for it when the Executor closes.
-"""
-
-import contextlib
 import os
-import shutil
 import types
 import uuid
 
 import cloudpickle
 
-from .library import EDATA_CACHE, SHARED, prepare, run_node, runtime_identity
+from .library import prepare, run_node
+
+# The command that starts the library on a Worker, among the files that generate() wrote.
+COMMAND = "python library_code.py"
 
 
 def unique_name():
@@ -25,75 +23,18 @@ def unique_name():
     return f"vine-graph-{uuid.uuid4().hex}"
 
 
-@contextlib.contextmanager
-def installed(manager, name, modules=(), files=None, shared=None, edata_cache=None):
-    """Install the library named name on a Manager, yield the name of the function every task calls, and remove the
-    library with its files on exit. When the library starts, it imports modules, given as module objects or names,
-    and loads shared and edata_cache, local paths of files written by save_objects(). files maps local paths to names
-    in the library sandbox."""
-    module_names = [module_name(module) for module in modules]
-    files = dict(files or {})
-    if shared:
-        files[shared] = SHARED
-    if edata_cache:
-        files[edata_cache] = EDATA_CACHE
-    for local in files:
-        if not os.path.exists(local):
-            raise FileNotFoundError(f"Local file {local} not found")
-    inputs = []
-    installed_library = False
-    generated = None
-    try:
-        context = [prepare, [module_names, SHARED if shared else None, EDATA_CACHE if edata_cache else None,
-                             runtime_identity()], {}]
-        try:
-            library = manager.create_library_from_functions(name, run_node, add_env=False, library_context_info=context)
-        except BaseException:
-            generated = generated_directory(manager, name, context)
-            raise
-        # The Manager generates the library's code in a directory of the shared library cache that is named by a hash
-        # of the library, and the name is unique, so the directory of the code belongs to this library alone. Other
-        # Executors that use the same cache directory, in this process or another, keep theirs.
-        generated = os.path.dirname(library._library_files[0].source())
-        for local, remote in files.items():
-            inputs.append(manager.declare_file(local, cache=True, peer_transfer=True))
-            library.add_input(inputs[-1], remote)
-        # A task sees only the GPUs it requested, and calls request none, so the library process and the calls it
-        # forks see CUDA_VISIBLE_DEVICES empty.
-        library.set_env_var("CUDA_VISIBLE_DEVICES", "")
-        # The library shares its Worker (pool mode): it holds no cores, memory, or GPUs itself, and each call holds the
-        # cores and memory it requests while it runs, so commands and Python tasks with GPUs run beside it, and an idle
-        # instance stays. It has one function slot per core of its Worker.
-        library.set_library_pool(True)
-        manager.install_library(library)
-        installed_library = True
-        yield run_node.__name__
-    finally:
-        try:
-            # A library that failed too often was already removed by the Manager, and is removed here all the same.
-            if installed_library:
-                manager.remove_library(name)
-        finally:
-            # Dropping the library task undeclares the code that the Manager generated for it.
-            library = None
-            try:
-                for file in inputs:
-                    manager.undeclare_file(file)
-            finally:
-                # Only a directory of the library cache is removed, whatever the Manager's files turn out to be.
-                if generated and os.path.basename(os.path.dirname(generated)) == "vine-library-cache":
-                    shutil.rmtree(generated, ignore_errors=True)
-
-
-def generated_directory(manager, name, context):
-    """Return the directory of the library cache where the Manager generates the code of the library named name, as
-    create_library_from_functions() names it, for a construction that failed before it declared the code."""
+def generate(directory, name, context):
+    """Write the code of the library name into directory, which calls prepare(*context) when it starts and run_node() for
+    each task, and return {local path: sandbox name} of its files."""
+    # Loading poncho takes time, which a program without an Executor on Workers does not need.
     from ndcctools.poncho import package_serverize
 
-    library_hash = package_serverize.generate_library_hash(library_name=name, function_list=[run_node], poncho_env=None,
-                                                           init_command=None, add_env=False, exec_mode="fork",
-                                                           hoisting_modules=None, library_context_info=context)
-    return os.path.join(manager.cache_directory, "vine-library-cache", library_hash)
+    files = {os.path.join(directory, name): name for name in ("library_code.py", "library_info.clpk")}
+    code, info = files
+    package_serverize.generate_library(library_cache_path=directory, library_code_path=code, library_env_path=None,
+                                       library_info_path=info, functions=[run_node], library_name=name,
+                                       need_pack=False, exec_mode="fork", library_context_info=[prepare, context, {}])
+    return files
 
 
 def save_objects(path, blobs):

@@ -8,8 +8,7 @@
  * submitted before it, so the graph stays acyclic without a global check. Nothing in the graph depends on nodes that
  * have not been submitted yet.
  *
- * Nodes and files are the graph's stable handles over TaskVine objects. A node outlives the tasks of its attempts, as
- * a file handle refers to a vine_file whose single owner is the Manager's file_table. The graph holds no run
+ * A node outlives the tasks of its attempts. The graph holds no run
  * configuration.
  *
  * A node the frontend no longer needs is removed once every child was removed, so no node that remains reads an
@@ -22,16 +21,30 @@
 
 #include "taskvine.h"
 
+/* A file or URL that the frontend provides. Threads of the frontend find, hold, and let go of it under the lock of the
+ * executor. Only the run thread touches file. */
+struct vine_graph_source {
+	uint64_t id;			// dense id, starting from one
+	char *path;			// owned path or URL
+	int flags;			// VINE_GRAPH_FILE_* bits
+	int held;			// the frontend has not let go of it
+	int64_t readers;		// submitted nodes that mount it and were not removed, once for each mount
+	struct vine_file *file;		// the declared file, or NULL before the first node that reads it is linked
+	struct vine_graph_source *next; // the next source that nobody needs, once it left the tables
+};
+
 /* A file mounted in a node's task sandbox, allocated together with its task path. */
 struct vine_graph_mount {
-	struct vine_file *file;	      // a reference of its own, so undeclaring the file leaves the mount valid
-	uint64_t file_id;	      // the graph's id of the file, or zero for an input the node owns
-	struct vine_graph_node *node; // borrowed node that mounts the file
-	int pins;		      // on an output, frontend references that keep it from being released
-	unsigned local : 1;	      // on an output, a vault copy exists and is counted in the node's local_outputs
-	unsigned unsendable : 1;      // on an output, the vault cannot take it, as it takes no directory
-	unsigned after : 1;	      // on an input, it only orders the node after its producer: never sent to the task
-	char task_path[];	      // path inside the task sandbox
+	struct vine_file *file;		  // a reference of its own, so undeclaring the file leaves the mount valid, or NULL
+					  // on an input that only orders the node after one without this output
+	struct vine_graph_source *source; // on an input, the file of the frontend, else NULL
+	struct vine_graph_node *node;	  // borrowed node that writes the file, or NULL on an input that no node writes
+	unsigned local : 1;		  // on an output, a vault copy exists and is counted in the node's local_outputs
+	unsigned unsendable : 1;	  // on an output, the vault cannot take it, as it takes no directory
+	unsigned after : 1;		  // on an input, it only orders the node after its producer: never sent to the task
+	unsigned owned : 1;		  // on an input, the node owns the declaration, which goes with it
+	int index;			  // on an output, its position among the outputs of the node
+	char task_path[];		  // path inside the task sandbox
 };
 
 /* Pointers that a node keeps in the order they were added: its mounts, parents, or children. Most arrays hold one
@@ -44,9 +57,51 @@ struct vine_graph_array {
 	void *first;  // storage of the only pointer while capacity is one
 };
 
+/* The life of a node. Only vine_graph_executor_set_state() changes it. */
+typedef enum {
+	VINE_GRAPH_NODE_NEW = 0,   // not submitted, so files may still be mounted on it
+	VINE_GRAPH_NODE_WAITING,   // submitted, and no task of it was started yet
+	VINE_GRAPH_NODE_RUNNING,   // a task of it was started, and none succeeded yet
+	VINE_GRAPH_NODE_DONE,	   // its task succeeded, and its outputs are kept
+	VINE_GRAPH_NODE_RELEASED,  // it was done, and its outputs were deleted because nothing needs them
+	VINE_GRAPH_NODE_RERUNNING, // it was done or released, and a new task makes lost or deleted outputs again
+	VINE_GRAPH_NODE_LOST,	   // it was done, and an output that was needed again cannot be made again
+	VINE_GRAPH_NODE_FAILED,	   // it never succeeded and never will
+	VINE_GRAPH_NODE_REMOVED,   // it left the graph, and only the entries counted in refs still hold the structure
+} vine_graph_node_state_t;
+
+#define VINE_GRAPH_NODE_STATES (VINE_GRAPH_NODE_REMOVED + 1)
+
+/* Why a node failed by itself, published once and never changed. */
+struct vine_graph_own_failure {
+	int kind;      // a vine_graph_failure_t
+	int exit_code; // exit status of its command, or -1
+	int attempts;  // how often its own task failed
+	char *history; // owned kinds of the failures before the last one, such as "timeout, function", or NULL
+	char *data;    // what the runner added for the frontend, in the same allocation as text, or NULL
+	char text[];   // the message
+};
+
 /* One node of the graph, executed as one task. */
 struct vine_graph_node {
-	uint64_t node_id;	// dense id assigned by the graph, starting from one
+	uint64_t node_id; // dense id assigned by the graph, starting from one
+	vine_graph_node_state_t state;
+
+	/* Under the lock of the executor. */
+	char submitted;			    // the frontend submitted it, and the run thread links it before anything that reads it
+	char closing;			    // a client node that the frontend did not submit again yet
+	char queued;			    // in the queue of steps for the frontend
+	char told;			    // the frontend heard that its client node ended
+	char seen;			    // the frontend asked how the node ended, or was told
+	char hidden;			    // not one of the tasks of the program, so progress does not count it
+	char shown;			    // what the frontend sees, a vine_graph_state_t, which never changes again once the node ended
+	int output_count;		    // outputs that the submission named
+	char *name;			    // owned name for messages, or NULL
+	uint64_t failure_source_id;	    // the node whose own failure made this one fail, or 0
+	struct vine_graph_own_failure *own; // why the node failed, set only on a failure source
+	struct vine_graph_waiter *waiters;  // watches that wait for the node to end
+
+	/* Of the run thread. */
 	struct vine_task *task; // latest attempt until the Manager returns it, then NULL
 	int task_id;		// Manager id of the latest attempt, or zero before the first submission
 	uint32_t profile;	// the executor's profile of what the task requests, 0 for the default of one core
@@ -56,54 +111,58 @@ struct vine_graph_node {
 	struct vine_graph_array parents;  // borrowed producers of input files, set by vine_graph_link_node
 	struct vine_graph_array children; // borrowed submitted consumers of output files, which grow as the graph grows
 
-	unsigned submitted : 1;	 // set once the node is linked, after which its mounts are fixed
-	unsigned completed : 1;	 // set once the node's own task succeeds
-	unsigned released : 1;	 // temporary outputs pruned; cleared when a restore writes them again
-	unsigned restoring : 1;	 // a new task of this completed node is recomputing its outputs
-	unsigned asked : 1;	 // restoring, because the frontend asked for it after its release
-	unsigned failed : 1;	 // the node cannot complete, or its outputs cannot be restored
-	unsigned let_go : 1;	 // the frontend no longer needs the node, which is removed once every child was removed
-	unsigned kept : 1;	 // ran again after its release, and kept until the frontend lets it go (never released meanwhile)
-	unsigned removed : 1;	 // removed from the graph, so only the entries counted in refs still hold the structure
-	unsigned reading : 1;	 // submitted and not finished, so counted in each parent's readers
-	unsigned unfit : 1;	 // waited for more than the largest Worker had at the last check
-	unsigned noticed : 1;	 // reported once by vine_graph_executor_next_unfit()
-	unsigned standalone : 1; // runs its function as a standard task (vine_graph_executor_set_standalone())
-	unsigned open : 1;	 // submitted but never dispatched until sealed, and its inputs may still grow
-	unsigned off_cut : 1;	 // a large output was not queued for the vault when the node last completed, being off the cut
-	unsigned sync_wait : 1;	 // completed under checkpoint-sync and not anchored yet, so its children still count it as a
-				// parent that has not completed (remaining_parents) and none of them starts
+	unsigned asked : 1;	    // runs again because the frontend asked for it after its release
+	unsigned let_go : 1;	    // the frontend no longer needs the node, which is removed once every child was removed
+	unsigned wanted : 1;	    // the frontend asked for its outputs and may ask again, so they are kept until it lets go
+	unsigned has_reader : 1;    // a node that reads it was submitted at some time
+	unsigned reading : 1;	    // submitted and not finished, so counted in each parent's readers
+	unsigned unfit : 1;	    // waited for more than the largest Worker had at the last check
+	unsigned runner : 1;	    // its command runs a function of the frontend and reports as a call of the library does
+	unsigned open : 1;	    // a client node whose step or second submission is still to come, so it has no task
+	unsigned stepped : 1;	    // its step was handed to the frontend, or queued for it
+	unsigned off_cut : 1;	    // a large output was not queued for the vault when the node last completed, being off the cut
+	unsigned sync_wait : 1;	    // completed under checkpoint-sync and not anchored yet, so its children still count it as a
+				    // parent that has not completed (remaining_parents) and none of them starts
 	unsigned release_waits : 1; // releasable while releases were held, and queued to be judged again when they resume
 
+	int linked_inputs;	    // inputs whose producers vine_graph_link_node() linked
 	int remaining_parents;	    // parents not completed yet
 	int depth;		    // longest path from a source, computed by vine_graph_link_node
 	int failures;		    // failed attempts, bounded by the executor's retry limit
-	int pinned_outputs;	    // outputs with pins, so a release check costs O(1) instead of a pass over outputs
 	int local_outputs;	    // outputs with a vault copy, so the anchor check costs O(1) instead of a pass over outputs
 	int durable_children;	    // executor's release check: every child before this index was durable when checked
 	int exposed;		    // outputs the executor counts as exposed: completed, neither anchored nor released
 	int readers;		    // submitted children that have not finished, before which large checkpoints wait
-	int exit_code;		    // exit status of the command of a failed command node, set only on a failure source
+	int exit_code;		    // exit status of the last attempt of its command, or 0
 	uint64_t execution_time_us; // latest successful execution time on a Worker
 
-	uint64_t failure_source_id; // the node whose own failure made this one fail
-	char *error;		    // why the node failed, set only on a failure source
-	int failure;		    // a vine_graph_failure_t: the kind of failure, set only on a failure source
+	struct vine_graph_request *requests; // reads that wait for an output of the node
+	int missing_inputs;		     // inputs of a ready client node that did not reach the Manager yet
 
 	int live_children; // children not removed yet
 	int refs;	   // entries that point to the node in its parents' children arrays and in the executor's lists
 };
 
-/* Nodes, files, and the producer of each output file. */
+/* Nodes, and the producer of each output file. */
 struct vine_graph {
 	struct itable *nodes;	  // node id -> owned node that was not removed
 	uint64_t last_node_id;	  // id given to the latest node
-	struct itable *files;	  // file id -> declared vine_file, borrowed until the executor undeclares it
-	uint64_t last_file_id;	  // id given to the latest recorded file
 	struct itable *producers; // address of an output's vine_file -> borrowed output mount, whose node is the producer
 	struct itable *commands;  // node id -> owned shell command line of a command node, kept apart from the nodes
 				  // because most nodes are function calls, for which a pointer in each would cost memory
 };
+
+/* Return non-zero when the node's own task succeeded, whatever became of its outputs. */
+static inline int vine_graph_node_completed(const struct vine_graph_node *node)
+{
+	return node->state >= VINE_GRAPH_NODE_DONE && node->state <= VINE_GRAPH_NODE_LOST;
+}
+
+/* Return non-zero when no task of the node will run anymore because of a failure. */
+static inline int vine_graph_node_failed(const struct vine_graph_node *node)
+{
+	return node->state == VINE_GRAPH_NODE_LOST || node->state == VINE_GRAPH_NODE_FAILED;
+}
 
 /* Create an empty graph. Return NULL on allocation failure. */
 struct vine_graph *vine_graph_create(void);
@@ -111,33 +170,23 @@ struct vine_graph *vine_graph_create(void);
 /* Add a node and return its id, or zero on failure. */
 uint64_t vine_graph_add_node(struct vine_graph *g);
 
-/* Look up a node by id. Return NULL when the id is unknown. */
+/* Look up a node by id. Return NULL when the id is unknown. Threads of the frontend add nodes, so every use of the table
+ * of nodes holds the lock of the executor. The run thread alone removes nodes, so a node that it found stays valid. */
 struct vine_graph_node *vine_graph_get_node(const struct vine_graph *g, uint64_t node_id);
 
-/* Record a declared file and return its id, starting from one. */
-uint64_t vine_graph_add_file(struct vine_graph *g, struct vine_file *file);
+/* Mount a declared file at task_path as an output of a node that is not submitted yet. A file has at most one producer.
+ * Return the mount, or NULL. */
+struct vine_graph_mount *vine_graph_add_output(struct vine_graph *g, struct vine_graph_node *node, struct vine_file *file, const char *task_path);
 
-/* Look up a file by id. Return NULL when the id is unknown. */
-struct vine_file *vine_graph_get_file(const struct vine_graph *g, uint64_t file_id);
+/* Mount a declared file, which producer writes unless it is NULL, at task_path as an input of a node that is not submitted
+ * yet, or of an open node. Without a file the mount only orders the node after producer. Return the mount, or NULL for
+ * any other node. */
+struct vine_graph_mount *vine_graph_add_input(struct vine_graph_node *node, struct vine_file *file, struct vine_graph_node *producer, const char *task_path);
 
-/* Forget a recorded file and return it, or NULL when the id is unknown. Mounts of the file keep their references. */
-struct vine_file *vine_graph_remove_file(struct vine_graph *g, uint64_t file_id);
-
-/* Mount a recorded file at task_path as an input or output of a node that is not submitted yet, or as an input of an
- * open node, whose producer is linked at once. A file has at most one producer. Return the mount, or NULL for an unknown
- * or submitted node, an unknown file, a second producer, or an input of an open node whose producer is not submitted. */
-struct vine_graph_mount *vine_graph_add_mount(struct vine_graph *g, uint64_t node_id, uint64_t file_id, const char *task_path, int is_output);
-
-/* Mount a declared file that the graph does not record at task_path as an input of a node that is not submitted yet, or
- * of an open node.
- * The node owns the declaration, which the executor undeclares when it removes the node, so the file needs no id. The
- * mount takes a reference of its own. Return zero, or -1 for an unknown or submitted node. */
-int vine_graph_add_owned_input(struct vine_graph *g, uint64_t node_id, struct vine_file *file, const char *task_path);
-
-/* Make an unsubmitted node a command node, which runs a shell command line as a standard task instead of a function
- * call. The graph keeps a copy of the command until it removes the node. Return zero, or -1 for an unknown or
- * submitted node. */
-int vine_graph_set_command(struct vine_graph *g, uint64_t node_id, const char *command);
+/* Make a node that is not submitted yet, or an open one, a command node, which runs a shell command line as a standard
+ * task instead of a function call. The graph keeps a copy of the command until it removes the node. Return zero, or -1 for any other
+ * node. */
+int vine_graph_set_command(struct vine_graph *g, struct vine_graph_node *node, const char *command);
 
 /* Return the command line of a command node, or NULL for a function call. */
 const char *vine_graph_get_command(const struct vine_graph *g, const struct vine_graph_node *node);
@@ -146,26 +195,27 @@ const char *vine_graph_get_command(const struct vine_graph *g, const struct vine
  * vine_file, the one that the graph records for it. */
 struct vine_graph_node *vine_graph_get_producer(const struct vine_graph *g, struct vine_file *file);
 
-/* Return the output mount of the file with this id, or NULL for a file no node writes. */
-struct vine_graph_mount *vine_graph_get_output(const struct vine_graph *g, uint64_t file_id);
-
 /* Return the output mount of a file, or NULL for a file no node writes. */
 struct vine_graph_mount *vine_graph_find_output(const struct vine_graph *g, struct vine_file *file);
 
-/* Submit a node: link it to the producers of the files it reads, and compute its depth and the number of parents it
- * still waits for. Return zero, or -1 for an unknown or submitted node, or one that reads an output of a node not
- * submitted before it. */
-int vine_graph_link_node(struct vine_graph *g, uint64_t node_id);
+/* Link a node to the producers of the inputs mounted since it was linked before, and compute its depth and the number of
+ * parents it still waits for. A node is linked when it is submitted, and an open node once more when it is closed.
+ * Return zero, or -1 for a node that reads an output of a node not submitted before it. */
+int vine_graph_link_node(struct vine_graph_node *node);
 
-/* Remove a node whose children were all removed: delete its task and mounts, forget it as a producer, and leave its
- * parents' children arrays pointing at a structure marked as removed. The caller undeclares the node's outputs and
- * updates its parents first. */
+/* Free a node in the state REMOVED that left the table, whose children were all removed: delete its task and mounts, forget it as a
+ * producer, and leave the entries of its parents' children arrays. The caller undeclares the node's outputs and updates
+ * its parents first. */
 void vine_graph_remove_node(struct vine_graph *g, struct vine_graph_node *node);
 
 /* Drop one entry that points to a node, and free the structure of a removed node that no entry points to anymore. */
 void vine_graph_node_unref(struct vine_graph_node *node);
 
-/* Delete the graph, its nodes, and their tasks. Files are not undeclared. The executor drops its own entries first. */
+/* Free everything of the graph but the nodes, of which only the members under the lock of the executor stay. Files are not
+ * undeclared. The executor drops its own entries first. */
+void vine_graph_clear(struct vine_graph *g);
+
+/* Free a cleared graph and its nodes. */
 void vine_graph_delete(struct vine_graph *g);
 
 #endif // VINE_GRAPH_H

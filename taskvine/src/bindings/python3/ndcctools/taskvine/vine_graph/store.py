@@ -168,8 +168,9 @@ class Store:
 
     # Keys.
 
-    def key(self, task, parents):
-        """Return the key of a task, given {key of a task: record} of the tasks it reads, or raise NotCacheable."""
+    def key(self, task):
+        """Return the key of a task, whose parents have theirs already, or raise NotCacheable."""
+        parents = {parent.key: parent for parent in task._parents}
         func = task._func
         digest = hashlib.sha256()
         digest.update(repr((KEY_FORMAT, sys.version_info[:2], cloudpickle.__version__)).encode())
@@ -182,15 +183,15 @@ class Store:
         def replace(ref):
             kind = type(ref)
             if kind is _Ref:
-                record = parents[ref.key]
-                if record.store is None:
-                    raise NotCacheable(f"it reads {record.label}, whose function is not cache=True")
-                return ("task", record.store[0], ref.steps)
+                parent = parents[ref.key]
+                if parent._store is None:
+                    raise NotCacheable(f"it reads {parent!r}, whose function is not cache=True")
+                return ("task", parent._store[0], ref.steps)
             if kind is _FileRef:
-                record = parents[ref.key]
-                if record.store is None:
-                    raise NotCacheable(f"it reads a file of {record.label}, whose function is not cache=True")
-                return ("task file", record.store[0], ref.path)
+                parent = parents[ref.key]
+                if parent._store is None:
+                    raise NotCacheable(f"it reads a file of {parent!r}, whose function is not cache=True")
+                return ("task file", parent._store[0], ref.path)
             if kind is _EachRef:
                 return ("each", tuple(replace(each) for each in ref.refs))
             if kind is File:
@@ -240,10 +241,10 @@ class Store:
 
     def add_selections(self, directory, selections):
         """Write the selections of a hit's result that its readers mount and the entry lacks, from the stored result.
-        selections is {selection key: (steps, sandbox path)}. Another process that adds one first wins, since both
+        selections is that of the task (Task._chains). Another process that adds one first wins, since both
         write the same bytes."""
         result = None
-        for chain, (steps, _) in selections.items():
+        for chain, (_, steps, _) in selections.items():
             path = os.path.join(directory, self.selection_name(chain))
             if os.path.exists(path):
                 continue
