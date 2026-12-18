@@ -349,7 +349,10 @@ one first.
 
 ### Dask graphs
 
-`from_dask()` turns a Dask graph into a dictionary of tasks by Dask key.
+`from_dask()` turns a Dask graph into a dictionary of tasks by Dask key. It
+needs Dask 2024.12 or later, also on the workers. Dask dataframes that shuffle
+need `dask.config.set({"dataframe.shuffle.method": "tasks"})`, since Dask's
+other methods pass data outside the graph.
 
 ```python
 import ndcctools.taskvine.vine_graph as vg

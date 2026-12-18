@@ -1,4 +1,4 @@
-"""Adaptors that convert external graph formats into Graphs."""
+"""Adaptors that convert graphs of other systems into tasks."""
 
 from .dask_adaptor import from_dask
 
