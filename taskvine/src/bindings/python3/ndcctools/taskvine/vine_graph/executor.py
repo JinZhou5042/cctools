@@ -24,7 +24,7 @@ from .graph import (
 )
 from .local import _Local
 from .runner import (
-    COMMAND_ERROR_TAIL, EDATA_CACHE, _FINAL, _HISTORY_END, _ORPHAN, _ORPHAN_NOTE, _SINK, _Lock, _Record,
+    COMMAND_ERROR_TAIL, EDATA_CACHE, _HISTORY_END, _ORPHAN, _ORPHAN_NOTE, _Lock, _Record,
     _block_interrupts, _check_params, _collect, _references, capi, cvine,
 )
 from .workers import _Workers
@@ -467,12 +467,9 @@ class Executor:
                 else:
                     self._settle(task, record, (_FAILED, source.finished[1] or source, None, source.finished[3], None))
                 return
-        # A result that may be asked for without a new task is pinned from the start: nothing reads it yet, or its
-        # task writes a file that no task reads. Any other result is left to the release rule, and is computed again
-        # when it is asked for after all.
-        record.keep = 0 if readers else _SINK
-        if record.outputs and _writes_unread_file(task, readers):
-            record.keep |= _FINAL
+        # A task that writes a file that no task reads is kept, since only the program can ask for the file. C keeps a
+        # task that no task read yet, and leaves the rest to the release rule.
+        record.keep = bool(record.outputs) and _writes_unread_file(task, readers)
         try:
             self._runner.submit(task, record, readers, self._commit)
         except KeyboardInterrupt:
@@ -487,13 +484,6 @@ class Executor:
         right after it queued the task, so a task is never queued without being live."""
         self._started += 1
         task._record = record
-        # A task that now has a reader is no sink anymore, and the release rule waits for its reader.
-        for parent in task._parents:
-            source = parent._record
-            if source.keep & _SINK:
-                source.keep &= ~_SINK
-                if not source.keep:
-                    self._runner.unpin(source)
 
     def _settle(self, task, record, entry):
         """Make a task live that finished without running: cancelled, when entry says so, or failed with entry, the

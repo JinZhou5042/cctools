@@ -17,8 +17,9 @@
  *
  * Outputs. Every node output is intermediate data: it stays on Workers, is checkpointed to the Manager, is released
  * once every submitted node that reads it no longer needs it, and is recomputed if lost. A node submitted later may
- * still read a released output, which is then recomputed. A frontend that may read an output later pins it, which
- * keeps it until the frontend unpins it. A pinned output can be fetched to the Manager and read there.
+ * still read a released output, which is then recomputed. The outputs of a node are kept
+ * while the frontend holds the node and either no node read it yet or the frontend wants it. An output can be fetched to
+ * the Manager and read there.
  *
  * Failures. A node fails when its function fails, when a file only the frontend provides is lost, or when its tasks
  * fail more often than max-retries for other reasons. Any other node fails exactly when it needs an output of a failed
@@ -144,7 +145,7 @@ void vine_graph_executor_delete(struct vine_graph_executor *e);
  *                        Worker is not one, see the retries of a profile.
  * release-outputs        1 (default) prunes a node's outputs once every reader is durable (the release rule), and 0
  *                        keeps every output of the run, as for a frontend that may add readers of any node later.
- *                        Unlike a pin, it does not anchor outputs off the checkpoint cut.
+ *                        Unlike a wanted node, it does not anchor outputs off the checkpoint cut.
  * release-rule           When a reader lets go of what it read: durable (default) once it failed, or completed and
  *                        its own outputs are in the vault or released, so a lost output never needs a released one,
  *                        or done once it failed or completed, as runtimes that count references do. Under done a
@@ -157,7 +158,7 @@ void vine_graph_executor_delete(struct vine_graph_executor *e);
  *                        every output is queued whatever checkpoint-cut says, and none waits for checkpoint-yield.
  *                        A lost output that the vault does not hold yet makes its node run again while its readers
  *                        wait. While the vault is full, or for an output that its Worker cannot send, the readers
- *                        start as with 0 and the user is told once. Releases, pins, and fetches are unchanged, and
+ *                        start as with 0 and the user is told once. Releases and fetches are unchanged, and
  *                        with checkpoint-outputs 0 it does nothing.
  * checkpoint-rate-limit  Bytes per second of outputs whose checkpoints may start, as a token bucket that holds at
  *                        most one second of the limit, or 0 (default) for no limit. A checkpoint starts while the
@@ -171,7 +172,7 @@ void vine_graph_executor_delete(struct vine_graph_executor *e);
  *                        anchored. A lost output then recomputes at most a band, never a longer chain. The bands of
  *                        auto are powers of two, from 2 to 32 generations, so the boundaries of a wider band are
  *                        boundaries of every narrower one. A node is judged when its task completes, and again when
- *                        it is pinned. A node that ran again and is kept is on the boundary.
+ *                        the frontend wants it. A wanted node is on the boundary.
  * checkpoint-yield       Seconds a large output's checkpoint waits, once, while the node has children whose tasks run
  *                        and read it from the Worker that also sends the checkpoint (default 10, 0 disables it). An
  *                        output the frontend fetches never waits.
@@ -289,24 +290,20 @@ int vine_graph_executor_adopt_output(struct vine_graph_executor *e, uint64_t fil
  * reads an output of a node that did not complete. */
 int vine_graph_executor_complete_node(struct vine_graph_executor *e, uint64_t node_id);
 
-/* Pin or unpin a node output. A pinned output is never released. Pins are counted, so each pin needs one unpin. A pin
- * of a completed node whose large outputs were off the checkpoint cut queues their checkpoints.
- * Return zero, or -1 for a file that is not a node output, or an unpin without a pin. An unpin returns one instead when
- * it leaves the producer released, because it released the producer or took the last pin of an output of a released
- * producer that was not restored: vine_graph_executor_next_released() does not report the producer for it, so the
- * frontend lets the producer go as if it had been reported. Ancestors that it releases in turn are reported. */
-int vine_graph_executor_pin_file(struct vine_graph_executor *e, uint64_t file_id);
-int vine_graph_executor_unpin_file(struct vine_graph_executor *e, uint64_t file_id);
+/* Say whether the frontend wants the outputs of a node. A wanted node is not released until the frontend drops it, or
+ * says that it no longer wants it. A completed node whose large outputs were off the checkpoint cut queues their
+ * checkpoints when it becomes wanted. Return zero, or -1 for an unknown node. */
+int vine_graph_executor_want_node(struct vine_graph_executor *e, uint64_t node_id, int wanted);
 
-/* Request a readable copy of a pinned output of a submitted node at the Manager. The run then retrieves it as soon as
+/* Request a readable copy of an output of a submitted node at the Manager. The run then retrieves it as soon as
  * the node completes, with priority over checkpoints and beyond the vault limit, and recomputes it if it was lost.
- * Return zero, or -1 for a file that is not a pinned output of a submitted node. */
+ * Return zero, or -1 for a file that is not an output of a submitted node. */
 int vine_graph_executor_fetch_file(struct vine_graph_executor *e, uint64_t file_id);
 
 /* Return the next file whose fetch made it readable since the last call, or zero when none did. A requested file is
- * always reported, here or by vine_graph_executor_next_fetch_failed(), unless its last pin is taken back before. Its
+ * always reported, here or by vine_graph_executor_next_fetch_failed(), unless its node is released before. Its
  * bytes, when the Manager holds them in memory, are then available from vine_graph_executor_get_local_data(), and its
- * path from vine_graph_executor_get_local_path(), while the output stays pinned. */
+ * path from vine_graph_executor_get_local_path(), while the node is not released. */
 uint64_t vine_graph_executor_next_fetched(struct vine_graph_executor *e);
 
 /* Return the next file whose fetch failed, or zero when none did: its Worker cannot send it, such as a directory that
@@ -331,7 +328,7 @@ int vine_graph_executor_get_local_data(struct vine_graph_executor *e, uint64_t f
 int vine_graph_executor_is_executable(struct vine_graph_executor *e, uint64_t file_id);
 
 /* Return a readable local path of a file, or NULL while none is available. A provided file is at its source path. A
- * node output is available once fetched, and its path stays valid while the output stays pinned. An output in
+ * node output is available once fetched, and its path stays valid while its node is not released. An output in
  * memory has no path (see vine_graph_executor_get_local_data()). */
 const char *vine_graph_executor_get_local_path(struct vine_graph_executor *e, uint64_t file_id);
 
@@ -355,17 +352,6 @@ void vine_graph_executor_resume_releases(struct vine_graph_executor *e);
 /* Return the next node that completed or failed since the last call, or zero when none did. A completed node whose
  * outputs later cannot be restored is reported again as failed. */
 uint64_t vine_graph_executor_next_finished(struct vine_graph_executor *e);
-/* Return the next node whose outputs were released since the last call, or zero when none was. A release waits until
- * every child is durable, so a released node runs again only when the frontend asks for its outputs, by pinning them
- * or by submitting a node that reads them. */
-uint64_t vine_graph_executor_next_released(struct vine_graph_executor *e);
-/* Return the next node that the executor keeps since the last call, or zero when none. A node whose outputs were
- * released and that runs again, because the frontend asked for its outputs or for those of a descendant, is kept: it is
- * never released until the frontend lets it go with vine_graph_executor_unkeep_node(), so requests for its neighbours
- * do not recompute it again. Return of vine_graph_executor_unkeep_node(): zero, one when it released the node, which
- * vine_graph_executor_next_released() then does not report, or -1 for a node that is not kept. */
-uint64_t vine_graph_executor_next_kept(struct vine_graph_executor *e);
-int vine_graph_executor_unkeep_node(struct vine_graph_executor *e, uint64_t node_id);
 /* Return the state of a node. */
 vine_graph_state_t vine_graph_executor_get_node_state(const struct vine_graph_executor *e, uint64_t node_id);
 /* Return the node whose own failure made this node fail, which is the node itself or one it depends on, or zero
@@ -395,8 +381,9 @@ struct vine_graph_vault_stats vine_graph_executor_get_vault(struct vine_graph_ex
 /* Return how far durability lags behind completions, at O(1), or zeros for a NULL executor. */
 struct vine_graph_durability vine_graph_executor_get_durability(const struct vine_graph_executor *e);
 
-/* Drop a submitted node the frontend no longer needs: it will not pin, fetch, or read the node's outputs, and no node it
- * submits later reads them. The node is removed once it failed, or once it completed and its outputs were released,
+/* Drop a submitted node the frontend no longer needs: it will not fetch or read the node's outputs, and no node it
+ * submits later reads them. A node that runs or waits still runs. A node that the release rule kept only for the
+ * frontend is released. The node is removed once it failed, or once it completed and its outputs were released,
  * and once every node that reads its outputs was removed, so a node is never removed before its descendants. A removed
  * node frees its task and undeclares its outputs, and its id is no longer valid. Dropping only queues the node, in
  * O(1): vine_graph_executor_wait() removes a few hundred queued nodes per step, and the frontend may remove more with

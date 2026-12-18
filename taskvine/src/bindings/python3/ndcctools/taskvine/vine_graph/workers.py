@@ -196,7 +196,7 @@ class _Workers(_Runner):
                  library_files=None, shared=None, edata_cache=0, ssl=None, staging_path=None,
                  run_info_path="vine-run-info", run_info_template=None, store=None):
         super().__init__(output_dir, shared, store)
-        # Outputs of tasks of cache=True that missed the store, pinned until the store thread wrote them: number of the
+        # Outputs of tasks of cache=True that missed the store, kept until the store thread wrote them: number of the
         # record -> (record, {C file id: name in the entry}, {name: bytes or local path} fetched so far, fetching), and
         # C file id -> number of a record whose output it is; background thread only
         self._store_pending = {}
@@ -710,14 +710,6 @@ class _Workers(_Runner):
         depends on them."""
         self._enqueue(functools.partial(self._cancel_nodes, list(records)))
 
-    def pin(self, record):
-        """Pin a result against release (_Record.keep) after its task was submitted."""
-        self._enqueue(functools.partial(self._pin, record))
-
-    def unpin(self, record):
-        """Take back the pin that kept a result from release (_Record.keep), once nothing keeps it anymore."""
-        self._enqueue(functools.partial(self._unpin, record))
-
     def hold_releases(self):
         """Hold the release rule for the submissions queued until resume_releases(): a task of the same call may read a
         result whose readers so far are all done, and the background thread runs tasks between the submissions."""
@@ -767,7 +759,7 @@ class _Workers(_Runner):
     # Calls into C, in the background thread.
 
     def _add_node(self, record, selections):
-        """Add the C node of a task with its result and selection files, and pin its result when it is kept."""
+        """Add the C node of a task with its result and selection files."""
         executor = self._executor
         node = capi.vine_graph_executor_add_node(executor)
         if not node:
@@ -776,10 +768,7 @@ class _Workers(_Runner):
         self._records[node] = record
         record.result = self._add_output(node, library.RESULT)
         if record.keep:
-            # A result that may be asked for later is pinned before its task can complete and be released.
-            if _capi.vine_graph_executor_pin_file(executor, record.result) != 0:
-                raise RuntimeError(f"failed to pin the result of task {record.number!r}")
-            record.pin = 1
+            _capi.vine_graph_executor_want_node(executor, node, 1)
         if selections:
             record.selection_files = {chain: self._add_output(node, path) for chain, path in selections}
         return node
@@ -843,18 +832,15 @@ class _Workers(_Runner):
             return
         if record.store is not None:
             # A miss keeps its outputs until they are in the store.
-            outputs = _store_outputs(record)
-            for file in outputs:
-                if _capi.vine_graph_executor_pin_file(executor, file) != 0:
-                    raise RuntimeError(f"failed to pin an output of task {key!r}")
-            self._store_pending[record.number] = (record, outputs, {}, False)
+            _capi.vine_graph_executor_want_node(executor, node, 1)
+            self._store_pending[record.number] = (record, _store_outputs(record), {}, False)
         if capi.vine_graph_executor_submit_node(executor, node) != 0:
             raise RuntimeError(f"failed to submit task {key!r}")
 
     def _submit_open(self, plan):
         """Submit the open node of an Expand, which stands for it and runs once its expansion sealed it: its result,
-        the selection files its readers read, and mounts that order it after the tasks it reads. Pin and fetch what the
-        builder reads, and hand the Expand to the thread of expansions at once when it reads nothing."""
+        the selection files its readers read, and mounts that order it after the tasks it reads, which keep their
+        outputs until it ran. Fetch what the builder reads, and hand the Expand to the thread of expansions at once when it reads nothing."""
         record, selections, results, files, state = plan
         executor = self._executor
         node = self._add_node(record, selections)
@@ -867,10 +853,7 @@ class _Workers(_Runner):
             raise RuntimeError(f"failed to submit task {record.number!r}")
         record.expand = state
         for file, key in waits:
-            # The builder reads the data in this process, so it is pinned and fetched until the builder ran.
-            if _capi.vine_graph_executor_pin_file(executor, file) != 0:
-                raise RuntimeError("failed to pin an input of an Expand")
-            state.pinned.append(file)
+            # The builder reads the data in this process.
             state.waiting += 1
             self._expand_fetches.setdefault(file, []).append((record, key))
             if _capi.vine_graph_executor_fetch_file(executor, file) != 0:
@@ -911,19 +894,10 @@ class _Workers(_Runner):
                 self._fail_expansion(record, "a result that its builder reads was lost, or its Worker cannot send it")
 
     def _end_expansion(self, record):
-        """Unpin what the builder of an Expand read, once it ran or never will. Called in the background thread."""
-        state = record.expand
-        if type(state) is not _ExpandState:
-            return
-        pinned, state.pinned = state.pinned, []
-        for file in pinned:
-            waiters = self._expand_fetches.get(file)
-            if waiters:
-                waiters[:] = [waiter for waiter in waiters if waiter[0] is not record]
-                if not waiters:
-                    del self._expand_fetches[file]
-            _capi.vine_graph_executor_unpin_file(self._executor, file)
-        state.phase = 2
+        """Note that the builder of an Expand ran or never will, so data that still comes for it is dropped
+        (_expand_fetched()). Called in the background thread."""
+        if type(record.expand) is _ExpandState:
+            record.expand.phase = 2
 
     def _fail_expansion(self, record, message):
         """Fail the open node of an Expand whose expansion failed, with reason "expand". Called in the background
@@ -1068,13 +1042,17 @@ class _Workers(_Runner):
                 return
 
     def _release_for_store(self, record):
-        """Unpin the outputs that a task kept for the store, which is done with them or never gets them."""
+        """Give back the outputs that a task kept for the store, which is done with them or never gets them, and let go
+        of the task when that waited for the store."""
         pending = self._store_pending.pop(record.number, None)
         if pending is None:
             return
         for file in pending[1]:
             self._store_fetches.pop(file, None)
-            _capi.vine_graph_executor_unpin_file(self._executor, file)
+        if record.dropped:
+            self._dropped.append(record)
+        elif not (record.keep or record.held or any((record.number, path) in self._held_files for path in record.outputs)):
+            _capi.vine_graph_executor_want_node(self._executor, record.node, 0)
 
     def _stored(self, record):
         """Called by the store thread once it wrote, or failed to write, the entry of a record."""
@@ -1131,30 +1109,21 @@ class _Workers(_Runner):
         # The tasks and their dependents are finished when cancel_node() returns.
         self._publish_finished()
 
-    def _pin(self, record):
-        if record.node and not record.abandoned:
-            if _capi.vine_graph_executor_pin_file(self._executor, record.result) == 0:
-                record.pin += 1
-
-    def _unpin(self, record):
-        if record.pin > 0 and not record.abandoned:
-            record.pin -= 1
-            _capi.vine_graph_executor_unpin_file(self._executor, record.result)
-
     def _let_go(self, record):
-        """Let go of a record that nothing can ask for anymore: take back its pins, and drop its C node, which C removes
-        once its outputs were released. A task that did not finish still runs, so only its pins go now, and the rest
-        once it finished (_publish_finished()). Called with the lock held, after every call queued before the record
+        """Let go of a record that nothing can ask for anymore: drop its C node, which C removes once its outputs were
+        released, after the store has them when it waits for them. A task that did not finish still runs, so the rest
+        goes once it finished (_publish_finished()). Called with the lock held, after every call queued before the record
         was let go ran."""
         if record.abandoned:
             return
-        executor = self._executor
-        while record.pin > 0:
-            record.pin -= 1
-            _capi.vine_graph_executor_unpin_file(executor, record.result)
-        if record.finished is None and record.node and not self._closed:
+        if record.number in self._store_pending and not self._closed:
             record.dropped = True
             return
+        if record.node:
+            _capi.vine_graph_executor_drop_node(self._executor, record.node)
+            if record.finished is None and not self._closed:
+                record.dropped = True
+                return
         record.abandoned = True
         if type(record.expand) is _ExpandState:
             self._end_expansion(record)
@@ -1167,19 +1136,9 @@ class _Workers(_Runner):
         for path in record.outputs:
             key = (record.number, path)
             paths.pop(key, None)
-            if key in self._held_files:
-                self._held_files.discard(key)
-                if record.files:
-                    _capi.vine_graph_executor_unpin_file(executor, record.files[path])
-        if record.number in self._store_pending:
-            self._release_for_store(record)
+            self._held_files.discard(key)
         if not record.node:
             self._free_arguments(record)
-        else:
-            if record.kept:
-                record.kept = False
-                _capi.vine_graph_executor_unkeep_node(executor, record.node)
-            _capi.vine_graph_executor_drop_node(executor, record.node)
 
     def _free_arguments(self, record):
         """Free what a task staged, which no run of it can need anymore. Called with the lock held."""
@@ -1207,14 +1166,13 @@ class _Workers(_Runner):
         if status != 0:
             raise RuntimeError(message)
 
-    def _hold(self, held, pin=True):
-        """Pin the data of a data key for reading and fetch it: a record for its result, or (record, sandbox path) for a
-        file it writes. The pin lasts while the record does. Data that is pinned already is only fetched again."""
+    def _hold(self, held):
+        """Keep the outputs of a task while its record lasts, and fetch one of them for reading: a record for its result,
+        or (record, sandbox path) for a file it writes."""
         if type(held) is _Record:
             record = held
             file = record.result
             key = record.number
-            record.pin += pin
         else:
             record, path = held
             key = (record.number, path)
@@ -1224,8 +1182,7 @@ class _Workers(_Runner):
             with self._lock:
                 self._unsendable.discard(key)
         executor = self._executor
-        if pin and _capi.vine_graph_executor_pin_file(executor, file) != 0:
-            raise RuntimeError("failed to pin a result")
+        _capi.vine_graph_executor_want_node(executor, record.node, 1)
         if _capi.vine_graph_executor_fetch_file(executor, file) != 0:
             raise RuntimeError("failed to fetch a result")
 
@@ -1442,14 +1399,6 @@ class _Workers(_Runner):
                 else:
                     self._release_for_store(record)
             finished.append((record, entry))
-        # A released node stays until its record is let go, so releases are only drained. A node that ran again after
-        # its release is kept by C until its record is let go.
-        while capi.vine_graph_executor_next_released(executor):
-            pass
-        while node := capi.vine_graph_executor_next_kept(executor):
-            record = records.get(node)
-            if record is not None:
-                record.kept = True
         if finished:
             unseen = []  # entries of the tasks that the program dropped before it could see how they finished
             with self._lock:
@@ -1523,7 +1472,7 @@ class _Workers(_Runner):
     # Published state, read by the threads that use the Executor.
 
     def hold(self, record, path=None):
-        """Pin and fetch a result, or the file at a sandbox path, of a completed task once, so it can be read."""
+        """Keep and fetch a result, or the file at a sandbox path, of a completed task once, so it can be read."""
         if path is None:
             if record.held:
                 return
@@ -1573,7 +1522,7 @@ class _Workers(_Runner):
                 if known:
                     del self._paths[key]
             if known:
-                self._enqueue(functools.partial(self._hold, record if path is None else (record, path), False))
+                self._enqueue(functools.partial(self._hold, record if path is None else (record, path)))
 
     def result(self, record, timeout=None):
         """Return the result of a completed task, fetched to the Manager once."""
@@ -1711,7 +1660,7 @@ def _durability(durability):
 
 def _write_entries(store, entries, runner_reference):
     """Write the entries of tasks that missed the store, in the store thread, until None arrives, and tell the runner
-    when each is done so it unpins the outputs."""
+    when each is done so it gives back the outputs."""
     while True:
         item = entries.get()
         if item is None:

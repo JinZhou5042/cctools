@@ -108,10 +108,6 @@ _REMOVED_SETTINGS = {
 # the library on each Worker loads when it starts, so tasks do not fetch their files. Zero, the default, caches none.
 EDATA_CACHE = "edata-cache"
 
-# Why a result is pinned, as bits of _Record.keep: no task that was submitted reads it yet, or its task wrote a file
-# that no task reads. While either holds, the release rule leaves the result alone.
-_SINK = 1
-_FINAL = 2
 
 # The entry of every task that completed, which the records share. A failure is (_FAILED, record of the source,
 # message, reason, exit code), and only a source holds its message, reason, and exit code.
@@ -268,12 +264,11 @@ class _Record:
     tables, which the C node id leads to. A task is live exactly when it has one, and its Task holds it. A record holds
     no Task, so a Task is collected when the program lets go of it, which lets go of the record.
 
-    The thread that submits the task sets the fields, and the background thread sets node, result, the C file ids, pin,
-    and kept. finished is published under the runner's lock, and state changes under the lock of the Executor."""
+    The thread that submits the task sets the fields, and the background thread sets node, result, and the C file ids. finished is published under the runner's lock, and state changes under the lock of the Executor."""
 
     __slots__ = ("number", "func", "kind", "name", "options", "outputs", "staged", "node", "result", "files",
-                 "selections", "selection_files", "finished", "state", "dropped", "abandoned", "held", "keep", "pin",
-                 "kept", "store", "expand", "child")
+                 "selections", "selection_files", "finished", "state", "dropped", "abandoned", "held", "keep",
+                 "store", "expand", "child")
 
     def __init__(self, task, number):
         # The task's number among the tasks of its Executor, which names it in messages, its files in sandboxes, and
@@ -304,10 +299,8 @@ class _Record:
         self.state = _RUNNING
         self.dropped = False  # nothing can ask for the task anymore, so it is let go once it finished
         self.abandoned = False  # the runner let the record go, so its data is gone
-        self.held = False  # the result is pinned and fetched for reading
-        self.keep = 0  # why the result is pinned against release (_SINK, _FINAL), set by the submitting side
-        self.pin = 0  # pins that the record holds on its result in C
-        self.kept = False  # C keeps the node, which ran again after its outputs were released
+        self.held = False  # the result is kept and fetched for reading
+        self.keep = False  # its task wrote a file that no task reads, so its outputs are kept from the start
         # (key, directory of its entry or None) of a task of cache=True that has a key in the store, or None
         self.store = None
         # Of an Expand: what its expansion waits for and holds until it is sealed (_ExpandState), then the list of the
@@ -327,13 +320,13 @@ class _ExpandState:
     """What the expansion of an Expand needs until its builder ran: the builder, the stored arguments, the records of
     the tasks they read by key, the settings that the tasks it expands into take when they have none of their own
     (options, name, cache), the Executor, which those tasks belong to, the data keys whose fetched data the builder
-    still waits for and the data by key, the C files pinned for it, and how far it is: 0 waiting for data, 1 handed to
-    the thread of expansions, 2 done. A local runner uses none of the last four. owner is a weak reference to the Task
+    still waits for and the data by key, and how far it is: 0 waiting for data, 1 handed to
+    the thread of expansions, 2 done. A local runner uses none of the last three. owner is a weak reference to the Task
     whose collection lets go of the tasks of the expansion: the Expand's own, or that of the Expand whose expansion
     made this one. A Task of a task of the expansion holds that Task, so its record lives while it does."""
 
     __slots__ = ("builder", "args", "kwargs", "sources", "options", "name", "cache", "executor", "waiting", "data",
-                 "pinned", "phase", "owner")
+                 "phase", "owner")
 
     def __init__(self, task, owner=None):
         self.owner = weakref.ref(task) if owner is None else owner
@@ -347,7 +340,6 @@ class _ExpandState:
         self.executor = task._executor
         self.waiting = 0
         self.data = {}
-        self.pinned = []
         self.phase = 0
 
 
@@ -554,12 +546,6 @@ class _Runner:
     # do nothing unless a runner on Workers overrides them.
     def first_submission(self):
         return contextlib.nullcontext()
-
-    def pin(self, record):
-        pass
-
-    def unpin(self, record):
-        pass
 
     def hold(self, record, path=None):
         pass

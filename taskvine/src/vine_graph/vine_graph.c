@@ -188,6 +188,7 @@ static int vine_graph_link_parent(struct vine_graph_node *node, struct vine_grap
 {
 	vine_graph_array_push(&parent->children, node);
 	parent->live_children++;
+	parent->has_reader = 1;
 	node->refs++;
 	if (node->depth < parent->depth + 1) {
 		node->depth = parent->depth + 1;

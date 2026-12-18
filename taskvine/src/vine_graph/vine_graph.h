@@ -27,7 +27,6 @@ struct vine_graph_mount {
 	struct vine_file *file;	      // a reference of its own, so undeclaring the file leaves the mount valid
 	uint64_t file_id;	      // the graph's id of the file, or zero for an input the node owns
 	struct vine_graph_node *node; // borrowed node that mounts the file
-	int pins;		      // on an output, frontend references that keep it from being released
 	unsigned local : 1;	      // on an output, a vault copy exists and is counted in the node's local_outputs
 	unsigned unsendable : 1;      // on an output, the vault cannot take it, as it takes no directory
 	unsigned after : 1;	      // on an input, it only orders the node after its producer: never sent to the task
@@ -74,7 +73,8 @@ struct vine_graph_node {
 
 	unsigned asked : 1;	    // runs again because the frontend asked for it after its release
 	unsigned let_go : 1;	    // the frontend no longer needs the node, which is removed once every child was removed
-	unsigned kept : 1;	    // ran again after its release, and kept until the frontend lets it go (never released meanwhile)
+	unsigned wanted : 1;	    // the frontend asked for its outputs and may ask again, so they are kept until it lets go
+	unsigned has_reader : 1;    // a node that reads it was submitted at some time
 	unsigned reading : 1;	    // submitted and not finished, so counted in each parent's readers
 	unsigned unfit : 1;	    // waited for more than the largest Worker had at the last check
 	unsigned noticed : 1;	    // reported once by vine_graph_executor_next_unfit()
@@ -88,7 +88,6 @@ struct vine_graph_node {
 	int remaining_parents;	    // parents not completed yet
 	int depth;		    // longest path from a source, computed by vine_graph_link_node
 	int failures;		    // failed attempts, bounded by the executor's retry limit
-	int pinned_outputs;	    // outputs with pins, so a release check costs O(1) instead of a pass over outputs
 	int local_outputs;	    // outputs with a vault copy, so the anchor check costs O(1) instead of a pass over outputs
 	int durable_children;	    // executor's release check: every child before this index was durable when checked
 	int exposed;		    // outputs the executor counts as exposed: completed, neither anchored nor released
