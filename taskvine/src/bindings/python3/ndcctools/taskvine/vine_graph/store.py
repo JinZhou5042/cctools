@@ -7,9 +7,10 @@
 A task is known by a key, a SHA-256 digest of what decides its result: its function or command, its arguments
 serialized, the keys of the tasks it reads with the selection or file it reads of each, and the path, size, and
 modification time of each File it reads, a directory by a walk of its tree. A function that the program defines is
-serialized by value, so its code, the values it captures, and the globals it reaches are in the key, and a function of
-the program's own modules, which serialization names only, adds the path, size, and modification time of its module
-file. A task that reads a task without a key, a URL, or a shared object has no key and runs as usual.
+serialized by value, so its code, the values it captures, and the globals it reaches are in the key. Of the modules
+that serialization names only, and all that they import, the key takes the path, size, and modification time of the
+file (_Modules). A task that reads a task without a key, a URL, or a shared object has no key and runs as usual. When
+it is not certain that the same code runs, the key differs or there is none.
 
 An entry is a directory <store>/<key[:2]>/<key> that holds the result (RESULT), the declared files under files/, and
 the selections of the result that readers mount (sel-<digest>). It is written in a directory of its own and renamed
@@ -18,22 +19,28 @@ write that a crash interrupted leaves a directory named <key>.tmp-<pid>-<n>, whi
 when that process is gone.
 """
 
+import collections
+import dis
 import hashlib
+import importlib.machinery
+import importlib.util
+import io
 import itertools
 import os
 import shutil
 import sys
 import sysconfig
 import threading
+import time
 import types
 
 import cloudpickle
 
-from .graph import URL, Command, File, Shared, _EachRef, _FileRef, _Ref, replace_symbols
+from .graph import URL, Command, Expand, File, Shared, _EachRef, _FileRef, _Ref, _kind, _plain, replace_symbols
 from . import library
 
 # What the key covers besides the task: the format of the key, and the Python and cloudpickle that serialize it.
-KEY_FORMAT = 1
+KEY_FORMAT = 2
 # The file of an entry that holds the result of its task.
 RESULT = "result"
 # The directory of an entry that holds the declared files of its task.
@@ -82,53 +89,296 @@ def _file_key(path, name):
     return ("directory", path, name, tuple(tree))
 
 
-def _module_files(func):
-    """Return (path, size, mtime) of the program's own module files that a function's code names, which serialization
-    names only: the function's own module and those of the functions, classes, and modules its globals hold."""
-    found = {}
-    seen = set()
-
-    def visit(value, depth):
-        if depth > 8 or id(value) in seen:
-            return
-        seen.add(id(value))
-        if isinstance(value, types.ModuleType):
-            path = own_module_file(value.__name__)
-            if path:
-                found[path] = None
-            return
-        module = getattr(value, "__module__", None)
-        if isinstance(module, str):
-            path = own_module_file(module)
-            if path:
-                found[path] = None
-        code = getattr(value, "__code__", None)
-        if code is None:
-            return
-        globals_ = getattr(value, "__globals__", {})
-        codes = [code]
-        while codes:
-            current = codes.pop()
-            for name in current.co_names:
-                if name in globals_:
-                    target = globals_[name]
-                    if isinstance(target, (types.FunctionType, types.ModuleType, type)):
-                        visit(target, depth + 1)
-            codes.extend(const for const in current.co_consts if isinstance(const, types.CodeType))
-
-    visit(func, 0)
-    return tuple(_stat(path) for path in sorted(found))
-
-
 class NotCacheable(Exception):
     """A task of cache=True has no key, for the reason the message gives, and runs as usual."""
+
+
+class _Modules:
+    """The files of the modules that tasks run code of. A module of the program counts with every module that it imports
+    anywhere in its code, and an installed package counts by the file of its top level, which an upgrade replaces."""
+
+    def __init__(self):
+        self._started = time.time_ns()
+        self._reached = {}  # name of a module -> {name: (path, size, modification time)} of it and what it imports
+
+    def files(self, names):
+        """Return what the key takes of the modules with these names."""
+        found = {}
+        for name in names:
+            if name not in self._reached:
+                self._reached[name] = self._reach(name)
+            found.update(self._reached[name])
+        return sorted(found.items())
+
+    def _reach(self, first):
+        found = {}
+        seen = set()
+        names = [(first, True)]
+        while names:
+            name, certain = names.pop()
+            top, _, rest = name.partition(".")
+            if name in seen or top in sys.stdlib_module_names or top in ("__main__", "ndcctools", ""):
+                continue
+            seen.add(name)
+            if rest:
+                # An import runs the packages around a module too.
+                names.append((name.rpartition(".")[0], True))
+            spec = _find_module(name)
+            if spec is None:
+                if certain:
+                    found[name] = None
+                continue
+            if not spec.has_location:
+                continue
+            path = os.path.abspath(spec.origin)
+            installed = any(os.path.commonpath((path, root)) == root for root in _INSTALLED)
+            if installed and rest and _find_module(top).has_location:
+                continue
+            found[name] = _stat(path)
+            if found[name][2] > self._started:
+                raise NotCacheable(f"its module {name} changed while the Executor was open")
+            if not installed:
+                try:
+                    code = spec.loader.get_code(name)
+                except Exception as error:
+                    raise NotCacheable(f"its module {name} cannot be read: {error}") from None
+                if code is not None:
+                    names.extend(_imports(code, name if spec.submodule_search_locations else name.rpartition(".")[0]))
+        return found
+
+
+def _find_module(name):
+    """Return the spec of a module, which is not imported for that, or None."""
+    spec = None
+    prefix = ""
+    for part in name.split("."):
+        prefix = f"{prefix}.{part}" if prefix else part
+        loaded = getattr(sys.modules.get(prefix), "__spec__", None)
+        try:
+            if loaded is not None:
+                spec = loaded
+            elif spec is None:
+                spec = importlib.util.find_spec(prefix)
+            else:
+                spec = importlib.machinery.PathFinder.find_spec(prefix, spec.submodule_search_locations or [])
+        except (ImportError, ValueError):
+            return None
+        if spec is None:
+            return None
+    return spec
+
+
+def _imports(code, package):
+    """Yield (name, whether it must be a module) for the imports anywhere in code. Code that may import any module by a
+    computed name raises NotCacheable."""
+    codes = [code]
+    while codes:
+        code = codes.pop()
+        codes.extend(const for const in code.co_consts if isinstance(const, types.CodeType))
+        if "import_module" in code.co_names or "__import__" in code.co_names:
+            raise NotCacheable("its code imports modules by a computed name")
+        if not any(dis.opname[op] == "IMPORT_NAME" for op in code.co_code[::2]):
+            continue
+        instructions = [each for each in dis.get_instructions(code) if each.opname != "EXTENDED_ARG"]
+        for index, instruction in enumerate(instructions):
+            if instruction.opname != "IMPORT_NAME":
+                continue
+            # The level of a relative import and the names after "from" are loaded right before.
+            level, names = (before.argval for before in instructions[index - 2:index])
+            name = instruction.argval
+            if level:
+                try:
+                    name = importlib.util.resolve_name("." * level + name, package)
+                except ImportError:
+                    raise NotCacheable(f"it imports {'.' * level + name} outside of a package") from None
+            yield name, True
+            for item in names or ():
+                yield f"{name}.{item}", False
+
+
+class _KeyPickler(cloudpickle.Pickler):
+    """Serializes a value for a key, never to be loaded: what is equal in two processes gives equal bytes. It leaves out
+    where in a file code stands, and puts the names of modules that the value needs in modules."""
+
+    # What a code object does, without its file and lines.
+    _CODE = ("co_argcount", "co_posonlyargcount", "co_kwonlyargcount", "co_flags", "co_code", "co_consts", "co_names",
+             "co_varnames", "co_freevars", "co_cellvars", "co_name", "co_exceptiontable")
+    # Entries of a class that Python makes from its code, its lines, or when it is used.
+    _CLASS = ("__firstlineno__", "__static_attributes__", "__annotations_cache__")
+
+    def __init__(self, stream, modules):
+        super().__init__(stream, protocol=cloudpickle.DEFAULT_PROTOCOL)
+        self._modules = modules
+
+    def persistent_id(self, value):
+        # The order of a set changes from process to process.
+        if type(value) is set or type(value) is frozenset:
+            return (type(value).__name__, sorted(_key_bytes(item, self._modules) for item in value))
+        return None
+
+    def reducer_override(self, value):
+        if isinstance(value, types.CodeType):
+            self._modules.update(name for name, certain in _imports(value, getattr(sys.modules["__main__"], "__package__", None))
+                                 if certain or _find_module(name))
+            return tuple, (tuple(getattr(value, name, None) for name in self._CODE),)
+        reduced = super().reducer_override(value)
+        if isinstance(value, types.ModuleType):
+            self._modules.add(value.__name__)
+        elif isinstance(value, (type, types.FunctionType, types.BuiltinFunctionType)):
+            self._modules.add(value.__module__ if isinstance(value.__module__, str) else "")
+            if isinstance(value, type) and type(reduced) is tuple and len(reduced) > 2:
+                # A class that is serialized by value has a random id among its arguments.
+                tracker = cloudpickle.cloudpickle._get_or_create_tracker_id(value)
+                state = {name: item for name, item in reduced[2][0].items() if name not in self._CLASS}
+                reduced = (reduced[0], tuple(None if item is tracker else item for item in reduced[1]),
+                           (state, *reduced[2][1:]), *reduced[3:])
+        return reduced
+
+
+def _key_bytes(value, modules):
+    stream = io.BytesIO()
+    _KeyPickler(stream, modules).dump(value)
+    return stream.getvalue()
+
+
+# What a task reads in place of a symbol in its arguments.
+_Read = collections.namedtuple("_Read", ("kind", "key", "detail"))
+
+
+class Keys:
+    """Makes the keys of the tasks of one Executor, which sends library_files to its Workers."""
+
+    def __init__(self, library_files=None):
+        self._modules = _Modules()
+        files = []
+        for path, name in (library_files or {}).items():
+            # Tasks may read such a file without naming it, unless it is a module, which counts where it is imported.
+            path = os.path.abspath(path)
+            spec = _find_module(name[:-3]) if name.endswith(".py") and "/" not in name else None
+            if spec is None or not spec.has_location or os.path.abspath(spec.origin) != path:
+                files.append(_file_key(path, name))
+        self._base = repr((KEY_FORMAT, sys.version, sorted(library.runtime_identity().items()), files))
+
+    def digest(self, value):
+        """Return the digest of a value and of the modules that it needs."""
+        modules = set()
+        try:
+            data = _key_bytes(value, modules)
+        except NotCacheable:
+            raise
+        except Exception as error:
+            raise NotCacheable(f"it cannot be serialized: {error}") from None
+        return hashlib.sha256(data + repr(self._modules.files(modules)).encode()).hexdigest()
+
+    def key(self, task, key_of):
+        """Return the key of a task, or raise NotCacheable. key_of(parent) returns the key of a task that it reads, or
+        raises NotCacheable."""
+        parents = {parent.key: parent for parent in task._parents}
+
+        def replace(ref):
+            kind = type(ref)
+            if kind is _Ref:
+                return _Read("task", key_of(parents[ref.key]), ref.steps)
+            if kind is _FileRef:
+                return _Read("task file", key_of(parents[ref.key]), ref.path)
+            if kind is _EachRef:
+                return _Read("each", None, tuple(replace(each) for each in ref.refs))
+            if kind is File:
+                return _Read("file", None, self.file_key(task, ref))
+            if kind is URL:
+                return self.url_key(ref)
+            if kind is Shared:
+                raise NotCacheable("it reads a shared object")
+            raise NotCacheable(f"it reads {ref!r}")
+
+        command = isinstance(task, Command)
+        values = [None if command else task._func, *task._args, *task._kwargs.values()]
+        parts = [self._base, task._func if command else None, tuple(task._outputs or ()), len(task._args), tuple(task._kwargs)]
+        first = {}  # id of a value -> its place among the values, since the function may change one that it gets twice
+        problem = None
+        for place, value in enumerate(values):
+            if type(value) in _LITERALS:
+                parts.append((type(value).__name__, repr(value)))
+            elif first.setdefault(id(value), place) != place:
+                parts.append(("again", first[id(value)]))
+            else:
+                try:
+                    parts.append(self.value_key(value, replace))
+                except NotCacheable as error:
+                    problem = problem or str(error)
+        if problem is not None:
+            raise NotCacheable(problem)
+        return hashlib.sha256(repr(parts).encode("utf-8", "surrogatepass")).hexdigest()
+
+    def value_key(self, value, replace):
+        """Return what the key takes of an argument, whose symbols replace() stands in for."""
+        return self.digest(replace_symbols((value,), replace, _plain))
+
+    def file_key(self, task, file):
+        return _file_key(file.path, file.name)
+
+    def url_key(self, url):
+        raise NotCacheable("it reads a URL, whose content may change")
+
+
+class Digests(Keys):
+    """Makes the digests by which C knows the nodes of a run again in a later one (vine_graph_task.digest). C adds what
+    the files and the other tasks hold that a task reads, so a digest only says where each of them is used. staged(value)
+    returns the _Staged copy of a function or argument that tasks share, which keeps its digest, or None."""
+
+    def __init__(self, library_files, staged):
+        super().__init__(library_files)
+        self._staged = staged
+        self._noticed = set()
+
+    def of(self, task):
+        """Return the digest of a task, or None for a task that runs again in every run, which is said once for each
+        function or command line."""
+        places = {parent.key: place for place, parent in enumerate(task._parents)}
+        try:
+            key = self.key(task, lambda parent: places[parent.key])
+        except (NotCacheable, OSError) as error:
+            func = task._func
+            name = func if type(func) is str else getattr(func, "__name__", None)
+            if name not in self._noticed:
+                self._noticed.add(name)
+                print(f"vine_graph: tasks of {name} run again in a later run: {error}", file=sys.stderr, flush=True)
+            return None
+        return hashlib.sha256(repr((key, _kind(task).__name__, tuple(task._chains or ()))).encode()).hexdigest()
+
+    def value_key(self, value, replace):
+        replaced = replace_symbols((value,), replace, _plain)[0]
+        staged = self._staged(value) if replaced is value else None
+        if staged is None:
+            return self.digest(replaced)
+        # Tasks run the staged copy, so a later change of the object does not matter.
+        if staged.digest is None:
+            try:
+                staged.digest = self.digest(value)
+            except NotCacheable as error:
+                staged.digest = error
+        if isinstance(staged.digest, NotCacheable):
+            raise NotCacheable(str(staged.digest))
+        return staged.digest
+
+    def file_key(self, task, file):
+        # A builder reads its files in this process, so C does not see them.
+        return super().file_key(task, file) if _kind(task) is Expand else (file.path, file.name)
+
+    def url_key(self, url):
+        return _Read("url", None, (url.url, url.name))
+
+
+# Values whose repr() tells all.
+_LITERALS = frozenset((int, float, bool, complex, type(None), str, bytes))
 
 
 class Store:
     """A store directory, which one Executor reads and writes. Keys are made in the thread that submits; entries are
     written by a thread of the store, so a miss costs the run nothing while its outputs are copied."""
 
-    def __init__(self, path):
+    def __init__(self, path, library_files=None):
+        self._keys = Keys(library_files)
         self.path = os.path.abspath(os.path.expanduser(os.fspath(path)))
         os.makedirs(self.path, exist_ok=True)
         self.hits = 0
@@ -169,45 +419,13 @@ class Store:
     # Keys.
 
     def key(self, task):
-        """Return the key of a task, whose parents have theirs already, or raise NotCacheable."""
-        parents = {parent.key: parent for parent in task._parents}
-        func = task._func
-        digest = hashlib.sha256()
-        digest.update(repr((KEY_FORMAT, sys.version_info[:2], cloudpickle.__version__)).encode())
-        if isinstance(task, Command):
-            digest.update(repr(("command", func, task.outputs)).encode())
-        else:
-            digest.update(cloudpickle.dumps(func))
-            digest.update(repr(("function", task.outputs, _module_files(func))).encode())
+        """Return the key of a task, or raise NotCacheable."""
+        def key_of(parent):
+            if parent._store is None:
+                raise NotCacheable(f"it reads {parent!r}, whose function is not cache=True")
+            return parent._store[0]
 
-        def replace(ref):
-            kind = type(ref)
-            if kind is _Ref:
-                parent = parents[ref.key]
-                if parent._store is None:
-                    raise NotCacheable(f"it reads {parent!r}, whose function is not cache=True")
-                return ("task", parent._store[0], ref.steps)
-            if kind is _FileRef:
-                parent = parents[ref.key]
-                if parent._store is None:
-                    raise NotCacheable(f"it reads a file of {parent!r}, whose function is not cache=True")
-                return ("task file", parent._store[0], ref.path)
-            if kind is _EachRef:
-                return ("each", tuple(replace(each) for each in ref.refs))
-            if kind is File:
-                return _file_key(ref.path, ref.name)
-            if kind is URL:
-                raise NotCacheable("it reads a URL, whose content may change")
-            if kind is Shared:
-                raise NotCacheable("it reads a shared object")
-            raise NotCacheable(f"it reads {ref!r}")
-
-        arguments = replace_symbols((tuple(task._args), dict(task._kwargs)), replace)
-        try:
-            digest.update(cloudpickle.dumps(arguments))
-        except Exception as error:
-            raise NotCacheable(f"its arguments cannot be serialized: {error}") from None
-        return digest.hexdigest()
+        return self._keys.key(task, key_of)
 
     def notice(self, task, reason):
         """Count a task of cache=True without a key, and say why once per function or command line."""

@@ -23,9 +23,9 @@
 %thread vine_graph_data_save;
 %thread vine_graph_watch_next;
 
-/* A task is a tuple of its name, command, profile, flags, outputs, inputs, adopted files, and error, as in struct
- * vine_graph_task, with None for NULL. An input is a tuple of its members. The task points into the objects of the
- * tuple, which the caller holds until the call returns. */
+/* A task is a tuple of its name, command, profile, flags, outputs, inputs, adopted files, error, and perhaps its digest and
+ * step, as in struct vine_graph_task, with None for NULL. An input is a tuple of its members. The task points into the
+ * objects of the tuple, which the caller holds until the call returns. */
 %{
 static int vine_graph_string_of(PyObject *object, const char **string)
 {
@@ -92,9 +92,11 @@ static struct vine_graph_input *vine_graph_inputs_of(PyObject *list, int *count)
 	$1 = &task;
 	PyObject *name, *command, *profile, *outputs, *inputs, *adopt, *error;
 	void *requests = NULL;
-	if (!PyTuple_Check($input) || !PyArg_ParseTuple($input, "OOOiOOOO", &name, &command, &profile, &task.flags, &outputs, &inputs, &adopt, &error)) {
+	unsigned long long step = 0;
+	if (!PyTuple_Check($input) || !PyArg_ParseTuple($input, "OOOiOOOO|zK", &name, &command, &profile, &task.flags, &outputs, &inputs, &adopt, &error, &task.digest, &step)) {
 		SWIG_fail;
 	}
+	task.step = step;
 	if (!vine_graph_string_of(name, &task.name) || !vine_graph_string_of(command, &task.command) || !vine_graph_string_of(error, &task.error)) {
 		SWIG_fail;
 	}
@@ -154,12 +156,12 @@ static struct vine_graph_input *vine_graph_inputs_of(PyObject *list, int *count)
 		SWIG_fail;
 	}
 }
-/* What a save takes is a tuple of the bytes, whether the owner may execute them, and the path, as a read returns. Its name keeps the
- * typemap of a read away, which matches whatever is const. */
+/* What a save takes is a tuple of the bytes, whether the owner may execute them, the path, and whether it is lasting. Its
+ * name keeps the typemap of a read away, which matches whatever is const. */
 %typemap(in) const struct vine_graph_data *saved (struct vine_graph_data data = {0})
 {
 	Py_ssize_t length = 0;
-	if (!PyTuple_Check($input) || !PyArg_ParseTuple($input, "z#iz", &data.bytes, &length, &data.executable, &data.path)) {
+	if (!PyTuple_Check($input) || !PyArg_ParseTuple($input, "z#izi", &data.bytes, &length, &data.executable, &data.path, &data.lasting)) {
 		SWIG_fail;
 	}
 	data.length = (size_t)length;

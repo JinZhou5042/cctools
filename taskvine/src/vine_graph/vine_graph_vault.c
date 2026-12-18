@@ -62,6 +62,8 @@ struct copy {
 	char token[VAULT_TOKEN_LENGTH + 1]; /* Secret path of the url. */
 	char *url;
 	char *path;	   /* Copy on disk, or NULL for one in memory. */
+	char *saved;	   /* File that a copy in memory was also written to, or NULL. */
+	int named;	   /* The file stays when a vault that keeps files is deleted. */
 	int adopted;	   /* The path belongs to the caller. */
 	int64_t size;	   /* Reserved from the request on. */
 	int attempts;	   /* How often a worker was asked, or zero if no request for the copy is open. */
@@ -78,6 +80,7 @@ struct vine_graph_vault {
 	int port;
 	uint64_t next_id;
 	int write_failure_noticed;
+	int save_error; /* Why the last write of a small file failed, or zero, which the thread that writes sets atomically. */
 
 	/* Only for the manager thread. */
 	struct itable *copies; /* vine_file address -> copy. */
@@ -92,14 +95,19 @@ struct vine_graph_vault {
 	struct hash_table *tokens; /* Token -> copy on disk. */
 	struct set *links;	   /* Connections being served. */
 	struct list *ended;	   /* COPY_ENDED. */
-	struct list *deleted;	   /* Copies to delete by the thread for that. */
+	struct list *jobs;	   /* For the thread that deletes files. */
 	int64_t reserved;
 	int stopping;
 	int threads, idle_threads;
 	int deleter_started;
 	pthread_t deleter;
 	pthread_cond_t stopped; /* A thread ended. */
-	pthread_cond_t work;	/* There is something to delete. */
+	pthread_cond_t work;	/* There is a job. */
+};
+
+struct job {
+	void (*function)(void *, void *);
+	void *first, *second;
 };
 
 /* Threads must not take the signals of the program. */
@@ -118,10 +126,11 @@ static void copy_delete(struct copy *c)
 {
 	free(c->url);
 	free(c->path);
+	free(c->saved);
 	free(c);
 }
 
-/* An unlink can wait for the disk, so a thread of its own does it. The room of a file is free when it is gone. */
+/* An unlink can wait for the disk, so a thread of its own does it. */
 
 static void *delete_files(void *argument)
 {
@@ -129,13 +138,12 @@ static void *delete_files(void *argument)
 
 	pthread_mutex_lock(&v->lock);
 	while (1) {
-		struct copy *c = list_pop_head(v->deleted);
-		if (c) {
+		struct job *job = list_pop_head(v->jobs);
+		if (job) {
 			pthread_mutex_unlock(&v->lock);
-			unlink(c->path);
+			job->function(job->first, job->second);
+			free(job);
 			pthread_mutex_lock(&v->lock);
-			v->reserved -= c->size;
-			copy_delete(c);
 		} else if (v->stopping) {
 			break;
 		} else {
@@ -147,15 +155,39 @@ static void *delete_files(void *argument)
 	return NULL;
 }
 
-/* Pass a file on to be deleted, with the lock held. The size stays reserved until then. */
+/* Pass a job on, with the lock held. */
 
-static void delete_later(struct vine_graph_vault *v, struct copy *c)
+static void add_job(struct vine_graph_vault *v, void (*function)(void *, void *), void *first, void *second)
 {
+	struct job *job = xxmalloc(sizeof(*job));
+	job->function = function;
+	job->first = first;
+	job->second = second;
 	if (!v->deleter_started) {
 		v->deleter_started = start_thread(&v->deleter, delete_files, v);
 	}
-	list_push_tail(v->deleted, c);
+	list_push_tail(v->jobs, job);
 	pthread_cond_signal(&v->work);
+}
+
+void vine_graph_vault_run(struct vine_graph_vault *v, void (*function)(void *, void *), void *first, void *second)
+{
+	pthread_mutex_lock(&v->lock);
+	add_job(v, function, first, second);
+	pthread_mutex_unlock(&v->lock);
+}
+
+/* The size of a file stays reserved until it is gone. */
+
+static void delete_copy(void *vault, void *copy)
+{
+	struct vine_graph_vault *v = vault;
+	struct copy *c = copy;
+	unlink(c->path ? c->path : c->saved);
+	pthread_mutex_lock(&v->lock);
+	v->reserved -= c->size;
+	pthread_mutex_unlock(&v->lock);
+	copy_delete(c);
 }
 
 static time_t transfer_stoptime(int64_t size)
@@ -235,7 +267,7 @@ static void handle_put(struct vine_graph_vault *v, struct link *l, const char *t
 	c->error = error;
 	c->state = COPY_ENDED;
 	if (c->removed) {
-		delete_later(v, c);
+		add_job(v, delete_copy, v, c);
 	} else {
 		list_push_tail(v->ended, c);
 	}
@@ -405,7 +437,7 @@ struct vine_graph_vault *vine_graph_vault_create(struct vine_manager *m, const c
 	v->tokens = hash_table_create(0, 0);
 	v->links = set_create(0);
 	v->ended = list_create();
-	v->deleted = list_create();
+	v->jobs = list_create();
 	pthread_mutex_init(&v->lock, NULL);
 	pthread_cond_init(&v->stopped, NULL);
 	pthread_cond_init(&v->work, NULL);
@@ -493,6 +525,14 @@ static void reserve(struct vine_graph_vault *v, int64_t size)
 	pthread_mutex_unlock(&v->lock);
 }
 
+/* The name of a file tells what it holds, and how large it is if it is complete. */
+
+static char *new_path(struct vine_graph_vault *v, const char *name, int64_t size)
+{
+	uint64_t id = v->next_id++;
+	return name ? string_format("%s/%s.%" PRIu64 ".%" PRId64, v->directory, name, id, size) : string_format("%s/%" PRIu64, v->directory, id);
+}
+
 /* Count a complete copy, or one that is no longer used. */
 
 static void count_stored(struct vine_graph_vault *v, struct copy *c, int sign)
@@ -507,7 +547,7 @@ static void count_stored(struct vine_graph_vault *v, struct copy *c, int sign)
 	}
 }
 
-vine_graph_vault_answer_t vine_graph_vault_request(struct vine_graph_vault *v, struct vine_file *f, int required)
+vine_graph_vault_answer_t vine_graph_vault_request(struct vine_graph_vault *v, struct vine_file *f, int required, const char *name)
 {
 	struct copy *c = itable_lookup(v->copies, (uintptr_t)f);
 	if (c) {
@@ -532,7 +572,8 @@ vine_graph_vault_answer_t vine_graph_vault_request(struct vine_graph_vault *v, s
 		c->state = COPY_FETCHING;
 		asked = vine_fetch_file_async(v->manager, f);
 	} else {
-		c->path = string_format("%s/%" PRIu64, v->directory, v->next_id++);
+		c->path = new_path(v, name, size);
+		c->named = name != NULL;
 		asked = copy_publish(v, c, COPY_ASKED) && vine_temp_send(v->manager, f, c->url);
 	}
 	if (!asked) {
@@ -650,7 +691,7 @@ struct vine_file *vine_graph_vault_next(struct vine_graph_vault *v, vine_graph_v
 	return NULL;
 }
 
-int vine_graph_vault_adopt(struct vine_graph_vault *v, struct vine_file *f, const char *path)
+static int adopt(struct vine_graph_vault *v, struct vine_file *f, const char *path, int adopted)
 {
 	struct stat info;
 
@@ -660,7 +701,8 @@ int vine_graph_vault_adopt(struct vine_graph_vault *v, struct vine_file *f, cons
 
 	struct copy *c = copy_create(v, f, info.st_size);
 	c->path = xxstrdup(path);
-	c->adopted = 1;
+	c->adopted = adopted;
+	c->named = !adopted;
 	if (!copy_publish(v, c, COPY_STORED)) {
 		itable_remove(v->copies, (uintptr_t)f);
 		copy_delete(c);
@@ -673,6 +715,28 @@ int vine_graph_vault_adopt(struct vine_graph_vault *v, struct vine_file *f, cons
 	}
 
 	return 1;
+}
+
+int vine_graph_vault_adopt(struct vine_graph_vault *v, struct vine_file *f, const char *path)
+{
+	return adopt(v, f, path, 1);
+}
+
+int vine_graph_vault_take(struct vine_graph_vault *v, struct vine_file *f, const char *path)
+{
+	if (!adopt(v, f, path, 0)) {
+		return 0;
+	}
+	/* Its size was counted with the others that were there. */
+	struct copy *c = itable_lookup(v->copies, (uintptr_t)f);
+	v->stats.bytes -= c->size;
+	return 1;
+}
+
+void vine_graph_vault_continue(struct vine_graph_vault *v, uint64_t first, int64_t bytes)
+{
+	v->next_id = first;
+	v->stats.bytes += bytes;
 }
 
 static struct copy *lookup_stored(struct vine_graph_vault *v, struct vine_file *f)
@@ -697,6 +761,68 @@ const char *vine_graph_vault_path(struct vine_graph_vault *v, struct vine_file *
 {
 	struct copy *c = lookup_stored(v, f);
 	return c ? c->path : NULL;
+}
+
+/* A file that is written in part has not the size that its name says, so it is never used. */
+
+struct small_file {
+	char *path;
+	int64_t size;
+	int mode;
+	char data[];
+};
+
+static void write_small_file(void *vault, void *file)
+{
+	struct small_file *s = file;
+	struct vine_graph_vault *v = vault;
+	errno = 0;
+	/* A file of the right size is used, so it has its mode before its contents. */
+	int fd = open(s->path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, (s->mode | 0600) & 0777);
+	if (fd < 0 || fchmod(fd, (s->mode | 0600) & 0777) < 0 || full_write(fd, s->data, s->size) != s->size) {
+		__atomic_store_n(&v->save_error, errno ? errno : EIO, __ATOMIC_RELAXED);
+	}
+	if (fd >= 0) {
+		close(fd);
+	}
+	free(s->path);
+	free(s);
+}
+
+void vine_graph_vault_save(struct vine_graph_vault *v, struct vine_file *f, const char *name, int mode)
+{
+	struct copy *c = lookup_stored(v, f);
+	if (!c || c->path || c->saved) {
+		return;
+	}
+	int error = __atomic_load_n(&v->save_error, __ATOMIC_RELAXED);
+	if (error && !v->write_failure_noticed) {
+		v->write_failure_noticed = 1;
+		debug(D_NOTICE | D_VINE, "could not store an output in %s, so a later run may compute more again: %s", v->directory, strerror(error));
+	}
+
+	c->saved = new_path(v, name, c->size);
+	c->named = 1;
+	/* The contents may be dropped before they are written. */
+	struct small_file *s = xxmalloc(sizeof(*s) + c->size);
+	s->path = xxstrdup(c->saved);
+	s->size = c->size;
+	s->mode = mode;
+	memcpy(s->data, vine_file_contents(f), c->size);
+	vine_graph_vault_run(v, write_small_file, v, s);
+}
+
+void vine_graph_vault_leave(struct vine_graph_vault *v, struct vine_file *f)
+{
+	struct copy *c = lookup_stored(v, f);
+	/* The file still takes its room. */
+	if (c && c->path) {
+		c->adopted = 1;
+	} else if (c && c->saved) {
+		v->stats.bytes += c->size;
+		free(c->saved);
+		c->saved = NULL;
+	}
 }
 
 void vine_graph_vault_remove(struct vine_graph_vault *v, struct vine_file *f)
@@ -729,8 +855,8 @@ void vine_graph_vault_remove(struct vine_graph_vault *v, struct vine_file *f)
 			count_stored(v, c, -1);
 			v->reserved += c->adopted ? 0 : c->size;
 		}
-		if (on_disk && !c->adopted && c->state != COPY_ASKED) {
-			delete_later(v, c);
+		if ((c->saved || on_disk) && !c->adopted && c->state != COPY_ASKED) {
+			add_job(v, delete_copy, v, c);
 		} else {
 			v->reserved -= c->adopted ? 0 : c->size;
 			copy_delete(c);
@@ -770,6 +896,10 @@ void vine_graph_vault_delete(struct vine_graph_vault *v)
 	}
 	struct vine_file *f;
 	while ((f = list_pop_head(files))) {
+		c = itable_lookup(v->copies, (uintptr_t)f);
+		if (c->named) {
+			vine_graph_vault_leave(v, f);
+		}
 		vine_graph_vault_remove(v, f);
 	}
 	list_delete(files);
@@ -793,7 +923,7 @@ void vine_graph_vault_delete(struct vine_graph_vault *v)
 	if (v->deleter_started) {
 		pthread_join(v->deleter, NULL);
 	}
-	list_clear(v->deleted, (void *)copy_delete);
+	list_clear(v->jobs, free);
 
 	link_close(v->listener);
 	itable_delete(v->copies);
@@ -802,7 +932,7 @@ void vine_graph_vault_delete(struct vine_graph_vault *v)
 	hash_table_delete(v->tokens);
 	set_delete(v->links);
 	list_delete(v->ended);
-	list_delete(v->deleted);
+	list_delete(v->jobs);
 	pthread_mutex_destroy(&v->lock);
 	pthread_cond_destroy(&v->stopped);
 	pthread_cond_destroy(&v->work);

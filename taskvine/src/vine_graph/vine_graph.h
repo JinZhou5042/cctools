@@ -22,7 +22,7 @@
 #include "taskvine.h"
 
 /* A file or URL that the frontend provides. Threads of the frontend find, hold, and let go of it under the lock of the
- * executor. Only the run thread touches file. */
+ * executor. Only the run thread touches file and stamp. */
 struct vine_graph_source {
 	uint64_t id;			// dense id, starting from one
 	char *path;			// owned path or URL
@@ -30,6 +30,7 @@ struct vine_graph_source {
 	int held;			// the frontend has not let go of it
 	int64_t readers;		// submitted nodes that mount it and were not removed, once for each mount
 	struct vine_file *file;		// the declared file, or NULL before the first node that reads it is linked
+	char *stamp;			// owned text that changes with the file, which tells a later run whether it did, or NULL
 	struct vine_graph_source *next; // the next source that nobody needs, once it left the tables
 };
 
