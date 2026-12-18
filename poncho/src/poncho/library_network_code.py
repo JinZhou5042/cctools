@@ -21,12 +21,25 @@ import time
 from datetime import datetime
 import socket
 from threadpoolctl import threadpool_limits
+from ndcctools.taskvine import utils as library_utils
 from ndcctools.taskvine.utils import load_variable_from_library
 
 # self-pipe to turn a sigchld signal when a child finishes execution
 # into an I/O event.
 r, w = os.pipe()
 exec_method = None
+
+# Pipe on which forked functions leave notes for the library (library_utils.note_library()). Both ends do not block. A
+# note that does not fit is dropped, because notes are hints.
+note_r, note_w = os.pipe()
+os.set_blocking(note_r, False)
+os.set_blocking(note_w, False)
+
+# Whether the library still passes notes to its note handler (library_utils.set_library_note_handler()).
+passing_notes = True
+
+# The sandbox and the standard output file of each forked function process, by pid.
+pid_to_files = {}
 
 
 # This class captures how results from FunctionCalls are conveyed from
@@ -85,6 +98,14 @@ def sigchld_handler(signum, frame):
     os.write(w, b"a")
 
 
+# Load the arguments of a function call from its infile. A function call without an infile takes no arguments.
+def load_function_infile(in_file_path):
+    if not os.path.exists(in_file_path):
+        return {}
+    with open(in_file_path, "rb") as f:
+        return cloudpickle.load(f)
+
+
 # Split an invocation into its function id, name, sandbox, stdout file, number of slots, and key=value options. The
 # worker writes the number of slots k when k is above one or when options follow, and the options cores=<k> and
 # memory=<MB> when the call holds cores and memory of the worker (a library in pool mode).
@@ -100,6 +121,58 @@ def parse_invocation(line):
         else:
             function_slots = int(field)
     return function_id, function_name, function_sandbox, function_stdout_filename, function_slots, options
+
+
+# Send the notes that a function left to the library, as one write of at most PIPE_BUF bytes, so the notes of different
+# processes never interleave.
+def send_notes():
+    data = b""
+    for note in library_utils.library_notes:
+        line = f"{note}\n".encode()
+        if len(data) + len(line) <= select.PIPE_BUF:
+            data += line
+    if data:
+        try:
+            os.write(note_w, data)
+        except BlockingIOError:
+            pass
+
+
+# Pass the notes that functions left to the library's note handler, in the library process, so the functions forked
+# afterwards inherit what it loads. The handler is not called again once it raises or leaves a thread running.
+def pass_notes():
+    global passing_notes
+    try:
+        notes = os.read(note_r, 65536).decode().split()
+    except BlockingIOError:
+        return
+    handler = library_utils.library_note_handler
+    if not passing_notes or handler is None:
+        return
+    try:
+        handler(notes)
+    except Exception:
+        passing_notes = False
+        stdout_timed_message(f"error: the library's note handler failed, so it is not called again: {traceback.format_exc()}")
+    threading_module = sys.modules.get("threading")
+    if passing_notes and threading_module and threading_module.active_count() > 1:
+        passing_notes = False
+        stdout_timed_message("the library's note handler started a thread, so it is not called again")
+
+
+# A function that ended its process with status 0 by itself, such as with os._exit(0), wrote no result. Report it as
+# failed, instead of as a success whose result went missing.
+def check_exit_status(pid, exit_status):
+    sandbox, stdout_filename = pid_to_files.pop(pid)
+    if exit_status != 0 or os.path.exists(os.path.join(sandbox, "outfile")):
+        return exit_status
+    try:
+        with open(os.path.join(sandbox, stdout_filename), "a") as f:
+            f.write("error: the function ended its process with status 0 instead of returning\n")
+    except OSError:
+        # the sandbox of a cancelled call may be gone.
+        pass
+    return 1 << 8
 
 
 # Read data from worker, start function, and dump result to `outfile`. thread_limit is the thread limit of a call that
@@ -152,8 +225,7 @@ def start_function(in_pipe_fd, thread_limit=1):
                 os.chdir(function_sandbox)
 
                 # parameters are represented as infile.
-                with open("infile", "rb") as f:
-                    event = cloudpickle.load(f)
+                event = load_function_infile("infile")
 
                 # output of execution should be dumped to outfile.
                 result = globals()[function_name](event)
@@ -180,8 +252,7 @@ def start_function(in_pipe_fd, thread_limit=1):
         elif exec_method == "fork":
             try:
                 arg_infile = os.path.join(function_sandbox, "infile")
-                with open(arg_infile, "rb") as f:
-                    event = cloudpickle.load(f)
+                event = load_function_infile(arg_infile)
             except Exception:
                 stdout_timed_message(f"TASK {function_id} error: can't load the arguments from {arg_infile}")
                 return -1, function_id
@@ -236,6 +307,7 @@ def start_function(in_pipe_fd, thread_limit=1):
                         raise
 
                     # nothing failed
+                    send_notes()
                     stdout_timed_message(f"TASK {function_id} finished successfully")
                     exit_status = 0
                 except Exception as e:
@@ -248,6 +320,7 @@ def start_function(in_pipe_fd, thread_limit=1):
 
             # return pid and function id of child process to parent.
             else:
+                pid_to_files[p] = (function_sandbox, function_stdout_filename)
                 return p, function_id
         else:
             stdout_timed_message(f"error: invalid execution method {exec_method}")
@@ -463,6 +536,7 @@ def main():
                 while len(pid_to_func_id) > 0:
                     c_pid, c_exit_status = os.waitpid(-1, os.WNOHANG)
                     if c_pid > 0:
+                        c_exit_status = check_exit_status(c_pid, c_exit_status)
                         send_result(
                             out_pipe_fd,
                             args.worker_pid,
@@ -473,6 +547,8 @@ def main():
                     # no exited child to reap, break
                     else:
                         break
+                # a function writes its notes before it exits, and results go out first.
+                pass_notes()
     return 0
 
 

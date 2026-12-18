@@ -2877,7 +2877,13 @@ static int build_poll_table(struct vine_manager *q)
 	q->poll_table[0].revents = 0;
 	n = 1;
 
-	// Next are the links of the data service.
+	// The next item is the pipe that vine_wake() writes to from other threads.
+	q->poll_table[n].link = q->wake_link;
+	q->poll_table[n].events = LINK_READ;
+	q->poll_table[n].revents = 0;
+	n++;
+
+	// Then come the links of the data service.
 	vine_manager_data_service_poll(q->ds, &q->poll_table[n]);
 	n += VINE_DATA_POLL_LINKS;
 
@@ -3504,6 +3510,21 @@ static int should_resubmit_task(struct vine_manager *q, struct vine_worker_info 
 	if (t->result == VINE_RESULT_FORSAKEN) {
 		if (t->max_forsaken > -1 && t->forsaken_count > t->max_forsaken) {
 			return 0;
+		}
+
+		/* A declared local file that the vault cannot send fails the task, as a failed put at dispatch does. A file
+		 * that the worker holds was sent. */
+		struct vine_mount *m;
+		LIST_ITERATE(t->input_mounts, m)
+		{
+			struct vine_file_replica *replica = w ? vine_file_replica_table_lookup(w, m->file->cached_name) : NULL;
+			if (replica && replica->state == VINE_FILE_REPLICA_STATE_READY) {
+				continue;
+			}
+			if (vine_manager_data_service_vault_unsendable(q, m->file)) {
+				t->result = VINE_RESULT_INPUT_MISSING;
+				return 0;
+			}
 		}
 
 		/* forsaken tasks get a retry back as they are victims of circumstance */
@@ -4415,12 +4436,26 @@ struct vine_manager *vine_ssl_create(int port, const char *key, const char *cert
 	}
 
 	q->ds = vine_manager_data_service_create(runtime_dir);
-	if (!q->ds) {
-		debug(D_NOTICE, "Could not create the data service of the manager.");
+	int wake[2] = {-1, -1};
+	if (q->ds && pipe(wake) == 0) {
+		q->wake_link = link_attach_to_fd(wake[0]);
+	}
+	if (!q->wake_link) {
+		debug(D_NOTICE, "Could not create the data service or the wake pipe of the manager.");
+		if (wake[0] >= 0) {
+			close(wake[0]);
+			close(wake[1]);
+		}
+		vine_manager_data_service_delete(q->ds);
 		link_close(q->manager_link);
 		free(runtime_dir);
 		free(q);
 		return NULL;
+	}
+	q->wake_fd = wake[1];
+	for (int i = 0; i < 2; i++) {
+		fcntl(wake[i], F_SETFD, FD_CLOEXEC);
+		fcntl(wake[i], F_SETFL, O_NONBLOCK);
 	}
 
 	debug(D_VINE, "manager start on port %d with data port %d", q->port, vine_manager_data_service_port(q->ds));
@@ -4652,6 +4687,13 @@ int vine_disable_peer_transfers(struct vine_manager *q)
 	debug(D_VINE, "Peer Transfers disabled");
 	fprintf(stderr, "warning: Peer Transfers disabled. Temporary files will be returned to the manager upon creation.");
 	q->peer_transfers_enabled = 0;
+	return 1;
+}
+
+int vine_enable_external_recovery_handling(struct vine_manager *q)
+{
+	debug(D_VINE, "External recovery handling enabled");
+	q->external_recovery_handling = 1;
 	return 1;
 }
 
@@ -4915,6 +4957,8 @@ void vine_delete(struct vine_manager *q)
 	hash_table_delete(q->properties);
 
 	free(q->poll_table);
+	link_close(q->wake_link);
+	close(q->wake_fd);
 	free(q->ssl_cert);
 	free(q->ssl_key);
 
@@ -5509,6 +5553,13 @@ struct vine_task *vine_wait(struct vine_manager *q, int timeout)
 	return vine_wait_for_tag(q, NULL, timeout);
 }
 
+void vine_wake(struct vine_manager *q)
+{
+	/* Only the write touches the manager, so any thread may call this. A full pipe already holds a wake. */
+	ssize_t result = write(q->wake_fd, "x", 1);
+	(void)result;
+}
+
 struct vine_task *vine_wait_for_tag(struct vine_manager *q, const char *tag, int timeout)
 {
 	return vine_wait_internal(q, timeout, tag, -1);
@@ -5558,10 +5609,18 @@ static int poll_active_workers(struct vine_manager *q, int stoptime)
 	int i;
 	int workers_failed = 0;
 
-	vine_manager_data_service_handle(q, &q->poll_table[1]);
+	if (q->poll_table[1].revents) {
+		/* Several wakes before this poll end the same wait. */
+		char buffer[64];
+		while (read(link_fd(q->wake_link), buffer, sizeof(buffer)) > 0) {
+		}
+		q->woken = 1;
+	}
+
+	vine_manager_data_service_handle(q, &q->poll_table[2]);
 
 	/* Consider all active connections of workers, which follow the other links. */
-	for (i = 1 + VINE_DATA_POLL_LINKS; i < n; i++) {
+	for (i = 2 + VINE_DATA_POLL_LINKS; i < n; i++) {
 
 		/* If there is pending input data on that connection. */
 		if (q->poll_table[i].revents) {
@@ -5672,6 +5731,10 @@ struct vine_task *find_task_to_return(struct vine_manager *q, const char *tag, i
 
 		/* The task was given a reference when added to the table, so delete a reference on removal. */
 		itable_remove(q->tasks, t->task_id);
+		if (type == VINE_TASK_TYPE_RECOVERY && q->external_recovery_handling) {
+			/* The application receives the table's reference and deletes the task when it is done. */
+			return t;
+		}
 		vine_task_delete(t);
 
 		/* CAREFUL: a non-standard task *may* no longer exist following vine_delete! */
@@ -5764,6 +5827,9 @@ static struct vine_task *vine_wait_internal(struct vine_manager *q, int timeout,
 	int events = 0;
 	print_password_warning(q);
 
+	/* A wake that arrived during an earlier wait was answered when that wait returned. */
+	q->woken = 0;
+
 	// compute stoptime
 	time_t stoptime = (timeout == VINE_WAIT_FOREVER) ? 0 : time(0) + timeout;
 
@@ -5805,6 +5871,11 @@ static struct vine_task *vine_wait_internal(struct vine_manager *q, int timeout,
 			if (t && (!q->prefer_dispatch || skip_list_size(q->ready_tasks) == 0 || !sent_in_previous_cycle)) {
 				break;
 			}
+		}
+
+		// return to the application, which another thread asked for with vine_wake.
+		if (q->woken) {
+			break;
 		}
 
 		// retrieve worker status messages
@@ -6334,8 +6405,28 @@ void vine_set_manager_preferred_connection(struct vine_manager *q, const char *p
 	q->manager_preferred_connection = xxstrdup(preferred_connection);
 }
 
+/* The names that vine_tune() takes. vine_tune() refuses a name that is not listed before it looks at its branches, so
+ * a name works only when it is both listed here and handled there, and the list stays complete. */
+static const char *const vine_tune_names[] = {
+		"attempt-schedule-depth", "category-steady-n-tasks", "default-transfer-rate", "disconnect-slow-worker-factor", "hungry-minimum", "hungry-minimum-factor", "immediate-recovery", "keepalive-interval", "keepalive-timeout", "long-timeout", "max-retrievals", "min-transfer-timeout", "monitor-interval", "prefer-dispatch", "force-proportional-resources", "proportional-resources", "force-proportional-resources-whole-tasks", "proportional-whole-tasks", "ramp-down-heuristic", "resource-submit-multiplier", "asynchrony-multiplier", "short-timeout", "temp-replica-count", "transfer-outlier-factor", "transfer-replica-per-cycle", "transfer-temps-recovery", "transient-error-interval", "wait-for-workers", "max-workers", "worker-retrievals", "file-source-max-transfers", "worker-source-max-transfers", "worker-source-max-checkpoints", "vault-disk-limit", "vault-memory-limit", "load-from-shared-filesystem", "perf-log-interval", "update-interval", "task-groups", "resource-management-interval", "max-task-stdout-storage", "max-new-workers", "large-task-check-interval", "option-blocklist-slow-workers-timeout", "watch-library-logfiles", "sandbox-grow-factor", "max-library-retries", "max-origin-failures", "disk-proportion-available-to-task", "enforce-worker-eviction-interval", "clean-redundant-replicas", "shift-disk-load", "hungry-interval", NULL};
+
+int vine_tune_known(const char *name)
+{
+	for (int i = 0; vine_tune_names[i]; i++) {
+		if (!strcmp(name, vine_tune_names[i])) {
+			return 1;
+		}
+	}
+	return 0;
+}
+
 int vine_tune(struct vine_manager *q, const char *name, double value)
 {
+	if (!vine_tune_known(name)) {
+		debug(D_NOTICE | D_VINE, "Warning: tuning parameter \"%s\" not recognized\n", name);
+		return -1;
+	}
+
 	if (!strcmp(name, "attempt-schedule-depth")) {
 		q->attempt_schedule_depth = MAX(1, (int)value);
 
