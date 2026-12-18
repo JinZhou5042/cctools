@@ -600,7 +600,7 @@ class _Workers(_Runner):
             return None
         if status == capi.VINE_GRAPH_READ_FAILED:
             raise task._executor._lost_error(task)
-        what = "result" if output == 0 else f"output file {task.outputs[output - 1]!r}"
+        what = "result" if output == 0 else f"output file {self._outputs(task)[output]!r}"
         raise TaskError(f"task {_label(task)} completed, but its Worker cannot send its {what}, which is or holds a "
                         f"file that the Worker cannot read, a dangling link, or a FIFO, socket, or device", task, task,
                         "result")

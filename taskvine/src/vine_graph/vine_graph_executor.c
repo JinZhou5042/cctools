@@ -218,9 +218,10 @@ struct vine_graph_call {
 	struct vine_graph_task task;	    // copy of what to submit
 };
 
-/* One run of a graph on a Manager, or without one. The run thread, which calls vine_graph_executor_run(), owns everything
- * except what stands under lock. The lock is held for a few memory accesses and for writing or reading the byte of a
- * pipe, never while waiting, over a file operation, or over a call into the Manager other than vine_wake(). */
+/* One run of a graph on a Manager, or without one. The run thread, which calls vine_graph_executor_run(), owns
+ * everything except what stands under lock. The lock is held for a few memory accesses and for writing or reading the
+ * byte of a pipe, never while waiting, over a file operation, or over a call into the Manager other than
+ * vine_wake(). */
 struct vine_graph_executor {
 	pthread_mutex_t lock;			 // guards the members up to the next comment, and the table of the nodes in graph
 	int process;				 // vine_graph_process of the process that created the executor
@@ -510,7 +511,8 @@ static int vine_graph_executor_call(struct vine_graph_executor *e, vine_graph_ca
 	return known ? 0 : -1;
 }
 
-/* Copy a task with everything it points to, and a message or NULL, into one allocation. Return NULL when there is no memory. */
+/* Copy a task with everything it points to, and a message or NULL, into one allocation. Return NULL when there is no
+ * memory. */
 static struct vine_graph_call *vine_graph_pack_task(const struct vine_graph_task *t, const char *message)
 {
 	size_t arrays = sizeof(*t->inputs) * t->input_count + 2 * sizeof(char *) * t->output_count;
@@ -796,7 +798,8 @@ static int vine_graph_executor_check_submission(struct vine_graph_executor *e, c
 }
 
 /* Mark a node submitted, and end it at once when the frontend could not prepare it, or when it reads a node that failed
- * or was cancelled. The run thread later finds the same and lets go of what the node holds. Called with the lock held. */
+ * or was cancelled. The run thread later finds the same and lets go of what the node holds. Called with the lock
+ * held. */
 static void vine_graph_executor_accept(struct vine_graph_executor *e, struct vine_graph_node *node, const struct vine_graph_task *t)
 {
 	node->submitted = 1;
@@ -1560,7 +1563,7 @@ struct vine_graph_executor *vine_graph_executor_open(struct vine_graph_options *
 	char *work_directory = NULL;
 	struct vine_manager *manager = vine_graph_make_manager(o, key, cert);
 	if (!manager) {
-		snprintf(o->error, sizeof(o->error), "could not create a Manager on port %d to %d with its logs in %s", o->low_port, o->high_port, o->run_info_path ? o->run_info_path : "vine-run-info");
+		snprintf(o->error, sizeof(o->error), "could not create a Manager on a port from %d to %d with its logs in %s", o->low_port, o->high_port, o->run_info_path ? o->run_info_path : "vine-run-info");
 	} else {
 		char *staging = o->staging_path ? string_format("%s/vine-staging", o->staging_path) : vine_get_path_staging(manager, NULL);
 		work_directory = vine_graph_make_directory(staging, "vine-graph-work");
@@ -1971,7 +1974,8 @@ const char *vine_graph_executor_check_setting(const char *name, const char *valu
 /* Files of the frontend, and what a node requests */
 /*************************************************************/
 
-/* Declare the file of a source, for the first node that reads it. Return zero, or -1 when the Manager does not take it. */
+/* Declare the file of a source, for the first node that reads it. Return zero, or -1 when the Manager does not take
+ * it. */
 static int vine_graph_executor_declare_source(struct vine_graph_executor *e, struct vine_graph_source *source)
 {
 	if (source->file) {
@@ -2661,11 +2665,11 @@ static void vine_graph_executor_push_checkpoint(struct vine_graph_executor *e, s
 }
 
 /* Return non-zero when a node's large outputs are anchored under the current cut: every node while the cut is 0, and
- * otherwise a node on the boundary of its band of cut generations (depth / cut), because a submitted node that reads
- * it lies in a later band, or because nothing reads it yet. Every path in the graph then crosses an anchored node
- * within cut generations, and a lost output recomputes at most its band. A wanted node has a reader outside the
- * graph, the frontend, at a time the graph does not show, so it is on the boundary like a node without readers. Off the boundary, outputs stay
- * exposed until the release rule releases them, which keeps every loss recoverable. */
+ * otherwise a node on the boundary of its band of cut generations (depth / cut), because a submitted node that reads it
+ * lies in a later band, or because nothing reads it yet. Every path in the graph then crosses an anchored node within
+ * cut generations, and a lost output recomputes at most its band. A wanted node has a reader outside the graph, the
+ * frontend, at a time the graph does not show, so it is on the boundary like a node without readers. Off the boundary,
+ * outputs stay exposed until the release rule releases them, which keeps every loss recoverable. */
 static int vine_graph_executor_on_cut(struct vine_graph_executor *e, struct vine_graph_node *node)
 {
 	if (e->cut == 0 || e->checkpoint_sync || node->wanted) {
@@ -2704,11 +2708,11 @@ static void vine_graph_executor_queue_checkpoint(struct vine_graph_executor *e, 
 	vine_graph_executor_push_checkpoint(e, node, file);
 }
 
-/* Queue the outputs of a node that were off the cut when it completed, now that the frontend wants the node. A node
- * is judged against the cut when its task completes. Being wanted later puts it on the boundary, and a wanted node is
+/* Queue the outputs of a node that were off the cut when it completed, now that the frontend wants the node. A node is
+ * judged against the cut when its task completes. Being wanted later puts it on the boundary, and a wanted node is
  * released only once the frontend lets go of it, so without its checkpoints its outputs would stay exposed, and hold
- * the outputs it read on Workers, for that long. This costs O(1) for a node that had no output off the cut, and O(outputs)
- * once for one that had. */
+ * the outputs it read on Workers, for that long. This costs O(1) for a node that had no output off the cut, and
+ * O(outputs) once for one that had. */
 static void vine_graph_executor_queue_off_cut(struct vine_graph_executor *e, struct vine_graph_node *node)
 {
 	if (!node->off_cut || node->state != VINE_GRAPH_NODE_DONE) {
@@ -2943,9 +2947,9 @@ static int vine_graph_executor_children_durable(struct vine_graph_executor *e, s
 	return 1;
 }
 
-/* Prune the node's temporary outputs once every submitted child is durable, unless the frontend still holds the node and
- * may ask for them: it wants them, or no node read them yet. A lost output then needs at most its parent, never a chain
- * of released ancestors. A consumer submitted after the release makes the node run again. Pruning wins over
+/* Prune the node's temporary outputs once every submitted child is durable, unless the frontend still holds the node
+ * and may ask for them: it wants them, or no node read them yet. A lost output then needs at most its parent, never a
+ * chain of released ancestors. A consumer submitted after the release makes the node run again. Pruning wins over
  * checkpointing. While the vault is full, children cannot become durable, so their parents stay on Workers until
  * downstream nodes complete or the vault has room again. Return non-zero when the node was released. */
 static int vine_graph_executor_try_release(struct vine_graph_executor *e, struct vine_graph_node *node)
@@ -3388,7 +3392,8 @@ static void vine_graph_executor_cancel_node(struct vine_graph_executor *e, struc
 	}
 }
 
-/* Return the first Manager-local input of a node whose source is no longer readable, or NULL. Edata and user input files are VINE_FILEs that cannot be recomputed. */
+/* Return the first Manager-local input of a node whose source is no longer readable, or NULL. Edata and user input
+ * files are VINE_FILEs that cannot be recomputed. */
 static struct vine_file *vine_graph_executor_find_lost_input(struct vine_graph_executor *e, struct vine_graph_node *node)
 {
 	for (int i = 0; i < node->inputs.count; i++) {
@@ -3432,8 +3437,8 @@ static struct vine_file *vine_graph_executor_find_dead_url(struct vine_graph_exe
 	return NULL;
 }
 
-/* Return non-zero when the node function or command ran and exited with an error, such as an exception. Its outputs are then
- * missing only because of that error, and its standard output may be longer than the Manager keeps. */
+/* Return non-zero when the node function or command ran and exited with an error, such as an exception. Its outputs are
+ * then missing only because of that error, and its standard output may be longer than the Manager keeps. */
 static int vine_graph_task_function_failed(struct vine_task *task)
 {
 	vine_result_t result = vine_task_get_result(task);
@@ -3717,7 +3722,8 @@ static void vine_graph_executor_handle_node_task(struct vine_graph_executor *e, 
 	vine_graph_executor_handle_success(e, node, task, vine_graph_node_completed(node));
 }
 
-/* Submit a task that copies an output that the vault cannot take to a local file, after failures earlier ones failed. */
+/* Submit a task that copies an output that the vault cannot take to a local file, after failures earlier ones
+ * failed. */
 static void vine_graph_executor_start_copy(struct vine_graph_executor *e, struct vine_file *file, int failures)
 {
 	struct vine_graph_copy *copy = xxcalloc(1, sizeof(*copy));
@@ -3733,8 +3739,8 @@ static void vine_graph_executor_start_copy(struct vine_graph_executor *e, struct
 	itable_insert(e->copy_tasks, (uint64_t)vine_submit(e->manager, task), copy);
 }
 
-/* Take the copy that a task made, if the frontend still waits for it. A copy that failed is tried again up to max_retries
- * times. */
+/* Take the copy that a task made, if the frontend still waits for it. A copy that failed is tried again up to
+ * max_retries times. */
 static void vine_graph_executor_handle_copy(struct vine_graph_executor *e, struct vine_graph_copy *copy, struct vine_task *task)
 {
 	/* The Manager reports success even if it could not write the target, and then the target is not available. */
@@ -3860,7 +3866,8 @@ static void vine_graph_executor_start_node(struct vine_graph_executor *e, struct
 	}
 }
 
-/* Let the vault adopt files of the frontend as the copies of every output of a node. Return non-zero when it took all. */
+/* Let the vault adopt files of the frontend as the copies of every output of a node. Return non-zero when it took
+ * all. */
 static int vine_graph_executor_adopt_outputs(struct vine_graph_executor *e, struct vine_graph_node *node, const struct vine_graph_task *t)
 {
 	for (int i = 0; i < node->outputs.count; i++) {
@@ -4007,7 +4014,8 @@ static void vine_graph_executor_answer_stats(struct vine_graph_executor *e, stru
 }
 
 /* End one hold of the release rule. A node whose children so far were all durable may have had a reader among the nodes
- * not submitted yet, so each node that became releasable meanwhile is judged after the last hold, once, at O(1) each. */
+ * not submitted yet, so each node that became releasable meanwhile is judged after the last hold, once, at O(1)
+ * each. */
 static void vine_graph_executor_end_hold(struct vine_graph_executor *e)
 {
 	if (e->release_holds == 0 || --e->release_holds > 0) {
@@ -4448,15 +4456,14 @@ static void vine_graph_executor_note_unfit(struct vine_graph_executor *e, const 
 }
 
 /* Tell of the nodes whose task waits while every connected Worker is smaller than their profile requests, once each,
- * after two checks in a row found it so, so a Worker that is replaced by a larger one reports nothing. Such a task waits
- * for a larger Worker, which a pool that grows over time may bring. Each instance of the library takes its whole Worker
- * with one slot per core, so a call of more cores than a Worker has never runs there, and neither does a command that
- * requests more than a Worker has. A task waits while it did not complete, and while a new task of a completed node
- * restores its outputs. A node leaves the check once it failed, was
- * removed, or was released and is not being restored, and a restore checks it again. Without Workers, nodes wait
- * unreported. This runs every VINE_GRAPH_CORES_CHECK_SECONDS. It costs O(profiles) while every profile fits and the
- * last walk marked no node, and otherwise O(nodes of profiles other than the default whose outputs may be
- * recomputed). */
+ * after two checks in a row found it so, so a Worker that is replaced by a larger one reports nothing. Such a task
+ * waits for a larger Worker, which a pool that grows over time may bring. Each instance of the library takes its whole
+ * Worker with one slot per core, so a call of more cores than a Worker has never runs there, and neither does a command
+ * that requests more than a Worker has. A task waits while it did not complete, and while a new task of a completed
+ * node restores its outputs. A node leaves the check once it failed, was removed, or was released and is not being
+ * restored, and a restore checks it again. Without Workers, nodes wait unreported. This runs every
+ * VINE_GRAPH_CORES_CHECK_SECONDS. It costs O(profiles) while every profile fits and the last walk marked no node, and
+ * otherwise O(nodes of profiles other than the default whose outputs may be recomputed). */
 static void vine_graph_executor_check_fit(struct vine_graph_executor *e)
 {
 	timestamp_t now = timestamp_get();
