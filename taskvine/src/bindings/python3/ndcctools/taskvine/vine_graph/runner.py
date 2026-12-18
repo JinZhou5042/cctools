@@ -272,8 +272,8 @@ class _Record:
     and kept. finished is published under the runner's lock, and state changes under the lock of the Executor."""
 
     __slots__ = ("number", "func", "kind", "name", "options", "outputs", "staged", "node", "result", "files",
-                 "selections", "selection_files", "finished", "state", "abandoned", "held", "keep", "pin", "kept",
-                 "store", "expand", "child")
+                 "selections", "selection_files", "finished", "state", "dropped", "abandoned", "held", "keep", "pin",
+                 "kept", "store", "expand", "child")
 
     def __init__(self, task, number):
         # The task's number among the tasks of its Executor, which names it in messages, its files in sandboxes, and
@@ -288,7 +288,8 @@ class _Record:
         # Sandbox paths of the files the task declared when it was submitted
         self.outputs = tuple(task._outputs) if task._outputs else ()
         # Sandbox names and small function and class ids that the task holds, as a tuple, or the one name or id when it
-        # holds only one. None before the task is queued and once it was let go.
+        # holds only one. They last until C removed the node, because until then a loss may make the task run again. None
+        # before the task is queued and once they were freed.
         self.staged = None
         self.node = 0  # C node id, set by the background thread
         self.result = 0  # C file id of the task result
@@ -301,6 +302,7 @@ class _Record:
         # How far the task is for the program: _RUNNING until the Executor applied how it finished or cancelled it,
         # then _COMPLETED, _FAILED, or _CANCELLED, which never changes again
         self.state = _RUNNING
+        self.dropped = False  # nothing can ask for the task anymore, so it is let go once it finished
         self.abandoned = False  # the runner let the record go, so its data is gone
         self.held = False  # the result is pinned and fetched for reading
         self.keep = 0  # why the result is pinned against release (_SINK, _FINAL), set by the submitting side
@@ -526,6 +528,7 @@ class _Runner:
         self._events = collections.deque()
         self._pokes = 0  # count of poke() calls, which end the waits in progress
         self._unfinished = 0  # tasks submitted that did not finish
+        self._noticed_failure = False  # whether _notice_failure() printed
         # Records of tasks that nothing can ask for anymore, because their Tasks were collected (Task.__del__()). Any
         # thread appends, and the runner's thread lets them go.
         self._dropped = collections.deque()
@@ -536,6 +539,16 @@ class _Runner:
         self._output_root = _graph_module._absolute(output_dir)
         self._created_output_root = False
         self._run_dir = None
+
+    def _notice_failure(self, entry):
+        """Print once that a task failed that the program dropped, since it has no Task to ask."""
+        if self._noticed_failure or entry[0] != _FAILED or entry[3] == "cancelled":
+            return
+        self._noticed_failure = True
+        source = entry[1]
+        lines = library.load_failure((source.finished or entry)[2] or "")[0].strip().splitlines()
+        print(f"vine_graph: {source.label} failed{': ' + lines[-1] if lines else ''} (printed once, for a task that the "
+              f"program does not hold; progress() counts them all)", file=sys.stderr, flush=True)
 
     # A local runner keeps every result while its record exists and reads results where its tasks wrote them, so these
     # do nothing unless a runner on Workers overrides them.

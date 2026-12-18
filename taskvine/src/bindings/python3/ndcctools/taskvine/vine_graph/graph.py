@@ -992,6 +992,7 @@ class Task(_Selectable):
                 runner = self._executor._runner
                 if not runner.closed:
                     runner._dropped.append(record)
+                    record.dropped = True
         elif not flags & _READ:
             try:
                 warnings.warn(f"{_label(self)} was never submitted", RuntimeWarning, stacklevel=2)
@@ -1342,6 +1343,8 @@ def _read_arguments(task, args, kwargs):
     originals = (*args, *kwargs.values())
     plain = _plain
     args, kwargs = replace_symbols((args, kwargs), replace, plain)
+    # replace() refers to itself and to the task, which would otherwise live until Python looks for cycles.
+    replace = None
     task._args = args
     task._kwargs = kwargs if kwargs else _NO_KWARGS
     flags = 0

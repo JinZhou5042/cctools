@@ -71,8 +71,6 @@ class _Local(_Runner):
         self._local_paths = {}  # (number of a record, sandbox path) -> local path of a file its task wrote
         self._results = {}  # number of a record -> local path of its task's result file
         self._downloads = {}  # URL -> local path of its copy in the run directory
-        # Numbers of the records that were let go before their tasks ran, which still run, as on Workers
-        self._forgetting = set()
         self._seconds = 0.0
         self._task_pickler = None  # of the runner's thread, which serializes the arguments of the tasks it runs
         self._thread = threading.Thread(target=_run_locally, args=(weakref.ref(self),), name="vine-graph-local",
@@ -146,7 +144,7 @@ class _Local(_Runner):
         if record.abandoned:
             return
         if record.finished is None:
-            self._forgetting.add(record.number)
+            record.dropped = True
             return
         record.abandoned = True
         if type(record.expand) is list:
@@ -195,8 +193,8 @@ class _Local(_Runner):
 
     def _forgotten(self, record):
         """Let go of a finished record that was let go before its task finished. Called with the lock held."""
-        if self._forgetting and record.number in self._forgetting:
-            self._forgetting.discard(record.number)
+        if record.dropped:
+            self._notice_failure(record.finished)
             self._forget(record)
 
     def _run(self, record, task):

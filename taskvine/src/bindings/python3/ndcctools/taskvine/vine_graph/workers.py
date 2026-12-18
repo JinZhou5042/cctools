@@ -201,9 +201,6 @@ class _Workers(_Runner):
         # C file id -> number of a record whose output it is; background thread only
         self._store_pending = {}
         self._store_fetches = {}
-        # Records that were dropped while their task still had work that needs them, an Expand that did not finish or
-        # a task whose result the store waits for, let go once the task finished; under the lock
-        self._parked = set()
         self._store_queue = None
         self._store_thread = None
         if store is not None:
@@ -1140,28 +1137,26 @@ class _Workers(_Runner):
             _capi.vine_graph_executor_unpin_file(self._executor, record.result)
 
     def _let_go(self, record):
-        """Let go of a record that nothing can ask for anymore: take back its pins, free what its task staged, and drop
-        its C node, which C removes once its task finished and its outputs were released. Called with the lock held,
-        after every call queued before the record was let go ran."""
+        """Let go of a record that nothing can ask for anymore: take back its pins, and drop its C node, which C removes
+        once its outputs were released. A task that did not finish still runs, so only its pins go now, and the rest
+        once it finished (_publish_finished()). Called with the lock held, after every call queued before the record
+        was let go ran."""
         if record.abandoned:
             return
-        if record.finished is None and record.node and not self._closed and \
-                (record.kind is Expand or record.number in self._store_pending):
-            # A dropped task still runs. An Expand needs its record to expand and to gather, and the store the record
-            # of a result it is to keep, so these are let go when the task finished (_publish_finished()).
-            self._parked.add(record)
+        executor = self._executor
+        while record.pin > 0:
+            record.pin -= 1
+            _capi.vine_graph_executor_unpin_file(executor, record.result)
+        if record.finished is None and record.node and not self._closed:
+            record.dropped = True
             return
         record.abandoned = True
-        executor = self._executor
         if type(record.expand) is _ExpandState:
             self._end_expansion(record)
         elif type(record.expand) is list:
             # The tasks that an Expand expanded into are let go with it.
             self._dropped.extend(record.expand)
         record.expand = None
-        if record.staged is not None:
-            names, record.staged = record.staged, None
-            self._drop_staged(names if type(names) is tuple else (names,))
         paths = self._paths
         paths.pop(record.number, None)
         for path in record.outputs:
@@ -1173,14 +1168,19 @@ class _Workers(_Runner):
                     _capi.vine_graph_executor_unpin_file(executor, record.files[path])
         if record.number in self._store_pending:
             self._release_for_store(record)
-        if record.node:
-            while record.pin > 0:
-                record.pin -= 1
-                _capi.vine_graph_executor_unpin_file(executor, record.result)
+        if not record.node:
+            self._free_arguments(record)
+        else:
             if record.kept:
                 record.kept = False
                 _capi.vine_graph_executor_unkeep_node(executor, record.node)
             _capi.vine_graph_executor_drop_node(executor, record.node)
+
+    def _free_arguments(self, record):
+        """Free what a task staged, which no run of it can need anymore. Called with the lock held."""
+        names, record.staged = record.staged, None
+        if names is not None:
+            self._drop_staged(names if type(names) is tuple else (names,))
 
     def _add_output(self, node, task_path):
         file = capi.vine_graph_executor_add_output(self._executor, node, task_path)
@@ -1277,16 +1277,13 @@ class _Workers(_Runner):
                         break
                 work_left = deferred and deferred[0][0] <= ran
             removals_left = _capi.vine_graph_executor_remove_dropped(executor, REMOVAL_BATCH)
+            removed = []
             while node := _capi.vine_graph_executor_next_removed(executor):
-                record = self._records.pop(node, None)
-                if record is not None and record.finished is None:
-                    # C does not report a node as finished that it removed first, as a task that was let go
-                    # while it ran. It finished all the same, which drain() has to learn.
-                    with self._lock:
-                        record.finished = _COMPLETED_ENTRY
-                        self._unfinished -= 1
-                        self._events.append((record, _COMPLETED_ENTRY))
-                        self._changed.notify_all()
+                removed.append(self._records.pop(node))
+            if removed:
+                with self._lock:
+                    for record in removed:
+                        self._free_arguments(record)
             if not removals_left and not work_left:
                 return False
             if monotonic() >= deadline:
@@ -1451,17 +1448,19 @@ class _Workers(_Runner):
             if record is not None:
                 record.kept = True
         if finished:
+            unseen = []  # entries of the tasks that the program dropped before it could see how they finished
             with self._lock:
-                parked = self._parked
                 for record, entry in finished:
                     if record.finished is None:
                         self._unfinished -= 1
                     record.finished = entry
-                    if parked and record in parked:
-                        parked.discard(record)
+                    if record.dropped:
                         self._dropped.append(record)
+                        unseen.append(entry)
                 self._events.extend(finished)
                 self._changed.notify_all()
+            for entry in unseen:
+                self._notice_failure(entry)
 
     def _notice_unfit(self, record):
         """Print once for each kind of request that a task waits because it requests more cores, memory, or GPUs than
