@@ -3668,6 +3668,7 @@ static int send_one_task_with_cr(struct vine_manager *q, struct skip_list_cursor
 	struct vine_task *t;
 
 	int task_unready = 0; // set to 1 if at least one task was moved from ready_list
+	int workers_full = 0; // set to 1 if no worker has room for the rest of the tasks
 
 	int iter_count = 0;
 
@@ -3688,7 +3689,7 @@ static int send_one_task_with_cr(struct vine_manager *q, struct skip_list_cursor
 			continue;
 		}
 
-		if (!consider_task(q, t)) {
+		if (!consider_task(q, t) || workers_full) {
 			continue;
 		}
 
@@ -3729,6 +3730,8 @@ static int send_one_task_with_cr(struct vine_manager *q, struct skip_list_cursor
 				push_task_to_ready_tasks(q, t);
 				break;
 			}
+		} else {
+			workers_full = !vine_schedule_any_worker_has_room(q);
 		}
 	}
 
@@ -5451,6 +5454,9 @@ static struct vine_task *vine_wait_internal(struct vine_manager *q, int timeout,
 	int events = 0;
 	print_password_warning(q);
 
+	// the application may have made room since the last wait, e.g. by cancelling a task, so do not sleep yet.
+	q->nothing_happened_last_wait_cycle = 0;
+
 	// compute stoptime
 	time_t stoptime = (timeout == VINE_WAIT_FOREVER) ? 0 : time(0) + timeout;
 
@@ -5661,10 +5667,10 @@ static struct vine_task *vine_wait_internal(struct vine_manager *q, int timeout,
 
 		// if we got here, no events were triggered this time around.
 		// if we went through the entire ready list without finding a task to dispatch,
-		// or we are still waiting for workers,
+		// or we are still waiting for workers, or all workers are full,
 		// we set the nothing_happened_last_wait_cycle flag so that link_poll waits for some time
 		// the next time around, or return retrieved tasks if there some available.
-		if ((!skip_list_get(q->ready_tasks_cr, NULL) || waiting_for_workers) && list_size(q->retrieved_list) < 1) {
+		if ((!skip_list_get(q->ready_tasks_cr, NULL) || waiting_for_workers || !vine_schedule_any_worker_has_room(q)) && list_size(q->retrieved_list) < 1) {
 			q->nothing_happened_last_wait_cycle = 1;
 		}
 	}

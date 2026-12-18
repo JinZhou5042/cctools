@@ -186,6 +186,21 @@ static int check_worker_have_committable_resources(struct vine_manager *q, struc
 	return 0;
 }
 
+/* Check if any worker has committable resources. If none has, no ready task can be dispatched. */
+int vine_schedule_any_worker_has_room(struct vine_manager *q)
+{
+	char *key;
+	struct vine_worker_info *w;
+	HASH_TABLE_ITERATE(q->worker_table, key, w)
+	{
+		if (check_worker_have_committable_resources(q, w)) {
+			return 1;
+		}
+	}
+
+	return 0;
+}
+
 /* Check if this task is compatible with this given worker by considering
  * resources availability, features, blocklist, and all other relevant factors.
  * Used by all scheduling methods for basic compatibility.
