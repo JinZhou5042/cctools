@@ -339,7 +339,7 @@ static void vine_graph_executor_cancel_tasks(struct vine_graph_executor *e)
 	list_delete(tasks);
 }
 
-/* Delete the copy of an output at the Manager, which is going to change or is not needed anymore. */
+/* Delete the copy of an output at the Manager, which is not needed anymore. */
 static void vine_graph_executor_remove_copy(struct vine_graph_executor *e, struct vine_file *file)
 {
 	vine_graph_vault_remove(e->vault, file);
@@ -923,12 +923,12 @@ static vine_graph_vault_answer_t vine_graph_executor_start_checkpoint(struct vin
 	return answer;
 }
 
-/* Reset an output that a new task will write. */
+/* Reset an output that a new task will write. The program may still read a copy that the vault could not take. */
 static void vine_graph_executor_reset_output(struct vine_graph_executor *e, struct vine_file *file)
 {
 	struct vine_graph_mount *mount = vine_graph_find_output(e->graph, file);
 	vine_graph_executor_forget_checkpoint(e, file);
-	vine_graph_executor_remove_copy(e, file);
+	vine_graph_vault_remove(e->vault, file);
 	vine_graph_executor_uncount_local(mount);
 	vine_graph_executor_recount(e, mount->node);
 	mount->unsendable = 0;
@@ -2849,10 +2849,15 @@ uint64_t vine_graph_executor_next_fetched(struct vine_graph_executor *e)
 {
 	uint64_t file_id;
 	while (e && (file_id = (uint64_t)(uintptr_t)list_pop_head(e->fetched))) {
-		/* An output unpinned since may be gone, and a request made after that has an answer of its own. */
+		/* An output unpinned since may be gone, and a request made after that has an answer of its own. An output
+		 * that is still pinned is gone if its producer runs again, and the request goes on. */
 		struct vine_graph_mount *mount = vine_graph_get_output(e->graph, file_id);
 		if (mount && vine_graph_executor_has_copy(e, mount->file)) {
 			return file_id;
+		}
+		if (mount && mount->pins > 0) {
+			set_insert(e->fetch_pending, mount->file);
+			vine_graph_executor_fetch_ready(e, mount->file);
 		}
 	}
 	return 0;
