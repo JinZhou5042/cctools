@@ -1025,7 +1025,9 @@ static int vine_graph_executor_submit_attempt(struct vine_graph_executor *e, str
 		if (node->task_id || vine_graph_vault_contains(e->vault, mount->file)) {
 			vine_graph_executor_reset_output(e, mount->file);
 		}
-		mounted = mounted && vine_task_add_output(task, mount->file, mount->task_path, VINE_TRANSFER_ALWAYS);
+		/* A reader that waits for a lost output starts as soon as the output is available, before this executor hears how
+		 * the task ended. What a failed task leaves behind must never become available. */
+		mounted = mounted && vine_task_add_output(task, mount->file, mount->task_path, VINE_SUCCESS_ONLY);
 	}
 	double priority = vine_graph_executor_priority(e, node);
 	if (node->completed) {
