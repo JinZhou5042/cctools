@@ -484,7 +484,8 @@ vine_result_code_t vine_manager_get_output_file(struct vine_manager *q, struct v
 
 vine_result_code_t vine_manager_get_output_files(struct vine_manager *q, struct vine_worker_info *w, struct vine_task *t)
 {
-	int task_succeeded = (t->result == VINE_RESULT_SUCCESS && t->exit_code == 0);
+	/* A standard output that is too long to keep says nothing about the other outputs. */
+	int task_succeeded = ((t->result == VINE_RESULT_SUCCESS || t->result == VINE_RESULT_STDOUT_MISSING) && t->exit_code == 0);
 
 	vine_result_code_t result_all_files = VINE_SUCCESS;
 
