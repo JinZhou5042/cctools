@@ -116,7 +116,7 @@ static char *vine_graph_executor_stamp_input(struct vine_graph_executor *e, cons
 		return xxstrdup(input->path);
 	}
 	char *stamp = NULL;
-	if (vine_graph_executor_lock(e)) {
+	if (vine_graph_executor_enter(e)) {
 		const struct vine_graph_source *source = hash_table_lookup(e->sources, input->path);
 		stamp = source && source->stamp ? xxstrdup(source->stamp) : NULL;
 		vine_graph_executor_unlock(e);
