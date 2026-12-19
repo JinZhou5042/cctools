@@ -1267,11 +1267,12 @@ static char *vine_graph_executor_mount_inputs(struct vine_graph_executor *e, str
 				error = xxstrdup("its data could not be declared");
 			}
 		}
-		struct vine_graph_mount *mount = file || (parent && !input->task_path) ? vine_graph_add_input(node, file, parent, task_path) : NULL;
+		/* A parent whose outputs could not be declared failed, which a mount without a file passes on. */
+		struct vine_graph_mount *mount = file || (parent && (e->manager || !input->task_path)) ? vine_graph_add_input(node, file, parent, task_path) : NULL;
 		if (mount) {
 			mount->source = source;
 			mount->owned = owned;
-			mount->after = !input->task_path;
+			mount->after = !input->task_path || !file;
 		}
 	}
 	return error;
