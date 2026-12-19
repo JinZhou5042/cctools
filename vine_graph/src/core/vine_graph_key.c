@@ -441,6 +441,7 @@ void vine_graph_executor_store_if_ready(struct vine_graph_executor *e, struct vi
 		const struct vine_graph_mount *output = node->outputs.items[i];
 		struct vine_graph_entry_file *f = &entry->files[i];
 		f->name = vine_graph_store_name(i, node->keys->parts, output->task_path);
+		f->part = i > 0 && i <= node->keys->parts;
 		vine_graph_executor_copy_output(e, output->file, &f->data);
 	}
 	vine_graph_executor_note_store_error(e);

@@ -127,6 +127,19 @@ static int make_temporary(struct vine_graph_store *s, char **path)
 	return error;
 }
 
+/* Return non-zero when an entry lacks an output, which makes it of no use to anybody. A part of one may be missing. */
+
+static int is_damaged(const char *entry, const struct vine_graph_entry_file *files, int count)
+{
+	int damaged = 0;
+	for (int i = 0; !damaged && i < count; i++) {
+		char *path = string_format("%s/%s", entry, files[i].name);
+		damaged = !files[i].part && access(path, F_OK) < 0 && errno == ENOENT;
+		free(path);
+	}
+	return damaged;
+}
+
 int vine_graph_store_write(struct vine_graph_store *s, const char *key, const struct vine_graph_entry_file *files, int count)
 {
 	char *temporary;
@@ -146,6 +159,15 @@ int vine_graph_store_write(struct vine_graph_store *s, const char *key, const st
 	}
 	if (!error && rename(temporary, entry) < 0) {
 		error = errno == ENOTEMPTY ? EEXIST : errno;
+	}
+	if (error == EEXIST && is_damaged(entry, files, count)) {
+		/* Renaming keeps every other program from seeing an entry in part. */
+		char *damaged;
+		if (!make_temporary(s, &damaged)) {
+			error = rename(entry, damaged) < 0 || rename(temporary, entry) < 0 ? EEXIST : 0;
+			unlink_recursive(damaged);
+		}
+		free(damaged);
 	}
 	if (error) {
 		unlink_recursive(temporary);
