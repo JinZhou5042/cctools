@@ -203,7 +203,12 @@ static int vine_graph_copy_directory(const char *source, const char *target, int
 		char link[PATH_MAX];
 		ssize_t length;
 		/* A copy of a lasting directory holds files in place of links, which may lead out of it. */
-		if ((lasting ? stat(from, &kind) : lstat(from, &kind)) != 0) {
+		int found = lasting ? stat(from, &kind) : -1;
+		/* A link that leads nowhere stays one. */
+		if ((!lasting || (found != 0 && errno == ENOENT)) && lstat(from, &kind) == 0) {
+			found = 0;
+		}
+		if (found != 0) {
 			error = errno;
 		} else if (S_ISDIR(kind.st_mode)) {
 			error = vine_graph_copy_directory(from, to, lasting);
