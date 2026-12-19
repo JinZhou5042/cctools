@@ -16,6 +16,7 @@ See the file COPYING for details.
 
 #include "create_dir.h"
 #include "debug.h"
+#include "full_io.h"
 #include "host_disk_info.h"
 #include "link.h"
 #include "macros.h"
@@ -125,6 +126,7 @@ static vine_result_code_t vine_manager_get_file_contents(struct vine_manager *q,
 	// Check if there is space for incoming file at manager
 	if (!check_disk_space_for_filesize(dirname, length, q->disk_avail_threshold)) {
 		debug(D_VINE, "Could not receive file %s, not enough disk space (%" PRId64 " bytes needed)\n", local_name, length);
+		link_soak(w->link, length, stoptime);
 		return VINE_MGR_FAILURE;
 	}
 
@@ -135,8 +137,21 @@ static vine_result_code_t vine_manager_get_file_contents(struct vine_manager *q,
 		return VINE_MGR_FAILURE;
 	}
 
-	// Write the data on the link to file.
-	int64_t actual = link_stream_to_fd(w->link, fd, length, stoptime);
+	// Write the data on the link to file. If a write fails, still read the rest, to keep the connection usable.
+	int64_t actual = 0;
+	int write_failed = 0;
+	while (actual < length) {
+		char buffer[1 << 16];
+		ssize_t chunk = link_read(w->link, buffer, MIN((int64_t)sizeof(buffer), length - actual), stoptime);
+		if (chunk <= 0) {
+			break;
+		}
+		actual += chunk;
+		if (!write_failed && full_write(fd, buffer, chunk) != chunk) {
+			debug(D_VINE, "Could not write file %s: %s", local_name, strerror(errno));
+			write_failed = 1;
+		}
+	}
 
 	fchmod(fd, mode);
 
@@ -150,6 +165,11 @@ static vine_result_code_t vine_manager_get_file_contents(struct vine_manager *q,
 		debug(D_VINE, "Received item size (%" PRId64 ") does not match the expected size - %" PRId64 " bytes.", actual, length);
 		unlink(local_name);
 		return VINE_WORKER_FAILURE;
+	}
+
+	if (write_failed) {
+		unlink(local_name);
+		return VINE_MGR_FAILURE;
 	}
 
 	// If the transfer was too fast, slow things down.
@@ -292,12 +312,12 @@ header is received.
 
 static vine_result_code_t vine_manager_get_dir_contents(struct vine_manager *q, struct vine_worker_info *w, struct vine_task *t, const char *dirname, int64_t *totalsize)
 {
-	int result = mkdir(dirname, 0777);
+	vine_result_code_t result = VINE_SUCCESS;
 
 	/* If the directory exists, no error, keep going. */
-	if (result < 0 && errno != EEXIST) {
+	if (mkdir(dirname, 0777) < 0 && errno != EEXIST) {
 		debug(D_VINE, "unable to create %s: %s", dirname, strerror(errno));
-		return VINE_APP_FAILURE;
+		result = VINE_MGR_FAILURE;
 	}
 
 	while (1) {
@@ -305,9 +325,12 @@ static vine_result_code_t vine_manager_get_dir_contents(struct vine_manager *q, 
 		if (r == VINE_SUCCESS) {
 			// Successfully received one item.
 			continue;
+		} else if (r == VINE_MGR_FAILURE) {
+			// Could not store this item, but the worker still sends the rest.
+			result = r;
 		} else if (r == VINE_END_OF_LIST) {
 			// Sucessfully got end of sequence.
-			return VINE_SUCCESS;
+			return result;
 		} else {
 			// Failed to receive item.
 			return r;
@@ -460,6 +483,9 @@ vine_result_code_t vine_manager_get_output_file(struct vine_manager *q, struct v
 
 	if (result != VINE_SUCCESS) {
 		debug(D_VINE, "%s (%s) failed to return output %s to %s", w->addrport, w->hostname, f->cached_name, f->source);
+		if (result == VINE_MGR_FAILURE) {
+			vine_task_set_result(t, VINE_RESULT_OUTPUT_TRANSFER_ERROR);
+		}
 	}
 
 	// If the transfer was successful, make a record of it in the cache.

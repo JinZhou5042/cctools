@@ -1569,7 +1569,7 @@ static int fetch_outputs_from_worker(struct vine_manager *q, struct vine_worker_
 		debug(D_VINE, "Failed to receive output from worker %s (%s).", w->hostname, w->addrport);
 		handle_failure(q, w, t, result);
 
-		if (result != VINE_APP_FAILURE) {
+		if (result != VINE_APP_FAILURE && result != VINE_MGR_FAILURE) {
 			t->time_when_done = timestamp_get();
 			return 0;
 		}
@@ -1771,12 +1771,12 @@ static void handle_worker_failure(struct vine_manager *q, struct vine_worker_inf
 
 /*
 Handle the failure of a task, taking different actions depending on whether
-this is due to an application-level issue or a problem with the worker alone.
+this is due to the application or the manager, or a problem with the worker alone.
 */
 
 static void handle_failure(struct vine_manager *q, struct vine_worker_info *w, struct vine_task *t, vine_result_code_t fail_type)
 {
-	if (fail_type == VINE_APP_FAILURE) {
+	if (fail_type == VINE_APP_FAILURE || fail_type == VINE_MGR_FAILURE) {
 		handle_app_failure(q, w, t);
 	} else {
 		handle_worker_failure(q, w);
