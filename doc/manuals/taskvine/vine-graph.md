@@ -171,7 +171,7 @@ same settings with `.set(**big)`.
 | `memory` | `None` | Memory in MB. A command that uses more fails. |
 | `gpus` | `0` | GPUs the task uses. |
 | `outputs` | `()` | Files the task writes, such as `["{n}.jpg"]`, with placeholders filled from its arguments. A missing one fails the task. |
-| `time_limit` | `None` | Seconds after which the task is stopped. |
+| `time_limit` | `None` | Seconds after which the task is stopped. With `local=True` only a command is stopped. |
 | `retries` | `0` | Further attempts after a failure whose exception is an instance of `retry_on`. When set, it also limits how often the task runs again after a lost worker, which is otherwise unlimited. |
 | `retry_on` | `Exception` | Exception classes worth a retry. A failed command counts as `subprocess.CalledProcessError`, a time limit as `TimeoutError`. |
 | `cache` | `False` | Reuse the result across runs, given an Executor `store`. See [Caching](#caching-results-across-runs). |
