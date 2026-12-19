@@ -1534,7 +1534,7 @@ static void vine_graph_executor_fetch_list(struct vine_graph_executor *e, struct
 	while (skips < SKIP_LIMIT && (file = list_pop_head(ready))) {
 		vine_graph_fetch_result_t result = vine_graph_executor_fetch_one(e, file);
 		if (result == VINE_GRAPH_FETCH_BUSY) {
-			if (ready == e->fetch_small) {
+			if (ready == e->fetch_small && vine_graph_file_is_large(file)) {
 				list_push_tail(e->fetch_ready, file);
 				continue;
 			}
