@@ -141,7 +141,7 @@ struct vine_graph_node {
 	int refs;		    // entries that point to the node in its parents' children arrays and in the executor's lists
 	uint64_t execution_time_us; // latest successful execution time on a Worker
 
-	struct vine_graph_request *requests; // reads that wait for an output of the node
+	struct vine_graph_request *requests; // reads that wait for an output of the node, those of steps last
 	int missing_inputs;		     // inputs of a ready client node that did not reach the Manager yet
 	int live_children;		     // children not removed yet
 };

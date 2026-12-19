@@ -1402,8 +1402,8 @@ static void vine_graph_executor_forget_left(struct vine_graph_executor *e, struc
 	if (!node->requests || !vine_graph_executor_lock(e)) {
 		return;
 	}
-	for (struct vine_graph_request **link = &node->requests; (request = *link);) {
-		if (!request->step && !request->pipe) {
+	for (struct vine_graph_request **link = &node->requests; (request = *link) && !request->step;) {
+		if (!request->pipe) {
 			*link = request->next;
 			request->next = left;
 			left = request;
@@ -1431,8 +1431,13 @@ void vine_graph_executor_fetch_output(struct vine_graph_executor *e, struct vine
 		vine_graph_executor_answer(e, request, VINE_GRAPH_WAIT_DONE, mount->file);
 		return;
 	}
-	request->next = node->requests;
-	node->requests = request;
+	/* The reads of steps come last, since there may be many and nobody looks for one that was left among them. */
+	struct vine_graph_request **link = &node->requests;
+	while (request->step && *link && !(*link)->step) {
+		link = &(*link)->next;
+	}
+	request->next = *link;
+	*link = request;
 	set_insert(e->fetch_pending, mount->file);
 	vine_graph_executor_fetch_ready(e, mount->file);
 }
