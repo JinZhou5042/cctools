@@ -44,6 +44,16 @@ static int compare_names(const struct dirent **a, const struct dirent **b)
 	return strcmp((*a)->d_name, (*b)->d_name);
 }
 
+/* Write a digest as text. md5_to_string() is of no use here, since all threads would share its buffer. */
+static void vine_graph_end_hash(md5_context_t *context, char key[VINE_GRAPH_KEY_LENGTH + 1])
+{
+	unsigned char digest[MD5_DIGEST_LENGTH];
+	md5_final(digest, context);
+	for (int i = 0; i < MD5_DIGEST_LENGTH; i++) {
+		snprintf(key + 2 * i, 3, "%02x", digest[i]);
+	}
+}
+
 /* Add what changes with a file to a digest: its size and time of change, where it links to, and the files of a
  * directory. A link to a directory is not followed, since it may lead back. */
 
@@ -86,12 +96,12 @@ static void stamp_tree(md5_context_t *context, const char *path, const char *nam
 
 char *vine_graph_stamp_file(const char *path)
 {
-	unsigned char digest[MD5_DIGEST_LENGTH];
+	char stamp[VINE_GRAPH_KEY_LENGTH + 1];
 	md5_context_t context;
 	md5_init(&context);
 	stamp_tree(&context, path, path, 1);
-	md5_final(digest, &context);
-	return xxstrdup(md5_to_string(digest));
+	vine_graph_end_hash(&context, stamp);
+	return xxstrdup(stamp);
 }
 
 /* Return the owned text that tells others whether an input is the same one, which is the address of a URL, or the path of
@@ -150,13 +160,6 @@ static void vine_graph_hash_number(md5_context_t *context, int number)
 	char text[16];
 	snprintf(text, sizeof(text), "%d", number);
 	vine_graph_hash_string(context, text);
-}
-
-static void vine_graph_end_hash(md5_context_t *context, char key[VINE_GRAPH_KEY_LENGTH + 1])
-{
-	unsigned char digest[MD5_DIGEST_LENGTH];
-	md5_final(digest, context);
-	memcpy(key, md5_to_string(digest), VINE_GRAPH_KEY_LENGTH + 1);
 }
 
 /* Add to a digest what a submission says and what its inputs are. Return zero when it has no digest, reads a node without
