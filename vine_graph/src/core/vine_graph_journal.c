@@ -93,13 +93,13 @@ static void unlist_journal(struct vine_graph_journal *j)
 
 static char *lock_directory(struct vine_graph_journal *j)
 {
-	char *path = string_format("%s/lock", j->directory);
 	struct dirent **names = NULL;
 	char owner[320] = "";
 
 	if (!list_journal(j)) {
 		return xxstrdup("another Executor of this process uses it, or it cannot be read");
 	}
+	char *path = string_format("%s/lock", j->directory);
 	j->lock = open(path, O_RDWR | O_CLOEXEC);
 	if (j->lock < 0) {
 		/* Files are deleted here, so never take a directory that holds something else. */
