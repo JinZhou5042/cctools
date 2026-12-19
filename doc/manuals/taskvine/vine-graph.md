@@ -6,14 +6,14 @@ runs.
 
 ## Install
 
-Vine Graph is on the `vine-graph-new` branch of
+Vine Graph is on the `vine-graph` branch of
 `https://github.com/JinZhou5042/cctools`. It needs a C compiler, `make`,
 `swig`, and Python 3 with its development headers, `cloudpickle`, and
 `threadpoolctl`. Build it in an activated conda environment that has them.
 
 ```sh
 unset PYTHONPATH
-git clone -b vine-graph-new https://github.com/JinZhou5042/cctools.git cctools-src
+git clone -b vine-graph https://github.com/JinZhou5042/cctools.git cctools-src
 cd cctools-src
 ./configure --prefix $CONDA_PREFIX --with-base-dir $CONDA_PREFIX
 make -j8
