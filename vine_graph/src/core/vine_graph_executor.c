@@ -1522,6 +1522,11 @@ static int vine_graph_executor_handle_calls(struct vine_graph_executor *e)
 		struct vine_graph_node *node = call->node_id ? vine_graph_executor_get_node(e, call->node_id) : NULL;
 		if (call->node_id && !node) {
 			/* It was dropped and removed. */
+			for (int i = 0; i < call->task.input_count; i++) {
+				if (call->sources[i]) {
+					vine_graph_executor_release_source(e, call->sources[i]);
+				}
+			}
 			if (call->request) {
 				vine_graph_executor_answer(e, call->request, VINE_GRAPH_WAIT_FAILED, NULL);
 			}
