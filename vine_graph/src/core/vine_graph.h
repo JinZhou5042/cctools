@@ -207,8 +207,8 @@ struct vine_graph_mount *vine_graph_find_output(const struct vine_graph *g, stru
 
 /* Link a node to the producers of the inputs mounted since it was linked before, and compute its depth and the number of
  * parents it still waits for. A node is linked when it is submitted, and an open node once more when it is closed.
- * Return zero, or -1 for a node that reads an output of a node not submitted before it. */
-int vine_graph_link_node(struct vine_graph_node *node);
+ * Every producer was submitted before, since a submission that reads another node is refused. */
+void vine_graph_link_node(struct vine_graph_node *node);
 
 /* Free a node in the state REMOVED that left the table, whose children were all removed: delete its task and mounts, forget it as a
  * producer, and leave the entries of its parents' children arrays. The caller undeclares the node's outputs and updates

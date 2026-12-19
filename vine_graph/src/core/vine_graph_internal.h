@@ -232,7 +232,7 @@ struct vine_graph_executor {
 	timestamp_t time_last_task_retrieved;	// latest node task retrieval time
 	uint64_t completed_recovery_tasks;	// tasks that recomputed outputs of completed nodes
 
-	/* Durability (see vine_graph_executor_get_durability()). */
+	/* Durability (see struct vine_graph_durability). */
 	struct vine_graph_window window;	 // counts of the current measurement window
 	struct vine_graph_durability durability; // what the last complete window measured
 	int cut_setting;			 // checkpoint-cut: -1 adapts the band, 0 anchors every output, k fixes it

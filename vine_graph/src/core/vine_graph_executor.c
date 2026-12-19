@@ -1398,9 +1398,7 @@ static void vine_graph_executor_link_submission(struct vine_graph_executor *e, s
 	} else {
 		error = unmounted;
 	}
-	if (vine_graph_link_node(node) != 0 && !error) {
-		error = xxstrdup("it reads an output of a node that was not submitted before it");
-	}
+	vine_graph_link_node(node);
 	node->keyed = !error && node->keys && node->keys->run[0];
 	node->read_again &= node->keyed;
 	if (!again) {
