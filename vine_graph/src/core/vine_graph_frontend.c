@@ -34,6 +34,9 @@ See the file COPYING for details.
 /* Milliseconds between two looks of a thread that the system gave no pipe to wait on. */
 #define VINE_GRAPH_POLL_MS 10
 
+/* How long a call with the timeout 0 waits at most for the run thread to look, in milliseconds. */
+#define VINE_GRAPH_LOOK_MS 1000
+
 /* A pipe on which one thread of the frontend waits. A signal interrupts poll(), which no condition variable offers. */
 struct vine_graph_pipe {
 	struct vine_graph_pipe *next; // the next unused pipe, or the next of the threads that wait for the same thing
@@ -976,7 +979,12 @@ static vine_graph_wait_t vine_graph_executor_ask(struct vine_graph_executor *e, 
 		request->pipe = p;
 		call->request = request;
 		vine_graph_executor_append(e, call);
-		while (!request->answered && vine_graph_executor_sleep(e, p, deadline)) {
+		/* Without a timeout the caller still waits until the run thread looked for what may be there. */
+		request->looks = timeout_ms <= 0 && (!node || node->shown != VINE_GRAPH_STATE_RUNNING);
+		if (request->looks) {
+			deadline = vine_graph_deadline(VINE_GRAPH_LOOK_MS);
+		}
+		while (!request->answered && !(request->looks && request->looked) && vine_graph_executor_sleep(e, p, deadline)) {
 		}
 		request->pipe = NULL;
 		result = VINE_GRAPH_WAIT_TIMEOUT;
@@ -1209,21 +1217,21 @@ void vine_graph_executor_copy_output(struct vine_graph_executor *e, struct vine_
 }
 
 /* Answer a read, with the copy of the output that the Manager has when result says DONE, or another request without a
- * file. */
-void vine_graph_executor_answer(struct vine_graph_executor *e, struct vine_graph_request *request, int result, struct vine_file *file)
+ * file. Return non-zero when the caller left, so the answer reached nobody. */
+int vine_graph_executor_answer(struct vine_graph_executor *e, struct vine_graph_request *request, int result, struct vine_file *file)
 {
 	if (request->step) {
 		struct vine_graph_node *node = vine_graph_executor_get_node(e, request->step);
 		free(request);
 		if (result == VINE_GRAPH_WAIT_STOPPED || !node || !node->open || node->stepped || node->missing_inputs == 0) {
-			return;
+			return 0;
 		}
 		if (result != VINE_GRAPH_WAIT_DONE) {
 			vine_graph_executor_fail_node(e, node, node->node_id, VINE_GRAPH_FAILURE_STEP, "a result that it reads was lost, or its Worker cannot send it");
 		} else if (--node->missing_inputs == 0) {
 			vine_graph_executor_queue_step(e, node);
 		}
-		return;
+		return 0;
 	}
 	struct vine_graph_data d = {0};
 	if (result == VINE_GRAPH_WAIT_DONE && file) {
@@ -1244,6 +1252,7 @@ void vine_graph_executor_answer(struct vine_graph_executor *e, struct vine_graph
 		vine_graph_data_free(&d);
 		free(request);
 	}
+	return left;
 }
 
 /* Answer every read that waits for an output of a node, which is no longer fetched for them. */
@@ -1264,7 +1273,10 @@ void vine_graph_executor_answer_output(struct vine_graph_executor *e, struct vin
 	}
 	while ((request = answered)) {
 		answered = request->next;
-		vine_graph_executor_answer(e, request, result, output->file);
+		if (vine_graph_executor_answer(e, request, result, output->file) && result == VINE_GRAPH_WAIT_DONE) {
+			/* The caller may ask again, and then finds the copy. */
+			vine_graph_output_wanted(&e->outputs, output->node);
+		}
 	}
 }
 
@@ -1428,8 +1440,17 @@ void vine_graph_executor_fetch_output(struct vine_graph_executor *e, struct vine
 	struct vine_graph_mount *mount = node->outputs.items[request->output];
 	vine_graph_executor_forget_left(e, node);
 	if (vine_graph_executor_has_copy(e, mount->file)) {
-		vine_graph_executor_answer(e, request, VINE_GRAPH_WAIT_DONE, mount->file);
+		if (vine_graph_executor_answer(e, request, VINE_GRAPH_WAIT_DONE, mount->file)) {
+			vine_graph_output_wanted(&e->outputs, node);
+		}
 		return;
+	}
+	if (!request->step && vine_graph_executor_lock(e)) {
+		request->looked = 1;
+		if (request->looks && request->pipe) {
+			vine_graph_pipe_signal(request->pipe);
+		}
+		vine_graph_executor_unlock(e);
 	}
 	/* The reads of steps come last, since there may be many and nobody looks for one that was left among them. */
 	struct vine_graph_request **link = &node->requests;
