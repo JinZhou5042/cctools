@@ -900,6 +900,10 @@ static void vine_graph_executor_handle_success(struct vine_graph_executor *e, st
 				break;
 			}
 		}
+		if (node->state == VINE_GRAPH_NODE_DONE && !e->outputs.checkpoint) {
+			/* No copy comes anymore, since the setting changed while the children waited for one. */
+			vine_graph_executor_sync_release(e, node, "checkpoint-outputs is off");
+		}
 		return;
 	}
 	e->time_last_task_retrieved = MAX(e->time_last_task_retrieved, (timestamp_t)vine_task_get_metric(task, "time_when_retrieval"));
