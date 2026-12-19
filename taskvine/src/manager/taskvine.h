@@ -1236,8 +1236,8 @@ Applies to tasks submitted from now on. **/
 int vine_enable_recovery_tasks(struct vine_manager *m);
 
 /** Disable recovery tasks, so that the application recovers lost temporary files.
-A task that needs a temporary file that was created and then lost is returned by @ref vine_wait with
-VINE_RESULT_INPUT_MISSING. To create the file again, call @ref vine_temp_reset and submit a new task that writes it.
+A task that needs a temporary file that exists nowhere, and that no submitted task writes, is returned by
+@ref vine_wait with VINE_RESULT_INPUT_MISSING. To create the file again, call @ref vine_temp_reset and submit a new task that writes it.
 New tasks that read the file can be submitted right away, and wait for it.
 Applies to tasks submitted from now on. **/
 int vine_disable_recovery_tasks(struct vine_manager *m);
