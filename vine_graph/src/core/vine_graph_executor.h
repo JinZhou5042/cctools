@@ -54,9 +54,10 @@
  * the run needs it, which frees its memory in a long run.
  *
  * Outputs. What a node writes stays on Workers, is copied to the Manager in the background, is released once every
- * submitted node that reads it no longer needs it, and is computed again when it was lost. A node submitted later may
- * still read a released output, which is then computed again, and so may the frontend. While the frontend holds the
- * node, its outputs are kept when no node read them yet, or when it asked to keep them.
+ * submitted node that reads it no longer needs it. A lost output is computed again as soon as its Worker is gone if an
+ * unfinished node reads it, and otherwise when something asks for it. A node submitted later may still read a released
+ * output, which is then computed again, and so may the frontend. While the frontend holds the node, its outputs are kept
+ * when no node read them yet, or when it asked to keep them.
  *
  * Failures. A node fails when its task fails by itself and has no retries left, when a file that only the frontend has
  * is gone, or when its task fails more often than max-retries for other reasons. Any other node fails exactly when it

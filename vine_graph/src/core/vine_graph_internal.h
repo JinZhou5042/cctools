@@ -224,6 +224,9 @@ struct vine_graph_executor {
 
 	uint64_t state_counts[VINE_GRAPH_NODE_STATES]; // submitted nodes in each state, counted by vine_graph_executor_set_state()
 
+	int workers_removed;	     // Workers that the Manager had removed at the last look for lost outputs
+	timestamp_t loss_check_time; // no such look before
+
 	uint64_t first_unfinished;    // every node with a smaller id finished, which is brought up to date when a run is stuck
 	timestamp_t stuck_check_time; // when the run was last checked for being stuck
 	int stuck_noticed;	      // the user was told once that the run is stuck

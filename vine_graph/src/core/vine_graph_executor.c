@@ -56,6 +56,9 @@ See the file COPYING for details.
 /* Seconds between checks whether the run is stuck. */
 #define VINE_GRAPH_STUCK_CHECK_SECONDS 1
 
+/* A look for lost outputs waits this many times as long as the last one took, so looks take at most 5% of the time. */
+#define VINE_GRAPH_LOSS_PAUSE 20
+
 /* Gigabytes of outputs that the vault keeps by default, and the part of them in memory. */
 #define VINE_GRAPH_VAULT_DISK_DEFAULT 1536
 #define VINE_GRAPH_VAULT_MEMORY_DEFAULT 1
@@ -1156,6 +1159,35 @@ static void vine_graph_executor_start_step(struct vine_graph_executor *e, struct
 	}
 }
 
+/* Start to run again each completed producer of the inputs of a node that exist nowhere. Return the list with those that
+ * are still to be submitted added, which may be NULL as long as there is none. */
+static struct list *vine_graph_executor_restore_inputs(struct vine_graph_executor *e, struct vine_graph_node *node, struct list *restores)
+{
+	for (int i = 0; i < node->inputs.count; i++) {
+		struct vine_graph_mount *mount = node->inputs.items[i];
+		struct vine_graph_node *producer = mount->after ? NULL : mount->node;
+		if (!producer || !vine_graph_node_completed(producer) || vine_temp_exists_somewhere(e->manager, mount->file)) {
+			continue;
+		}
+		if (node->open && itable_lookup(e->copies, (uint64_t)(uintptr_t)mount->file)) {
+			/* A client node reads the copy at the Manager. */
+			continue;
+		}
+		if (producer->state != VINE_GRAPH_NODE_RERUNNING) {
+			/* An unfinished node reads a released output only if it was submitted after the release. */
+			if (vine_graph_executor_start_restore(e, producer, mount->file, vine_graph_node_completed(node) ? node->asked : 1)) {
+				restores = restores ? restores : list_create();
+				list_push_tail(restores, producer);
+			}
+		} else if (mount->file->state == VINE_FILE_STATE_AVAILABLE) {
+			/* The running restore does not write this output, so the producer runs once more after it. The reset
+			 * makes the readers wait meanwhile. */
+			vine_graph_executor_reset_output(e, mount->file);
+		}
+	}
+	return restores;
+}
+
 /* Submit a new task for a node, and run again the completed producers of the inputs that exist nowhere, and theirs in
  * turn. All are submitted at once, and the Manager holds each task until its inputs exist. */
 void vine_graph_executor_submit_task(struct vine_graph_executor *e, struct vine_graph_node *node)
@@ -1166,26 +1198,62 @@ void vine_graph_executor_submit_task(struct vine_graph_executor *e, struct vine_
 		return;
 	}
 	while (node) {
-		int submitted = vine_graph_executor_submit_attempt(e, node) == 0;
-		for (int i = 0; submitted && i < node->inputs.count; i++) {
-			struct vine_graph_mount *mount = node->inputs.items[i];
-			struct vine_graph_node *producer = mount->after ? NULL : mount->node;
-			if (!producer || !vine_graph_node_completed(producer) || vine_temp_exists_somewhere(e->manager, mount->file)) {
-				continue;
-			}
-			if (producer->state != VINE_GRAPH_NODE_RERUNNING) {
-				/* An unfinished node reads a released output only if it was submitted after the release. */
-				if (vine_graph_executor_start_restore(e, producer, mount->file, vine_graph_node_completed(node) ? node->asked : 1)) {
-					restores = restores ? restores : list_create();
-					list_push_tail(restores, producer);
-				}
-			} else if (mount->file->state == VINE_FILE_STATE_AVAILABLE) {
-				/* The running restore does not write this output, so the producer runs once more after it. The reset
-				 * makes the readers wait meanwhile. */
-				vine_graph_executor_reset_output(e, mount->file);
-			}
+		if (vine_graph_executor_submit_attempt(e, node) == 0) {
+			restores = vine_graph_executor_restore_inputs(e, node, restores);
 		}
 		node = restores ? list_pop_head(restores) : NULL;
+	}
+	list_delete(restores);
+}
+
+/* Return non-zero when a node will still read its inputs in a first task or step. A client node whose parents all
+ * completed asked for its inputs already, and those reads restore what they need. */
+static int vine_graph_executor_will_read(const struct vine_graph_node *node)
+{
+	int unfinished = node->state == VINE_GRAPH_NODE_WAITING || node->state == VINE_GRAPH_NODE_RUNNING;
+	return unfinished && !(node->open && node->remaining_parents == 0);
+}
+
+/* After Workers were removed, restore what unfinished nodes read and what now exists nowhere, so readers that start at
+ * different times share one run of the ancestors that were released. Other losses are found when a reader is submitted.
+ * This looks at every output, so a look waits until VINE_GRAPH_LOSS_PAUSE times the duration of the last one passed, and
+ * then covers all losses since. */
+static void vine_graph_executor_restore_lost(struct vine_graph_executor *e)
+{
+	timestamp_t start = timestamp_get();
+	int removed = e->manager->stats->workers_removed;
+	if (removed == e->workers_removed || start < e->loss_check_time) {
+		return;
+	}
+	e->workers_removed = removed;
+	struct set *readers = set_create(0);
+	uint64_t file_id;
+	struct vine_graph_mount *output;
+	ITABLE_ITERATE(e->graph->producers, file_id, output)
+	{
+		struct vine_graph_node *node = output->node;
+		int done = node->state == VINE_GRAPH_NODE_DONE || node->state == VINE_GRAPH_NODE_RERUNNING;
+		if (!done || output->state == VINE_GRAPH_OUTPUT_STORED || output->file->state != VINE_FILE_STATE_AVAILABLE || vine_temp_exists_somewhere(e->manager, output->file)) {
+			continue;
+		}
+		for (int i = 0; i < node->children.count; i++) {
+			if (vine_graph_executor_will_read(node->children.items[i])) {
+				set_insert(readers, node->children.items[i]);
+			}
+		}
+	}
+	timestamp_t end = timestamp_get();
+	e->loss_check_time = end + VINE_GRAPH_LOSS_PAUSE * (end - start);
+	debug(D_VINE, "looked for lost outputs in %" PRIu64 " us: %d unfinished nodes read some", end - start, set_size(readers));
+
+	struct list *restores = NULL;
+	struct vine_graph_node *node;
+	while ((node = set_pop(readers))) {
+		restores = vine_graph_executor_restore_inputs(e, node, restores);
+	}
+	set_delete(readers);
+	while (restores && (node = list_pop_head(restores))) {
+		vine_graph_executor_submit_task(e, node);
 	}
 	list_delete(restores);
 }
@@ -1946,6 +2014,7 @@ static int vine_graph_executor_work(struct vine_graph_executor *e)
 		}
 		/* Reads come first, so a receive slot freed during the last wait goes to an output the caller waits for. */
 		vine_graph_executor_process_vault(e);
+		vine_graph_executor_restore_lost(e);
 		vine_graph_executor_process_fetches(e);
 		vine_graph_executor_process_checkpoints(e);
 		vine_graph_executor_measure(e);
