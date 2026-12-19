@@ -39,9 +39,10 @@
  * Waiting. A call with a timeout in milliseconds ends when what it waits for happened, when the time passed, when the
  * run is over, or when its thread got a signal, and says which (vine_graph_wait_t). At a timeout or a signal the
  * frontend looks at whatever its runtime wants it to look at and calls again. A runtime that cannot interrupt a thread
- * in C waits in slices as short as it wants to react, or uses vine_graph_watch_get_fd(). The timeout 0 only looks. The
- * executor handles no signal, installs no handler, and never ends the process. The child of a fork shares nothing with
- * the run, so there every call does nothing and returns failure at once.
+ * in C waits in slices as short as it wants to react, or uses vine_graph_watch_get_fd(). The timeout 0 only looks, for
+ * which a read of a node that ended and the statistics wait the moment that the run thread takes to answer, at most a
+ * second. The executor handles no signal, installs no handler, and never ends the process. The child of a fork shares
+ * nothing with the run, so there every call does nothing and returns failure at once.
  *
  * Ids. Nodes are numbers that the executor gives, starting from one. Zero means failure. They are valid only
  * for the executor that gave them, and they are never used again.
@@ -591,8 +592,9 @@ vine_graph_wait_t vine_graph_executor_drain(struct vine_graph_executor *e, int t
 
 /* Bring an output of a node to the Manager and return it, also of a node that did not end yet. It goes ahead of every
  * other copy and beyond the limits of the vault, and the node runs again when the output was released or lost. A read
- * that timed out goes on, and the next one finds what it brought. The caller frees what DONE returns in d with
- * vine_graph_data_free(), and d is empty otherwise. */
+ * that timed out goes on, also one with the timeout 0, and the next one finds what it brought, for which the node is kept
+ * as with VINE_GRAPH_READ_KEEP. The caller frees what DONE returns in d with vine_graph_data_free(), and d is empty
+ * otherwise. */
 vine_graph_wait_t vine_graph_executor_read(struct vine_graph_executor *e, uint64_t node, int output, int flags, int timeout_ms, struct vine_graph_data *d);
 
 /* Put what a read returned at a local path of the caller's choice, and return zero or an errno. Directories on the way

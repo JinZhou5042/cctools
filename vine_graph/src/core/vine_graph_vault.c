@@ -42,6 +42,13 @@ See the file COPYING for details.
 #define VAULT_ATTEMPTS 3
 #define VAULT_ASK_SECONDS 1
 
+/* Microseconds until the next try after a connection could not be accepted. */
+#define VAULT_ACCEPT_PAUSE 100000
+
+/* The error of a file whose size is not the one that its worker told the manager, as when a process that its task left
+ * behind wrote more. Another try would end the same way. */
+#define VAULT_OTHER_SIZE EMSGSIZE
+
 /* A transfer may take as long as it takes at this many bytes per second, and at least this many seconds. */
 #define VAULT_SLOWEST_RATE 1048576
 #define VAULT_TRANSFER_SECONDS 60
@@ -254,7 +261,7 @@ static void handle_put(struct vine_graph_vault *v, struct link *l, const char *t
 		return;
 	}
 
-	int error = EINVAL;
+	int error = VAULT_OTHER_SIZE;
 	if (length == c->size) {
 		if (expect_continue) {
 			link_printf(l, time(0) + VAULT_TRANSFER_SECONDS, "HTTP/1.1 100 Continue\r\n\r\n");
@@ -361,6 +368,10 @@ static void *serve_connections(void *argument)
 		pthread_mutex_unlock(&v->lock);
 
 		struct link *l = link_accept(v->listener, LINK_NOWAIT);
+		if (!l && errno != EAGAIN && errno != EWOULDBLOCK) {
+			/* Without a free file descriptor each try fails at once. */
+			usleep(VAULT_ACCEPT_PAUSE);
+		}
 
 		pthread_mutex_lock(&v->lock);
 		v->idle_threads--;
@@ -636,6 +647,9 @@ struct vine_file *vine_graph_vault_next(struct vine_graph_vault *v, vine_graph_v
 		list_remove(v->asked, c);
 		if (c->error) {
 			debug(D_VINE, "could not store a copy of %" PRId64 " bytes in %s: %s", c->size, v->directory, strerror(c->error));
+			if (c->error == VAULT_OTHER_SIZE) {
+				return end_request(v, c, VINE_GRAPH_VAULT_UNSENDABLE, result);
+			}
 			if (c->error != ECONNRESET && !v->write_failure_noticed) {
 				v->write_failure_noticed = 1;
 				debug(D_NOTICE | D_VINE, "could not store the copy of an output in %s: %s", v->directory, strerror(c->error));

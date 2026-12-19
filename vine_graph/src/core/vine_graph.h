@@ -127,6 +127,7 @@ struct vine_graph_node {
 	unsigned storing : 1;	 // the store gets its outputs once the vault has all of them
 	unsigned sync_wait : 1;	 // completed under checkpoint-sync and not anchored yet, so its children still count it as a
 				 // parent that has not completed (remaining_parents) and none of them starts
+	unsigned held : 1;	 // runs again, and its task waits until the producers of its inputs completed
 	unsigned listed : 1;	 // on the list of nodes that the release rule judges next
 
 	int linked_inputs;	    // inputs whose producers vine_graph_link_node() linked
@@ -140,7 +141,7 @@ struct vine_graph_node {
 	int refs;		    // entries that point to the node in its parents' children arrays and in the executor's lists
 	uint64_t execution_time_us; // latest successful execution time on a Worker
 
-	struct vine_graph_request *requests; // reads that wait for an output of the node
+	struct vine_graph_request *requests; // reads that wait for an output of the node, those of steps last
 	int missing_inputs;		     // inputs of a ready client node that did not reach the Manager yet
 	int live_children;		     // children not removed yet
 };
@@ -206,8 +207,8 @@ struct vine_graph_mount *vine_graph_find_output(const struct vine_graph *g, stru
 
 /* Link a node to the producers of the inputs mounted since it was linked before, and compute its depth and the number of
  * parents it still waits for. A node is linked when it is submitted, and an open node once more when it is closed.
- * Return zero, or -1 for a node that reads an output of a node not submitted before it. */
-int vine_graph_link_node(struct vine_graph_node *node);
+ * Every producer was submitted before, since a submission that reads another node is refused. */
+void vine_graph_link_node(struct vine_graph_node *node);
 
 /* Free a node in the state REMOVED that left the table, whose children were all removed: delete its task and mounts, forget it as a
  * producer, and leave the entries of its parents' children arrays. The caller undeclares the node's outputs and updates

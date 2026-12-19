@@ -32,12 +32,12 @@ This is what happens to a node whose task succeeded.
 Pending is an output that waits for its copy, from QUEUED to ASKED. So is one that is REFUSED while the store waits for the
 node, since a task then brings it to the Manager for the entry.
 
-This run needs a node while the program may ask for it, or while a reader is not settled. A reader is settled when it
-will not read its inputs again whatever Workers are lost, because all its outputs are STORED, it was released, or it
-failed. So a lost output needs at most the parents of its node, never a chain of released ancestors. The loss of the
-Manager is the loss of every Worker, and what the program, a failed node, a node without a key, or the step of a client
-node read before is read again in the later run. While the vault is full no reader becomes settled through its copies,
-so their parents stay on Workers.
+This run needs a node while the program may ask for it or waits for it, or while a reader is not settled. A reader is
+settled when it will not read its inputs again whatever Workers are lost, because all its outputs are STORED, it was
+released, or it failed. So a lost output needs at most the parents of its node, never a chain of released ancestors. The
+loss of the Manager is the loss of every Worker, and what the program, a failed node, a node without a key, or the step
+of a client node read before is read again in the later run. While the vault is full no reader becomes settled through
+its copies, so their parents stay on Workers.
 
 The executor keeps an order on disk. The files of a node come first, then its key in the journal, and only then are files
 deleted that it was made from. So whenever the Manager dies, the journal names no node whose files are missing while a

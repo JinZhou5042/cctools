@@ -353,8 +353,8 @@ static int vine_graph_output_readers_settled(const struct vine_graph_outputs *o,
 
 vine_graph_need_t vine_graph_output_need(const struct vine_graph_outputs *o, struct vine_graph_node *node)
 {
-	/* The program may ask for what it wanted before, and for what nothing read yet. */
-	if (!node->let_go && (node->wanted || !node->has_reader)) {
+	/* The program may ask for what it wanted before, and for what nothing read yet, and it waits for what it asked for. */
+	if (!node->let_go && (node->wanted || !node->has_reader || node->requests)) {
 		return VINE_GRAPH_NEED_NOW;
 	}
 	if (!vine_graph_output_readers_settled(o, node)) {

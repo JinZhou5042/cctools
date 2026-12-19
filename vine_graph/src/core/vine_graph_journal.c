@@ -16,6 +16,7 @@ See the file COPYING for details.
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
+#include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
@@ -32,6 +33,9 @@ struct output {
 };
 
 struct vine_graph_journal {
+	struct vine_graph_journal *next;
+	dev_t device; /* With inode it tells the directory from every other one. */
+	ino_t inode;
 	struct vine_graph_vault *vault;
 	char *directory;
 	char *path;
@@ -44,6 +48,47 @@ struct vine_graph_journal {
 	struct hash_table *outputs; /* <key>.<output> -> output. */
 };
 
+/* The journals that this process has open, since the lock of a file only keeps other processes out. */
+static struct vine_graph_journal *open_journals;
+static pthread_mutex_t open_journals_lock = PTHREAD_MUTEX_INITIALIZER;
+
+/* Enter a journal in the list. Return zero if its directory cannot be looked at or is there already. */
+
+static int list_journal(struct vine_graph_journal *j)
+{
+	struct stat info;
+	if (stat(j->directory, &info) < 0) {
+		return 0;
+	}
+	j->device = info.st_dev;
+	j->inode = info.st_ino;
+
+	pthread_mutex_lock(&open_journals_lock);
+	struct vine_graph_journal *other = open_journals;
+	while (other && (other->device != j->device || other->inode != j->inode)) {
+		other = other->next;
+	}
+	if (!other) {
+		j->next = open_journals;
+		open_journals = j;
+	}
+	pthread_mutex_unlock(&open_journals_lock);
+	return !other;
+}
+
+static void unlist_journal(struct vine_graph_journal *j)
+{
+	pthread_mutex_lock(&open_journals_lock);
+	struct vine_graph_journal **link = &open_journals;
+	while (*link && *link != j) {
+		link = &(*link)->next;
+	}
+	if (*link) {
+		*link = j->next;
+	}
+	pthread_mutex_unlock(&open_journals_lock);
+}
+
 /* Take the lock, which ends with the process. Return NULL, or the reason why it is not possible. */
 
 static char *lock_directory(struct vine_graph_journal *j)
@@ -52,6 +97,9 @@ static char *lock_directory(struct vine_graph_journal *j)
 	struct dirent **names = NULL;
 	char owner[320] = "";
 
+	if (!list_journal(j)) {
+		return xxstrdup("another Executor of this process uses it, or it cannot be read");
+	}
 	j->lock = open(path, O_RDWR | O_CLOEXEC);
 	if (j->lock < 0) {
 		/* Files are deleted here, so never take a directory that holds something else. */
@@ -171,6 +219,7 @@ struct vine_graph_journal *vine_graph_journal_open(struct vine_graph_vault *v, c
 	j->keys = hash_table_create(0, 0);
 	j->outputs = hash_table_create(0, 0);
 	j->fd = -1;
+	j->lock = -1;
 
 	*problem = lock_directory(j);
 	if (!*problem) {
@@ -207,6 +256,7 @@ void vine_graph_journal_close(struct vine_graph_journal *j)
 	if (j->lock >= 0) {
 		close(j->lock);
 	}
+	unlist_journal(j);
 	hash_table_delete(j->keys);
 	hash_table_clear(j->outputs, free);
 	hash_table_delete(j->outputs);

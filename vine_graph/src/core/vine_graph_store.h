@@ -28,6 +28,7 @@ struct vine_graph_store;
 struct vine_graph_entry_file {
 	char *name; // owned name in the entry
 	struct vine_graph_data data;
+	int part; // it repeats a part of the first output, so an entry without it is whole
 };
 
 /* Use a directory as a store, which is made when it is missing. Return NULL with the errno otherwise. */
@@ -42,8 +43,8 @@ char *vine_graph_store_entry(const struct vine_graph_store *s, const char *key);
 /* Return the owned name in an entry of an output of a node, after whose first output come parts of it. */
 char *vine_graph_store_name(int output, int parts, const char *name);
 
-/* Copy files and bytes to the entry of a key. Return zero, EEXIST when there is one already, which stays, or another
- * errno. Threads may write at once. */
+/* Copy files and bytes to the entry of a key. Return zero, EEXIST when there is one already, which stays unless somebody
+ * deleted an output from it, or another errno. Threads may write at once. */
 int vine_graph_store_write(struct vine_graph_store *s, const char *key, const struct vine_graph_entry_file *files, int count);
 
 #endif

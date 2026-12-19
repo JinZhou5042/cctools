@@ -106,6 +106,8 @@ struct vine_graph_request {
 	struct vine_graph_pipe *pipe;	 // where the caller waits, or NULL when it left, or for a client node
 	uint64_t step;			 // the client node that waits for the output, or 0 for a caller
 	int output;			 // which output
+	int looks;			 // the caller leaves when looked is set
+	int looked;			 // the run thread found no answer yet
 	int answered;
 	int result; // a vine_graph_wait_t
 	struct vine_graph_data data;
@@ -230,7 +232,7 @@ struct vine_graph_executor {
 	timestamp_t time_last_task_retrieved;	// latest node task retrieval time
 	uint64_t completed_recovery_tasks;	// tasks that recomputed outputs of completed nodes
 
-	/* Durability (see vine_graph_executor_get_durability()). */
+	/* Durability (see struct vine_graph_durability). */
 	struct vine_graph_window window;	 // counts of the current measurement window
 	struct vine_graph_durability durability; // what the last complete window measured
 	int cut_setting;			 // checkpoint-cut: -1 adapts the band, 0 anchors every output, k fixes it
@@ -279,7 +281,7 @@ void vine_graph_own_failure_delete(struct vine_graph_own_failure *own);
 void vine_graph_executor_fail_run(struct vine_graph_executor *e, char *error);
 void vine_graph_executor_copy_output(struct vine_graph_executor *e, struct vine_file *file, struct vine_graph_data *d);
 void vine_graph_executor_end_entry(struct vine_graph_executor *e);
-void vine_graph_executor_answer(struct vine_graph_executor *e, struct vine_graph_request *request, int result, struct vine_file *file);
+int vine_graph_executor_answer(struct vine_graph_executor *e, struct vine_graph_request *request, int result, struct vine_file *file);
 void vine_graph_executor_answer_output(struct vine_graph_executor *e, struct vine_graph_mount *output, int result);
 void vine_graph_executor_queue_step(struct vine_graph_executor *e, struct vine_graph_node *node);
 int vine_graph_executor_owns_copy(const struct vine_graph_executor *e, const char *path);

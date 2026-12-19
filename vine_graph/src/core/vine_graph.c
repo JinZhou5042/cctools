@@ -1,8 +1,6 @@
-#include <inttypes.h>
 #include <stdlib.h>
 #include <string.h>
 
-#include "debug.h"
 #include "list.h"
 #include "set.h"
 #include "vine_graph.h"
@@ -145,10 +143,9 @@ static void vine_graph_link_parent(struct vine_graph_node *node, struct vine_gra
 	}
 }
 
-int vine_graph_link_node(struct vine_graph_node *node)
+void vine_graph_link_node(struct vine_graph_node *node)
 {
-	/* Collect each producer once, however many of its files the node reads, with one lookup per mount. A node that
-	 * reads an output of a node not submitted is left as it was. */
+	/* Collect each producer once, however many of its files the node reads, with one lookup per mount. */
 	int known = node->parents.count;
 	struct set *linked = set_create(node->inputs.count);
 	for (int i = 0; i < known; i++) {
@@ -160,12 +157,6 @@ int vine_graph_link_node(struct vine_graph_node *node)
 		if (!parent || set_lookup(linked, parent)) {
 			continue;
 		}
-		if (parent->state == VINE_GRAPH_NODE_NEW || parent == node) {
-			debug(D_ERROR, "node %" PRIu64 " reads an output of node %" PRIu64 ", which is not submitted before it", node->node_id, parent->node_id);
-			set_delete(linked);
-			node->parents.count = known;
-			return -1;
-		}
 		set_insert(linked, parent);
 		vine_graph_array_push(&node->parents, parent);
 	}
@@ -174,7 +165,6 @@ int vine_graph_link_node(struct vine_graph_node *node)
 	}
 	node->linked_inputs = node->inputs.count;
 	set_delete(linked);
-	return 0;
 }
 
 static void vine_graph_mounts_delete(struct vine_graph_array *mounts)

@@ -900,6 +900,10 @@ static void vine_graph_executor_handle_success(struct vine_graph_executor *e, st
 				break;
 			}
 		}
+		if (node->state == VINE_GRAPH_NODE_DONE && !e->outputs.checkpoint) {
+			/* No copy comes anymore, since the setting changed while the children waited for one. */
+			vine_graph_executor_sync_release(e, node, "checkpoint-outputs is off");
+		}
 		return;
 	}
 	e->time_last_task_retrieved = MAX(e->time_last_task_retrieved, (timestamp_t)vine_task_get_metric(task, "time_when_retrieval"));
@@ -946,17 +950,6 @@ void vine_graph_executor_complete_node(struct vine_graph_executor *e, struct vin
 	vine_graph_executor_release(e);
 	vine_graph_executor_submit_children(e, node);
 	debug(D_VINE, "completed node %" PRIu64 " without a task", node->node_id);
-	/* A child that an earlier run completed may have started to restore its outputs before this node completed, as when this
-	 * node is a client node whose step is done again. Its task waits for an output that nothing else writes. */
-	for (int i = 0; node->state == VINE_GRAPH_NODE_RELEASED && i < node->children.count; i++) {
-		struct vine_graph_node *child = node->children.items[i];
-		if (child->state == VINE_GRAPH_NODE_RERUNNING && vine_graph_executor_reads_lost_output(e, child, node)) {
-			struct vine_graph_mount *output = node->outputs.items[0];
-			if (vine_graph_executor_start_restore(e, node, output->file, child->asked)) {
-				vine_graph_executor_submit_task(e, node);
-			}
-		}
-	}
 }
 
 /* Handle one task of a node returned by the Manager. */
