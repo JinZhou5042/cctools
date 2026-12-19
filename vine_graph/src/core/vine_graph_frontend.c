@@ -1278,6 +1278,9 @@ void vine_graph_executor_answer_output(struct vine_graph_executor *e, struct vin
 			vine_graph_output_wanted(&e->outputs, output->node);
 		}
 	}
+	if (!output->node->requests) {
+		vine_graph_output_changed(&e->outputs, output->node);
+	}
 }
 
 /* Hand the step of a client node to the frontend. */
