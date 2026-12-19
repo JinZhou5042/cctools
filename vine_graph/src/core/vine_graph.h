@@ -127,6 +127,7 @@ struct vine_graph_node {
 	unsigned storing : 1;	 // the store gets its outputs once the vault has all of them
 	unsigned sync_wait : 1;	 // completed under checkpoint-sync and not anchored yet, so its children still count it as a
 				 // parent that has not completed (remaining_parents) and none of them starts
+	unsigned held : 1;	 // runs again, and its task waits until the producers of its inputs completed
 	unsigned listed : 1;	 // on the list of nodes that the release rule judges next
 
 	int linked_inputs;	    // inputs whose producers vine_graph_link_node() linked

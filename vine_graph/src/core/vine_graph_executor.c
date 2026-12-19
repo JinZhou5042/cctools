@@ -995,10 +995,29 @@ static struct vine_graph_node *vine_graph_executor_find_failed_parent(struct vin
 	return NULL;
 }
 
+/* Hold a node that runs again back while a producer of its inputs did not complete yet, and return non-zero then. Only a
+ * node that an earlier run completed can be ahead of its producer, as of a client node whose step is done again. Its
+ * lost outputs are reset, so their readers wait, and vine_graph_executor_submit_children() goes on. */
+static int vine_graph_executor_hold_back(struct vine_graph_executor *e, struct vine_graph_node *node)
+{
+	node->held = 0;
+	for (int i = 0; node->state == VINE_GRAPH_NODE_RERUNNING && !node->held && i < node->inputs.count; i++) {
+		struct vine_graph_mount *mount = node->inputs.items[i];
+		node->held = mount->node && !mount->after && !vine_graph_node_completed(mount->node);
+	}
+	for (int i = 0; node->held && i < node->outputs.count; i++) {
+		struct vine_graph_mount *mount = node->outputs.items[i];
+		if (vine_graph_executor_writes_output(e, node, mount->file)) {
+			vine_graph_executor_reset_output(e, mount->file);
+		}
+	}
+	return node->held;
+}
+
 /* Submit one new task for a node. The task runs the node function in the library, as a call that occupies the cores of
  * its profile in slots of the library, or the node's command as a standard task with what its profile requests. A node
  * that reads an output of a failed parent that exists nowhere fails instead, because its task would wait forever.
- * Return zero, or -1 after failing the node. */
+ * Return zero, or -1 when the node failed or is held back. */
 static int vine_graph_executor_submit_attempt(struct vine_graph_executor *e, struct vine_graph_node *node)
 {
 	if (vine_graph_node_failed(node)) {
@@ -1007,6 +1026,9 @@ static int vine_graph_executor_submit_attempt(struct vine_graph_executor *e, str
 	struct vine_graph_node *failed_parent = vine_graph_executor_find_failed_parent(e, node);
 	if (failed_parent) {
 		vine_graph_executor_fail_node(e, node, failed_parent->failure_source_id, VINE_GRAPH_FAILURE_NONE, NULL);
+		return -1;
+	}
+	if (vine_graph_executor_hold_back(e, node)) {
 		return -1;
 	}
 	const char *command = vine_graph_get_command(e->graph, node);
@@ -1168,15 +1190,17 @@ void vine_graph_executor_submit_task(struct vine_graph_executor *e, struct vine_
 	list_delete(restores);
 }
 
-/* After a node completes, submit each child whose parents have now all completed. The ready children are collected
- * first, so a failed submission, which walks the node's children again, sees every count already updated. */
+/* After a node completes, submit each child whose parents have now all completed, and look again at each one held back.
+ * The ready children are collected first, so a failed submission, which walks the node's children again, sees every count
+ * already updated. */
 void vine_graph_executor_submit_children(struct vine_graph_executor *e, struct vine_graph_node *node)
 {
 	struct list *ready = list_create();
 	struct vine_graph_node *child;
 	for (int i = 0; i < node->children.count; i++) {
 		child = node->children.items[i];
-		if (--child->remaining_parents == 0 && child->state == VINE_GRAPH_NODE_WAITING) {
+		child->remaining_parents--;
+		if (child->held || (child->remaining_parents == 0 && child->state == VINE_GRAPH_NODE_WAITING)) {
 			list_push_tail(ready, child);
 		}
 	}
