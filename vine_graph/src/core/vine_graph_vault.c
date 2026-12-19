@@ -42,6 +42,9 @@ See the file COPYING for details.
 #define VAULT_ATTEMPTS 3
 #define VAULT_ASK_SECONDS 1
 
+/* Microseconds until the next try after a connection could not be accepted. */
+#define VAULT_ACCEPT_PAUSE 100000
+
 /* A transfer may take as long as it takes at this many bytes per second, and at least this many seconds. */
 #define VAULT_SLOWEST_RATE 1048576
 #define VAULT_TRANSFER_SECONDS 60
@@ -361,6 +364,10 @@ static void *serve_connections(void *argument)
 		pthread_mutex_unlock(&v->lock);
 
 		struct link *l = link_accept(v->listener, LINK_NOWAIT);
+		if (!l && errno != EAGAIN && errno != EWOULDBLOCK) {
+			/* Without a free file descriptor each try fails at once. */
+			usleep(VAULT_ACCEPT_PAUSE);
+		}
 
 		pthread_mutex_lock(&v->lock);
 		v->idle_threads--;
