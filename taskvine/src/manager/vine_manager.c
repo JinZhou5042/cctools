@@ -3614,7 +3614,7 @@ static int vine_manager_check_inputs_available(struct vine_manager *q, struct vi
 }
 
 /*
-Determine whether this task needs a temp file that was created and then lost, and has no recovery task.
+Determine whether this task needs a temp file that exists nowhere, and has no recovery task.
 While the task that wrote the file is in the manager, it may still run again, so the file is not lost yet.
 */
 
@@ -3625,7 +3625,11 @@ static int vine_manager_check_inputs_lost(struct vine_manager *q, struct vine_ta
 	LIST_ITERATE(t->input_mounts, m)
 	{
 		struct vine_file *f = m->file;
-		if (f->type != VINE_TEMP || f->state != VINE_FILE_STATE_AVAILABLE || f->recovery_task || !f->original_producer_task_id) {
+		if (f->type != VINE_TEMP || f->state != VINE_FILE_STATE_AVAILABLE || f->recovery_task) {
+			continue;
+		}
+		/* With recovery tasks, a file that no task wrote yet waits for a writer that may still be submitted. */
+		if (!f->original_producer_task_id && q->recovery_tasks_enabled) {
 			continue;
 		}
 		if (!vine_temp_exists_somewhere(q, f) && !itable_lookup(q->tasks, f->original_producer_task_id)) {
