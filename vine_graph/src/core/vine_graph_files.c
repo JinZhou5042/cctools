@@ -193,7 +193,7 @@ static int vine_graph_copy_directory(const char *source, const char *target, int
 	}
 	int error = 0;
 	struct dirent *entry;
-	while (!error && (entry = readdir(entries))) {
+	while (!error && (errno = 0, entry = readdir(entries))) {
 		if (!strcmp(entry->d_name, ".") || !strcmp(entry->d_name, "..")) {
 			continue;
 		}
@@ -222,6 +222,10 @@ static int vine_graph_copy_directory(const char *source, const char *target, int
 		}
 		free(from);
 		free(to);
+	}
+	if (!error) {
+		/* Zero at the end of the directory, and otherwise why the rest of it cannot be listed. */
+		error = errno;
 	}
 	closedir(entries);
 	if (!error && chmod(target, info.st_mode & 07777) != 0) {
