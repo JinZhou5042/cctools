@@ -663,6 +663,10 @@ struct vine_file *vine_graph_vault_next(struct vine_graph_vault *v, vine_graph_v
 		v->unchecked--;
 		int asked = vine_fetch_file_async(v->manager, c->file);
 		if (vine_file_contents(c->file)) {
+			/* The file may have changed since its worker told the size. */
+			int64_t size = vine_file_size(c->file);
+			reserve(v, size - c->size);
+			c->size = size;
 			return end_request(v, c, VINE_GRAPH_VAULT_STORED, result);
 		} else if (!asked) {
 			return end_request(v, c, VINE_GRAPH_VAULT_FAILED, result);
