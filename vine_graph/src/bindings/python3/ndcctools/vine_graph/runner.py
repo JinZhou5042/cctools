@@ -389,10 +389,8 @@ class _Runner:
         it. An interrupt leaves out the tasks that follow."""
         self.check_open()
         order, readers = _collect(targets, owner)
-        if self._store is None:
-            for task in order:
-                if task._settings.cache:
-                    raise ValueError(f"{task!r} has cache=True, which needs a store: vg.Executor(store=path)")
+        for task in order:
+            self._check_store(task)
         # Several tasks read each other and run while the rest is submitted, so a result whose readers so far are all
         # done is released only after the last of them was submitted.
         several = len(order) > 1
@@ -405,6 +403,11 @@ class _Runner:
         finally:
             if several:
                 _capi.vine_graph_executor_resume_releases(self._executor)
+
+    def _check_store(self, task):
+        """Raise for a task that wants the store of an Executor that has none."""
+        if task._settings.cache and self._store is None:
+            raise ValueError(f"{task!r} has cache=True, which needs a store: vg.Executor(store=path)")
 
     def _take(self, owner, task, readers):
         """Give a task its node, and number its outputs: the result, the selections that its readers read, and the files
@@ -603,6 +606,7 @@ class _Runner:
         try:
             for child in order:
                 _inherit(child, task)
+                self._check_store(child)
                 if self._take(owner, child, readers[child]):
                     plans.append((child, self._plan(child, readers[child])))
             flags, inputs, digest = self._plan_gather(task, tasks)
