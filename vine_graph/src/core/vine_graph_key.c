@@ -67,7 +67,9 @@ static void stamp_tree(md5_context_t *context, const char *path, const char *nam
 	int linked = S_ISLNK(info.st_mode);
 	if (linked && !top) {
 		ssize_t length = readlink(path, link, sizeof(link));
+		md5_update(context, name, strlen(name) + 1);
 		md5_update(context, link, length > 0 ? length : 0);
+		md5_update(context, "", 1);
 	}
 	if (linked && stat(path, &info) != 0) {
 		return;
