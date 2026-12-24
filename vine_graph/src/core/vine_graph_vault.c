@@ -298,6 +298,13 @@ static void handle_get(struct vine_graph_vault *v, struct link *l, const char *t
 	}
 	pthread_mutex_unlock(&v->lock);
 
+	/* A file of the caller may have been replaced, and a part of the new one would look whole to the worker. */
+	struct stat info;
+	if (fd >= 0 && (fstat(fd, &info) < 0 || info.st_size != size)) {
+		close(fd);
+		fd = -1;
+	}
+
 	if (fd < 0) {
 		reply(l, "404 Not Found", 0);
 		return;
