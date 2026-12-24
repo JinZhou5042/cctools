@@ -151,7 +151,8 @@ static void *delete_files(void *argument)
 			job->function(job->first, job->second);
 			free(job);
 			pthread_mutex_lock(&v->lock);
-		} else if (v->stopping) {
+		} else if (v->stopping && !v->threads) {
+			/* A thread that still receives a file may pass on another job. */
 			break;
 		} else {
 			pthread_cond_wait(&v->work, &v->lock);
