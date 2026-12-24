@@ -1159,14 +1159,15 @@ static void vine_graph_executor_start_step(struct vine_graph_executor *e, struct
 	}
 }
 
-/* Start to run again each completed producer of the inputs of a node that exist nowhere. Return the list with those that
- * are still to be submitted added, which may be NULL as long as there is none. */
+/* Start to run again each completed producer of the inputs of a node that exist nowhere. One that failed since never runs
+ * again, and the node fails when it is submitted the next time. Return the list with those that are still to be submitted
+ * added, which may be NULL as long as there is none. */
 static struct list *vine_graph_executor_restore_inputs(struct vine_graph_executor *e, struct vine_graph_node *node, struct list *restores)
 {
 	for (int i = 0; i < node->inputs.count; i++) {
 		struct vine_graph_mount *mount = node->inputs.items[i];
 		struct vine_graph_node *producer = mount->after ? NULL : mount->node;
-		if (!producer || !vine_graph_node_completed(producer) || vine_temp_exists_somewhere(e->manager, mount->file)) {
+		if (!producer || !vine_graph_node_completed(producer) || vine_graph_node_failed(producer) || vine_temp_exists_somewhere(e->manager, mount->file)) {
 			continue;
 		}
 		if (node->open && itable_lookup(e->copies, (uint64_t)(uintptr_t)mount->file)) {
