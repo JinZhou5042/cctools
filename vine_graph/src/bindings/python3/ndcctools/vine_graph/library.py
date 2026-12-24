@@ -38,6 +38,7 @@ import importlib
 import os
 import shutil
 import socket
+import struct
 import sys
 import tempfile
 import time
@@ -531,6 +532,12 @@ def run_node():
         _exit(_start_failure, 1)
     _retry_on = None
     try:
+        # Python gives a forked process a new state of its own random, but not of the global generator of numpy, so all tasks
+        # would draw the same once the library loaded numpy.random. This costs a task about 0.5 ms, for the memory that the
+        # new process touches first, and more without a seed.
+        numpy_random = sys.modules.get("numpy.random")
+        if numpy_random is not None:
+            numpy_random.seed(struct.unpack("4I", os.urandom(16)))
         return _run_node()
     except BaseException as error:
         # The status tells C whether the task may be tried again. Only an exception of a class of retry_on, matched as
