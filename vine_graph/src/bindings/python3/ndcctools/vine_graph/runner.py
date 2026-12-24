@@ -207,6 +207,7 @@ class _Runner:
     name = None
     # The port that another Executor took, which closed this runner, or None.
     _closed_for_port = None
+    _forked = False  # this process is a fork of the one that has the runner
     # The name of the thread that does the steps, and what it does first.
     _step_role = "vine-graph-steps"
     _set_up_steps = None
@@ -628,6 +629,8 @@ class _Runner:
 
     def closed_because(self):
         """Return the end of a message about this closed runner: why it closed, when another Executor closed it."""
+        if self._forked:
+            return " in this process, because it belongs to the process that this one was forked from"
         if self._closed_for_port is None:
             return ""
         return f", because another Executor was created on port {self._closed_for_port}"
@@ -854,6 +857,19 @@ def _start_thread(role, job):
         threading.Thread(target=_serve, args=(role, jobs), name=role, daemon=True).start()
     jobs.put(job)
     job.started = True
+
+
+def _forget_threads():
+    """Make the child of a fork, which has none of the threads, start its own for an Executor of its own, and close the
+    Executors that it inherited, which run in its parent."""
+    _parked.clear()
+    for lock in (_parked_lock, _open_lock, _OUTPUT_DIRECTORIES):
+        lock._at_fork_reinit()
+    for runner in list(_open_runners):
+        runner.closed = runner._forked = True
+
+
+os.register_at_fork(after_in_child=_forget_threads)
 
 
 def _serve(role, jobs):

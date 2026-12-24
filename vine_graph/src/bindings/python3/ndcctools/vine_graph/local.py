@@ -28,6 +28,7 @@ from .runner import _Lock, _WORK, _Runner, _Watch, _capi, _check_task, capi
 # Where a thread cannot have one, the task changes that of the process, and the lock is also held while a relative path
 # is resolved (task._working_directory_lock).
 _LOCAL_TASKS = _Lock()
+os.register_at_fork(after_in_child=_LOCAL_TASKS._at_fork_reinit)
 
 
 @contextlib.contextmanager
