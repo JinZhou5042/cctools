@@ -328,6 +328,7 @@ void vine_graph_executor_process_vault(struct vine_graph_executor *e);
 void vine_graph_executor_process_checkpoints(struct vine_graph_executor *e);
 void vine_graph_executor_count_stored(struct vine_graph_executor *e, struct vine_graph_mount *output);
 int vine_graph_executor_start_restore(struct vine_graph_executor *e, struct vine_graph_node *node, struct vine_file *file, int asked);
+int vine_graph_executor_misses_input(struct vine_graph_executor *e, const struct vine_graph_node *node, const struct vine_graph_mount *input);
 int vine_graph_executor_output_lost(struct vine_graph_executor *e, struct vine_graph_node *producer, struct vine_file *file);
 void vine_graph_executor_note_failure(struct vine_graph_executor *e, const struct vine_graph_node *node);
 void vine_graph_executor_fail_node(struct vine_graph_executor *e, struct vine_graph_node *node, uint64_t source_id, vine_graph_failure_t failure, const char *error);

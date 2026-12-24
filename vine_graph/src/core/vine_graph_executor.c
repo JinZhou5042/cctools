@@ -971,8 +971,8 @@ static int vine_graph_executor_writes_output(struct vine_graph_executor *e, stru
 	return !vine_temp_exists_somewhere(e->manager, file);
 }
 
-/* Return a failed parent of a node that wrote an input of the node that exists nowhere, or NULL. Inputs are searched
- * only when some parent failed. */
+/* Return a failed parent of a node whose input the node misses, or NULL. Inputs are searched only when some parent
+ * failed. */
 static struct vine_graph_node *vine_graph_executor_find_failed_parent(struct vine_graph_executor *e, struct vine_graph_node *node)
 {
 	int parent_failed = 0;
@@ -986,12 +986,8 @@ static struct vine_graph_node *vine_graph_executor_find_failed_parent(struct vin
 	}
 	for (int i = 0; i < node->inputs.count; i++) {
 		struct vine_graph_mount *mount = node->inputs.items[i];
-		/* An ordering mount counts until the node completes. A restore of its outputs does not need it. */
-		if (mount->after && vine_graph_node_completed(node)) {
-			continue;
-		}
 		parent = mount->node;
-		if (parent && vine_graph_node_failed(parent) && vine_graph_executor_output_lost(e, parent, mount->file)) {
+		if (parent && vine_graph_node_failed(parent) && vine_graph_executor_misses_input(e, node, mount)) {
 			return parent;
 		}
 	}
@@ -1167,11 +1163,7 @@ static struct list *vine_graph_executor_restore_inputs(struct vine_graph_executo
 	for (int i = 0; i < node->inputs.count; i++) {
 		struct vine_graph_mount *mount = node->inputs.items[i];
 		struct vine_graph_node *producer = mount->after ? NULL : mount->node;
-		if (!producer || !vine_graph_node_completed(producer) || vine_graph_node_failed(producer) || vine_temp_exists_somewhere(e->manager, mount->file)) {
-			continue;
-		}
-		if (node->open && itable_lookup(e->copies, (uint64_t)(uintptr_t)mount->file)) {
-			/* A client node reads the copy at the Manager. */
+		if (!producer || !vine_graph_node_completed(producer) || vine_graph_node_failed(producer) || !vine_graph_executor_misses_input(e, node, mount)) {
 			continue;
 		}
 		if (producer->state != VINE_GRAPH_NODE_RERUNNING) {
