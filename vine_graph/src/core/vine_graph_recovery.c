@@ -310,8 +310,8 @@ static void vine_graph_executor_lose_output(struct vine_graph_executor *e, struc
 
 /* Ask the vault for the outputs of one queue in their order until it refuses, and return zero when it is full or
  * checkpoint-rate-limit lets no checkpoint start now, either of which holds for both queues. BUSY means no free slot for
- * this kind of receive, and an output without a ready source cannot be received now. Such an output is set aside for
- * this round so it does not block others, which may have a source, and the round stops after SKIP_LIMIT of them. */
+ * this kind of receive, and an output without a ready source, or one larger than the vault, cannot be received now. Such
+ * an output is set aside for this round so it does not block others, and the round stops after SKIP_LIMIT of them. */
 static int vine_graph_executor_admit_checkpoints(struct vine_graph_executor *e, int large)
 {
 	enum { SKIP_LIMIT = 16 };
@@ -333,7 +333,8 @@ static int vine_graph_executor_admit_checkpoints(struct vine_graph_executor *e, 
 		} else {
 			aside[skips++] = output;
 			if (answer == VINE_GRAPH_VAULT_FULL) {
-				room = 0;
+				/* No release makes room for an output larger than the vault, so the others do not wait for that. */
+				room = vine_file_size(output->file) > e->vault_disk_limit * 1e9;
 				vine_graph_executor_note_vault_full(e);
 				vine_graph_executor_sync_release_all(e);
 			}
