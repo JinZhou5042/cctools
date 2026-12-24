@@ -20,7 +20,7 @@ import time
 import cloudpickle
 
 from . import digest as _digest_module, library, task as _task_module
-from .task import COMMAND_RESULT_LIMIT, Command, Expand, _CACHED, _COMPLETED, _Lasting, _Packer, _RUNNING, _label, _references
+from .task import COMMAND_RESULT_LIMIT, Command, Expand, _CACHED, _COMPLETED, _Lasting, _Packer, _RUNNING, _SMALL, _label, _references
 from .runner import _Lock, _WORK, _Runner, _Watch, _capi, _check_task, capi
 
 # Held while a local runner executes a task, so the local tasks of every Executor run one at a time. A local task
@@ -87,7 +87,9 @@ class _Local(_Runner):
         if not isinstance(task, Expand):
             if not isinstance(task, Command):
                 cloudpickle.dumps(task._func)
-                _serialized(task)
+                packed = _serialized(task)
+                # A later change of a small argument does not reach the task, as on Workers. Large ones would take memory.
+                task._held = packed if len(packed.data) <= _SMALL else None
         self._file_names(task)
         # In the order of a runner on Workers, so both know a task by the same entry of the store.
         inputs = [(file.task._node, file.output, None, None, None) if wire[0] == "output" else
@@ -186,7 +188,7 @@ class _Local(_Runner):
         """Run a function in directory, and return the path of its result and None, or None and the arguments of
         _end_step() that tell how it failed."""
         # The process runs one call at a time, so a Function's cores change nothing here.
-        serialized = _serialized(task)
+        serialized = task._held or _serialized(task)
         parents = _references(task)
 
         def file_path(wire):

@@ -349,9 +349,9 @@ class _Packed:
         return _Loader(self, read).load()
 
 
-def _pack(value, found):
+def _pack(value, found, small=None):
     """Return an argument as a _Packed with found(symbol) in place of every symbol inside, or the argument itself when
-    it holds none."""
+    it holds none, and then add its id to small if it is."""
     packer = _Packer(found)
     try:
         packer.dump(value)
@@ -360,7 +360,11 @@ def _pack(value, found):
             raise
         # The submission of the task says why it cannot be serialized, and the builder of an Expand takes it as it is.
         return value
-    return packer.packed() if packer.holds_symbols else value
+    if packer.holds_symbols:
+        return packer.packed()
+    if small is not None and sum(memoryview(piece).nbytes for piece in packer.pieces) <= _SMALL:
+        small.add(id(value))
+    return value
 
 
 def _resolve(task, read):
@@ -631,10 +635,13 @@ class _Lasting(str):
 # next() of a count is one step of the interpreter, so tasks made in several threads take distinct keys without a lock.
 _keys = itertools.count(1)
 
-# id -> [object, tasks that hold it]: argument objects without symbols, each searched once while a task holds it. An
-# object passed again is assumed unchanged. A task that registered one (_PLAIN) gives it back when it is collected, so
-# the table holds only arguments of tasks that exist.
+# id -> [object, tasks that hold it]: large argument objects without symbols, each searched once while a task holds it. An
+# object passed again is assumed unchanged. A small one is searched each time, since a program may add tasks to a list
+# between two tasks that read it. A task that registered one (_PLAIN) gives it back when it is collected, so the table
+# holds only arguments of tasks that exist.
 _plain = {}
+# Bytes up to which a serialized argument counts as small.
+_SMALL = 4096
 
 # Bits of Task._flags.
 _READ = 1  # never warn that the task was not submitted: a task reads it, or it was made where no caller submits it
@@ -941,6 +948,7 @@ def _read_arguments(task):
     registered an argument in _plain, and 0 otherwise."""
     reads = _Reads(task)
     packed = {}  # id of an argument -> how the task stores it
+    small = set()  # ids of the arguments that later tasks search again
 
     def store(value):
         if type(value) in _LEAF_TYPES or id(value) in _plain:
@@ -949,7 +957,7 @@ def _read_arguments(task):
             reads.found(value)
             return value
         if id(value) not in packed:
-            packed[id(value)] = _pack(value, reads.found)
+            packed[id(value)] = _pack(value, reads.found, small)
         return packed[id(value)]
 
     task._args = tuple(map(store, task._args))
@@ -966,7 +974,7 @@ def _read_arguments(task):
     flags = 0
     # Later tasks that pass the same object skip the search.
     for value in (*task._args, *task._kwargs.values()):
-        if type(value) not in _LEAF_TYPES and not isinstance(value, (_Symbol, _Packed)):
+        if type(value) not in _LEAF_TYPES and not isinstance(value, (_Symbol, _Packed)) and id(value) not in small:
             _plain.setdefault(id(value), [value, 0])[1] += 1
             flags = _PLAIN
     return flags
