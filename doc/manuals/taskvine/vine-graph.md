@@ -80,16 +80,27 @@ stats_task = vg.Function(stats, data_task)
 plot_task = vg.Function(plot, stats_task["mean"], [model_task, other_task])
 ```
 
-A task's arguments are fixed when it is made. A task cannot be used inside a
-function, so pass it as an argument.
+Do not change a list or another object after you passed it to a task, because
+the task may see it before or after the change. Pass a copy such as `list(items)`
+instead. Arguments and results are pickled, so a task neither takes nor returns a
+generator, an open file, or a lock. Make a list of what a generator yields. A task
+cannot be used inside a function, so pass it as an argument.
+
+Every task on a worker gets copies of its function and arguments, so a change of
+a global variable or an object stays within the task. With `local=True` it gets
+copies of its arguments only. That includes random generators. A
+`numpy.random.default_rng()` made in the program gives every task the same
+numbers, and so does a function imported by name, as in `from numpy.random
+import rand`. Make the generator inside the function, from a seed that you pass,
+or call `numpy.random.rand()` through the module.
 
 ### Reading many results one at a time
 
 A function that is given many tasks receives all their results at once, so a
 merge holds every input in memory before it starts. Wrap the tasks in
-`vg.Each(*tasks)` and the function receives an iterable that loads each result
-only when the loop reaches it, in the given order. The merge then holds one
-input at a time besides what it keeps.
+`vg.Each(*tasks)`, with the star for a list, and the function receives an
+iterable that loads each result only when the loop reaches it, in the given
+order. The merge then holds one input at a time besides what it keeps.
 
 ```python
 def merge(histograms):
@@ -168,14 +179,14 @@ same settings with `.set(**big)`.
 | Setting | Default | Meaning |
 | --- | --- | --- |
 | `cores` | `1` | Cores the task uses. It also limits OpenMP and BLAS threads. |
-| `memory` | `None` | Memory in MB. A command that uses more fails. |
+| `memory` | `None` | Memory in MB that the task waits for on a worker. It is a request and not a limit. |
 | `gpus` | `0` | GPUs the task uses. |
 | `outputs` | `()` | Files the task writes, such as `["{n}.jpg"]`, with placeholders filled from its arguments. A missing one fails the task. |
 | `time_limit` | `None` | Seconds after which the task is stopped. With `local=True` only a command is stopped. |
 | `retries` | `0` | Further attempts after a failure whose exception is an instance of `retry_on`. When set, it also limits how often the task runs again after a lost worker, which is otherwise unlimited. |
 | `retry_on` | `Exception` | Exception classes worth a retry. A failed command counts as `subprocess.CalledProcessError`, a time limit as `TimeoutError`. |
 | `cache` | `False` | Reuse the result across runs, given an Executor `store`. See [Caching](#caching-results-across-runs). |
-| `name` | `None` | A name for the task in messages and errors. |
+| `name` | `None` | A name for the task in messages and errors, of up to 64 letters, digits, and `_.+-`, without spaces. |
 
 Tasks see their resources as `CORES`, `MEMORY`, `GPUS`, and
 `CUDA_VISIBLE_DEVICES`. A task that needs more than any connected worker has
@@ -200,9 +211,9 @@ with vg.Executor(local=True) as ex:
     assert round(guess_task.result(), 6) == 1.414214
 ```
 
-`ex.as_completed(tasks, timeout=None)` yields tasks as they finish, as
-`concurrent.futures.as_completed()` does, and `task.cancel()` stops a task and
-the tasks that read it.
+`ex.as_completed(tasks, timeout=None)` yields submitted tasks as they finish, as
+`concurrent.futures.as_completed()` does, so submit them first. `task.cancel()`
+stops a task and the tasks that read it.
 
 ```python
 import ndcctools.vine_graph as vg
@@ -217,7 +228,8 @@ with vg.Executor(local=True) as ex:
 ```
 
 Read results before the Executor closes. Leaving the `with` block waits for
-the tasks still running.
+the tasks still running. It does not raise when one of them failed, so call
+`result()` or `ex.run()` for every task whose failure matters.
 
 ### Expanding
 
@@ -247,7 +259,8 @@ with vg.Executor(local=True) as ex:
 ```
 
 The tasks a builder returns take the Expand's settings, and may be Expands
-themselves.
+themselves. A builder never waits for a task with `result()` or `ex.run()`. Return
+an Expand that reads the task instead.
 
 ## Failures
 
@@ -314,6 +327,9 @@ Start workers with `vine_worker localhost 9123`, or many with
   Workers open these connections, so the manager never needs to reach them.
   They are plain http, also with `ssl`. Workers need `curl`.
 
+With `local=True`, tasks run one at a time, a function sees no `CORES` or
+`MEMORY`, and `cores` changes nothing for it.
+
 On workers, `print` in a Python task is not shown. Return what you want to see.
 `ex.progress()` counts the tasks, and `ex.capacity()` the connected workers.
 
@@ -324,6 +340,8 @@ On workers, `print` in a Python task is not shown. Return what you want to see.
 With `vg.Executor(store="~/.cache/my-project")`, a task set to `cache=True`
 whose function, arguments, and input files are unchanged takes its earlier
 result instead of running. Delete the directory to forget the results.
+
+The settings of an Expand reach the tasks that its builder returns, `cache` too.
 
 The function counts with everything it can reach, which is the code of the main
 program that it uses and the files of your own modules that it imports, directly
@@ -396,8 +414,9 @@ Create the Executor in one cell, use it in later ones, and call `ex.close()` in
 the last. Interrupting a cell stops the wait but not the tasks. A process holds
 one open Executor with Workers at a time, and creating a second one while the
 first is open raises an error, since one Executor runs any number of tasks at
-once. Rerunning the cell that creates an Executor on a fixed port closes the old
-one first.
+once. A process that `os.fork()` or `multiprocessing` makes cannot use the
+Executor of its parent. Rerunning the cell that creates an Executor on a fixed
+port closes the old one first.
 
 ### Dask graphs
 
