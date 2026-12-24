@@ -497,11 +497,16 @@ FAILURE_LIMIT = 65536
 
 
 def failure_report(error):
-    """Return the traceback of an exception that a task raised, followed by the exception serialized on one line."""
-    report = format_user_traceback(error)
+    """Return the traceback of an exception that a task raised, followed by the exception serialized on one line. Zero
+    bytes, and characters that UTF-8 lacks, as in the name of a file that is not UTF-8, are escaped, since C takes the
+    text. It never raises, whatever the methods of the exception do, since the failure would be lost."""
+    try:
+        report = format_user_traceback(error).encode("utf-8", "backslashreplace").decode().replace("\0", "\\x00")
+    except BaseException as problem:
+        report = f"{type(error).__name__}, whose traceback cannot be made because of {type(problem).__name__}\n"
     try:
         data = cloudpickle.dumps(error)
-    except Exception:
+    except BaseException:
         return report
     if len(data) > FAILURE_LIMIT:
         return report
@@ -546,11 +551,18 @@ def run_node():
 
 
 def _exit(report, status):
-    """End the task process with status after writing report to its standard output."""
-    sys.stdout.write(report)
-    sys.stdout.flush()
-    sys.stderr.flush()
-    os._exit(status)
+    """End the task process with status after writing report to its standard output, whatever the function did to
+    sys.stdout."""
+    try:
+        for stream in (sys.stdout, sys.stderr):
+            try:
+                stream.flush()
+            except Exception:
+                pass
+        with open(1, "wb", closefd=False) as stream:
+            stream.write(report.encode("utf-8", "backslashreplace"))
+    finally:
+        os._exit(status)
 
 
 def run_standalone():
