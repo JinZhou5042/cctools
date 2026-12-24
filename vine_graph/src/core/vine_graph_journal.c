@@ -89,11 +89,24 @@ static void unlist_journal(struct vine_graph_journal *j)
 	pthread_mutex_unlock(&open_journals_lock);
 }
 
+/* Return how many names a directory has, with the two that each has, or -1. */
+
+static int count_names(const char *directory)
+{
+	struct dirent **names = NULL;
+	int count = scandir(directory, &names, NULL, NULL);
+	for (int i = 0; i < count; i++) {
+		free(names[i]);
+	}
+	free(names);
+	return count;
+}
+
 /* Take the lock, which ends with the process. Return NULL, or the reason why it is not possible. */
 
 static char *lock_directory(struct vine_graph_journal *j)
 {
-	struct dirent **names = NULL;
+	static const char *const foreign = "it must be empty or come from an earlier run, and be writable";
 	char owner[320] = "";
 
 	if (!list_journal(j)) {
@@ -101,20 +114,13 @@ static char *lock_directory(struct vine_graph_journal *j)
 	}
 	char *path = string_format("%s/lock", j->directory);
 	j->lock = open(path, O_RDWR | O_CLOEXEC);
-	if (j->lock < 0) {
-		/* Files are deleted here, so never take a directory that holds something else. */
-		int count = scandir(j->directory, &names, NULL, NULL);
-		for (int i = 0; i < count; i++) {
-			free(names[i]);
-		}
-		free(names);
-		if (count == 2) {
-			j->lock = open(path, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
-		}
+	/* Files are deleted here, so never take a directory that holds something else. */
+	if (j->lock < 0 && count_names(j->directory) == 2) {
+		j->lock = open(path, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
 	}
 	free(path);
 	if (j->lock < 0) {
-		return xxstrdup("it must be empty or come from an earlier run, and be writable");
+		return xxstrdup(foreign);
 	}
 
 	struct flock whole = {.l_type = F_WRLCK, .l_whence = SEEK_SET};
@@ -122,19 +128,30 @@ static char *lock_directory(struct vine_graph_journal *j)
 		full_pread(j->lock, owner, sizeof(owner) - 1, 0);
 		return string_format("another Executor uses it (%s)", owner);
 	}
+	/* Another program may have a file of this name. Ours names a process, unless that ended before it made anything else. */
+	int ours = full_pread(j->lock, owner, sizeof(owner) - 1, 0) > 0 && strstr(owner, " process ");
+	if (!ours && count_names(j->directory) != 3) {
+		return xxstrdup(foreign);
+	}
+	memset(owner, 0, sizeof(owner));
 	gethostname(owner, 255);
 	string_nformat(owner + strlen(owner), 64, " process %d", (int)getpid());
-	ftruncate(j->lock, 0);
-	full_pwrite(j->lock, owner, strlen(owner), 0);
+	/* The file is never empty in between, since the next run would then refuse the directory. */
+	int length = strlen(owner);
+	if (full_pwrite(j->lock, owner, length, 0) != length || ftruncate(j->lock, length) < 0) {
+		return xxstrdup(foreign);
+	}
 	return NULL;
 }
 
-/* Read the keys. A line that the manager could not finish is dropped. */
+/* Read the keys. A line that the manager could not finish is dropped. Return zero, or an error number, and then the
+ * journal stays as it is. */
 
-static void read_keys(struct vine_graph_journal *j)
+static int read_keys(struct vine_graph_journal *j)
 {
 	char line[LINE_LENGTH];
 	off_t length = 0;
+	struct stat info;
 
 	while (full_read(j->fd, line, LINE_LENGTH) == LINE_LENGTH) {
 		line[VINE_GRAPH_KEY_LENGTH] = 0;
@@ -143,8 +160,16 @@ static void read_keys(struct vine_graph_journal *j)
 		}
 		length += LINE_LENGTH;
 	}
+	if (fstat(j->fd, &info) < 0) {
+		return errno;
+	}
+	/* Only a read that failed leaves a whole line. */
+	if (info.st_size - length >= LINE_LENGTH) {
+		return EIO;
+	}
 	ftruncate(j->fd, length);
 	lseek(j->fd, length, SEEK_SET);
+	return 0;
 }
 
 /* Return true if the vault made a file with this name. That is <key>.<output>.<number>.<size>, whose length is given, or a
@@ -156,16 +181,20 @@ static int is_ours(const char *name, int length)
 	return rest > name && (!*rest || !strcmp(rest, ".part"));
 }
 
-/* Find the outputs of the nodes in the journal, and delete every other file that was made here. */
+/* Find the outputs of the nodes in the journal, and delete every other file that was made here. Return zero, or an error
+ * number if the directory cannot be listed to its end. */
 
-static void read_outputs(struct vine_graph_journal *j)
+static int read_outputs(struct vine_graph_journal *j)
 {
 	DIR *dir = opendir(j->directory);
 	struct dirent *d;
 	uint64_t last = 0;
 	int64_t bytes = 0;
 
-	while (dir && (d = readdir(dir))) {
+	if (!dir) {
+		return errno;
+	}
+	while (errno = 0, (d = readdir(dir))) {
 		char key[LINE_LENGTH], index[16];
 		uint64_t number = 0;
 		int64_t size = 0;
@@ -202,12 +231,12 @@ static void read_outputs(struct vine_graph_journal *j)
 		}
 		free(path);
 	}
-	if (dir) {
-		closedir(dir);
-	}
-	if (!j->forget) {
+	int error = errno;
+	closedir(dir);
+	if (!error && !j->forget) {
 		vine_graph_vault_continue(j->vault, last + 1, bytes);
 	}
+	return error;
 }
 
 struct vine_graph_journal *vine_graph_journal_open(struct vine_graph_vault *v, const char *directory, char **problem)
@@ -228,12 +257,19 @@ struct vine_graph_journal *vine_graph_journal_open(struct vine_graph_vault *v, c
 			*problem = string_format("its journal cannot be opened: %s", strerror(errno));
 		}
 	}
+	if (!*problem) {
+		int error = read_keys(j);
+		if (!error) {
+			error = read_outputs(j);
+		}
+		if (error) {
+			*problem = string_format("it cannot be read: %s", strerror(error));
+		}
+	}
 	if (*problem) {
 		vine_graph_journal_close(j);
 		return NULL;
 	}
-	read_keys(j);
-	read_outputs(j);
 	return j;
 }
 
