@@ -170,6 +170,8 @@ class _Watch:
             status, node = _capi.vine_graph_watch_next(self._watch, _milliseconds(deadline, longest))
         if status == capi.VINE_GRAPH_WAIT_STOPPED:
             self._runner.check_running()
+        elif not node:
+            self._runner.nothing_ended()
         return node
 
 
@@ -370,6 +372,9 @@ class _Runner:
     def waiting(self):
         """Return the context in which a thread waits for tasks."""
         return _NO_CONTEXT
+
+    def nothing_ended(self):
+        """Called by a thread that waited for tasks of which none ended. It raises when none ever will."""
 
     def drain(self):
         """Wait until every task that was submitted finished, and the store has the results that it keeps."""

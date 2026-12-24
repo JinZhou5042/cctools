@@ -15,6 +15,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 import cloudpickle
@@ -77,6 +78,11 @@ class _Local(_Runner):
 
     def waiting(self):
         return _local_tasks_released()
+
+    def nothing_ended(self):
+        if self._stepper is not None and self._stepper.ident == threading.get_ident():
+            raise RuntimeError("a builder waits for a task, which a local Executor runs only after the builder; return a "
+                               "vg.Expand that reads the task instead")
 
     # Submission. C hands out a node once the tasks it reads completed, and reads none of its outputs or files.
 
