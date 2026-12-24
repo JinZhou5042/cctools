@@ -310,8 +310,8 @@ static void vine_graph_executor_lose_output(struct vine_graph_executor *e, struc
 
 /* Ask the vault for the outputs of one queue in their order until it refuses, and return zero when it is full or
  * checkpoint-rate-limit lets no checkpoint start now, either of which holds for both queues. BUSY means no free slot for
- * this kind of receive, and an output without a ready source cannot be received now. Such an output is set aside for
- * this round so it does not block others, which may have a source, and the round stops after SKIP_LIMIT of them. */
+ * this kind of receive, and an output without a ready source, or one larger than the vault, cannot be received now. Such
+ * an output is set aside for this round so it does not block others, and the round stops after SKIP_LIMIT of them. */
 static int vine_graph_executor_admit_checkpoints(struct vine_graph_executor *e, int large)
 {
 	enum { SKIP_LIMIT = 16 };
@@ -333,7 +333,8 @@ static int vine_graph_executor_admit_checkpoints(struct vine_graph_executor *e, 
 		} else {
 			aside[skips++] = output;
 			if (answer == VINE_GRAPH_VAULT_FULL) {
-				room = 0;
+				/* No release makes room for an output larger than the vault, so the others do not wait for that. */
+				room = vine_file_size(output->file) > e->vault_disk_limit * 1e9;
 				vine_graph_executor_note_vault_full(e);
 				vine_graph_executor_sync_release_all(e);
 			}
@@ -463,15 +464,26 @@ int vine_graph_executor_output_lost(struct vine_graph_executor *e, struct vine_g
 	return !vine_graph_node_completed(producer) || (file && !vine_temp_exists_somewhere(e->manager, file));
 }
 
-/* Return non-zero when a node reads an output of parent that exists nowhere. */
-static int vine_graph_executor_reads_lost_output(struct vine_graph_executor *e, struct vine_graph_node *node, struct vine_graph_node *parent)
+/* Return non-zero when a node cannot go on because of an input from another node. An input that only orders the node is
+ * there for good once its producer completed. A client node also reads the copy that a task brought to the Manager. */
+int vine_graph_executor_misses_input(struct vine_graph_executor *e, const struct vine_graph_node *node, const struct vine_graph_mount *input)
+{
+	if (input->after) {
+		/* A completed node only restores its outputs, whose task does not wait for the order. */
+		return !vine_graph_node_completed(node) && !vine_graph_node_completed(input->node);
+	}
+	if (node->open && vine_graph_node_completed(input->node) && itable_lookup(e->copies, (uint64_t)(uintptr_t)input->file)) {
+		return 0;
+	}
+	return vine_graph_executor_output_lost(e, input->node, input->file);
+}
+
+/* Return non-zero when a node misses an input that parent writes. */
+static int vine_graph_executor_misses_parent(struct vine_graph_executor *e, struct vine_graph_node *node, struct vine_graph_node *parent)
 {
 	for (int i = 0; i < node->inputs.count; i++) {
 		struct vine_graph_mount *mount = node->inputs.items[i];
-		if (mount->after && vine_graph_node_completed(node)) {
-			continue;
-		}
-		if (mount->node == parent && vine_graph_executor_output_lost(e, parent, mount->file)) {
+		if (mount->node == parent && vine_graph_executor_misses_input(e, node, mount)) {
 			return 1;
 		}
 	}
@@ -534,8 +546,8 @@ static void vine_graph_executor_fail_dependents(struct vine_graph_executor *e, s
 	list_push_tail(worklist, start);
 	struct vine_graph_node *current;
 	while ((current = list_pop_head(worklist))) {
-		/* A child that reads only outputs that still exist continues. Its inputs are searched only when some
-		 * outputs of the failed node exist and others do not. */
+		/* A child that needs only outputs that still exist continues. Its inputs are searched only when the failed
+		 * node completed before. */
 		int lost = 0;
 		for (int i = 0; i < current->outputs.count; i++) {
 			struct vine_graph_mount *mount = current->outputs.items[i];
@@ -545,7 +557,6 @@ static void vine_graph_executor_fail_dependents(struct vine_graph_executor *e, s
 		if (lost == 0 && vine_graph_node_completed(current)) {
 			continue;
 		}
-		int all_lost = lost == current->outputs.count;
 		for (int i = 0; i < current->children.count; i++) {
 			struct vine_graph_node *child = current->children.items[i];
 			int unfinished = child->state == VINE_GRAPH_NODE_WAITING || child->state == VINE_GRAPH_NODE_RUNNING;
@@ -553,7 +564,7 @@ static void vine_graph_executor_fail_dependents(struct vine_graph_executor *e, s
 				continue;
 			}
 			/* A completed child that restores its outputs needs only the mounts its task reads. */
-			if ((all_lost && unfinished) || vine_graph_executor_reads_lost_output(e, child, current)) {
+			if ((unfinished && !vine_graph_node_completed(current)) || vine_graph_executor_misses_parent(e, child, current)) {
 				vine_graph_executor_mark_failed(e, child, current->failure_source_id);
 				list_push_tail(worklist, child);
 			}

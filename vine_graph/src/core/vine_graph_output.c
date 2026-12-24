@@ -80,9 +80,13 @@ static void vine_graph_output_set_state(struct vine_graph_outputs *o, struct vin
 /* Return non-zero when an output that was written gets a copy. Small outputs always do, because that costs little, and
  * so does every output while the cut is 0. Otherwise a large output does when its node is on the boundary of its band
  * of cut generations (depth / cut), because a submitted node that reads it lies in a later band, or because nothing
- * reads it yet. Every path in the graph then crosses a copied node within cut generations, and a lost output recomputes
- * at most its band. The program and a later run read a node from outside the graph, so a node that either reads is on
- * the boundary like a node without readers, and an entry of the store needs every output. */
+ * reads it yet. So it does when a reader is not deeper than its node, as one that was submitted before the client node
+ * that it reads was closed, since a band bounds a path only while the depth rises along it. This is decided when a task
+ * of the node completes, from the readers submitted by then. For those readers every path crosses a copied node within
+ * cut generations once the copies are written, and a lost output recomputes at most its band. A reader submitted later
+ * in a later band does not give the output a copy. The program and a later run read a node from outside the graph, so a
+ * node that either reads is on the boundary like a node without readers, also when that begins later, and an entry of
+ * the store needs every output. */
 static int vine_graph_output_gets_copy(const struct vine_graph_outputs *o, const struct vine_graph_mount *output)
 {
 	const struct vine_graph_node *node = output->node;
@@ -101,7 +105,7 @@ static int vine_graph_output_gets_copy(const struct vine_graph_outputs *o, const
 		if (child->state == VINE_GRAPH_NODE_REMOVED) {
 			continue;
 		}
-		if (child->depth / o->cut > node->depth / o->cut) {
+		if (child->depth <= node->depth || child->depth / o->cut > node->depth / o->cut) {
 			return 1;
 		}
 		readers++;

@@ -38,6 +38,7 @@ import importlib
 import os
 import shutil
 import socket
+import struct
 import sys
 import tempfile
 import time
@@ -496,11 +497,16 @@ FAILURE_LIMIT = 65536
 
 
 def failure_report(error):
-    """Return the traceback of an exception that a task raised, followed by the exception serialized on one line."""
-    report = format_user_traceback(error)
+    """Return the traceback of an exception that a task raised, followed by the exception serialized on one line. Zero
+    bytes, and characters that UTF-8 lacks, as in the name of a file that is not UTF-8, are escaped, since C takes the
+    text. It never raises, whatever the methods of the exception do, since the failure would be lost."""
+    try:
+        report = format_user_traceback(error).encode("utf-8", "backslashreplace").decode().replace("\0", "\\x00")
+    except BaseException as problem:
+        report = f"{type(error).__name__}, whose traceback cannot be made because of {type(problem).__name__}\n"
     try:
         data = cloudpickle.dumps(error)
-    except Exception:
+    except BaseException:
         return report
     if len(data) > FAILURE_LIMIT:
         return report
@@ -531,6 +537,12 @@ def run_node():
         _exit(_start_failure, 1)
     _retry_on = None
     try:
+        # Python gives a forked process a new state of its own random, but not of the global generator of numpy, so all tasks
+        # would draw the same once the library loaded numpy.random. This costs a task about 0.5 ms, for the memory that the
+        # new process touches first, and more without a seed.
+        numpy_random = sys.modules.get("numpy.random")
+        if numpy_random is not None:
+            numpy_random.seed(struct.unpack("4I", os.urandom(16)))
         return _run_node()
     except BaseException as error:
         # The status tells C whether the task may be tried again. Only an exception of a class of retry_on, matched as
@@ -539,11 +551,18 @@ def run_node():
 
 
 def _exit(report, status):
-    """End the task process with status after writing report to its standard output."""
-    sys.stdout.write(report)
-    sys.stdout.flush()
-    sys.stderr.flush()
-    os._exit(status)
+    """End the task process with status after writing report to its standard output, whatever the function did to
+    sys.stdout."""
+    try:
+        for stream in (sys.stdout, sys.stderr):
+            try:
+                stream.flush()
+            except Exception:
+                pass
+        with open(1, "wb", closefd=False) as stream:
+            stream.write(report.encode("utf-8", "backslashreplace"))
+    finally:
+        os._exit(status)
 
 
 def run_standalone():

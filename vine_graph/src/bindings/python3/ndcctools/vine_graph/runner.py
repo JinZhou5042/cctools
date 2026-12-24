@@ -170,6 +170,8 @@ class _Watch:
             status, node = _capi.vine_graph_watch_next(self._watch, _milliseconds(deadline, longest))
         if status == capi.VINE_GRAPH_WAIT_STOPPED:
             self._runner.check_running()
+        elif not node:
+            self._runner.nothing_ended()
         return node
 
 
@@ -207,6 +209,7 @@ class _Runner:
     name = None
     # The port that another Executor took, which closed this runner, or None.
     _closed_for_port = None
+    _forked = False  # this process is a fork of the one that has the runner
     # The name of the thread that does the steps, and what it does first.
     _step_role = "vine-graph-steps"
     _set_up_steps = None
@@ -370,6 +373,9 @@ class _Runner:
         """Return the context in which a thread waits for tasks."""
         return _NO_CONTEXT
 
+    def nothing_ended(self):
+        """Called by a thread that waited for tasks of which none ended. It raises when none ever will."""
+
     def drain(self):
         """Wait until every task that was submitted finished, and the store has the results that it keeps."""
         while True:
@@ -388,10 +394,8 @@ class _Runner:
         it. An interrupt leaves out the tasks that follow."""
         self.check_open()
         order, readers = _collect(targets, owner)
-        if self._store is None:
-            for task in order:
-                if task._settings.cache:
-                    raise ValueError(f"{task!r} has cache=True, which needs a store: vg.Executor(store=path)")
+        for task in order:
+            self._check_store(task)
         # Several tasks read each other and run while the rest is submitted, so a result whose readers so far are all
         # done is released only after the last of them was submitted.
         several = len(order) > 1
@@ -404,6 +408,11 @@ class _Runner:
         finally:
             if several:
                 _capi.vine_graph_executor_resume_releases(self._executor)
+
+    def _check_store(self, task):
+        """Raise for a task that wants the store of an Executor that has none."""
+        if task._settings.cache and self._store is None:
+            raise ValueError(f"{task!r} has cache=True, which needs a store: vg.Executor(store=path)")
 
     def _take(self, owner, task, readers):
         """Give a task its node, and number its outputs: the result, the selections that its readers read, and the files
@@ -602,6 +611,7 @@ class _Runner:
         try:
             for child in order:
                 _inherit(child, task)
+                self._check_store(child)
                 if self._take(owner, child, readers[child]):
                     plans.append((child, self._plan(child, readers[child])))
             flags, inputs, digest = self._plan_gather(task, tasks)
@@ -628,6 +638,8 @@ class _Runner:
 
     def closed_because(self):
         """Return the end of a message about this closed runner: why it closed, when another Executor closed it."""
+        if self._forked:
+            return " in this process, because it belongs to the process that this one was forked from"
         if self._closed_for_port is None:
             return ""
         return f", because another Executor was created on port {self._closed_for_port}"
@@ -854,6 +866,19 @@ def _start_thread(role, job):
         threading.Thread(target=_serve, args=(role, jobs), name=role, daemon=True).start()
     jobs.put(job)
     job.started = True
+
+
+def _forget_threads():
+    """Make the child of a fork, which has none of the threads, start its own for an Executor of its own, and close the
+    Executors that it inherited, which run in its parent."""
+    _parked.clear()
+    for lock in (_parked_lock, _open_lock, _OUTPUT_DIRECTORIES):
+        lock._at_fork_reinit()
+    for runner in list(_open_runners):
+        runner.closed = runner._forked = True
+
+
+os.register_at_fork(after_in_child=_forget_threads)
 
 
 def _serve(role, jobs):

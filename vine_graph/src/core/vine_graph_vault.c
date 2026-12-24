@@ -151,7 +151,8 @@ static void *delete_files(void *argument)
 			job->function(job->first, job->second);
 			free(job);
 			pthread_mutex_lock(&v->lock);
-		} else if (v->stopping) {
+		} else if (v->stopping && !v->threads) {
+			/* A thread that still receives a file may pass on another job. */
 			break;
 		} else {
 			pthread_cond_wait(&v->work, &v->lock);
@@ -297,6 +298,13 @@ static void handle_get(struct vine_graph_vault *v, struct link *l, const char *t
 		size = c->size;
 	}
 	pthread_mutex_unlock(&v->lock);
+
+	/* A file of the caller may have been replaced, and a part of the new one would look whole to the worker. */
+	struct stat info;
+	if (fd >= 0 && (fstat(fd, &info) < 0 || info.st_size != size)) {
+		close(fd);
+		fd = -1;
+	}
 
 	if (fd < 0) {
 		reply(l, "404 Not Found", 0);
@@ -663,6 +671,10 @@ struct vine_file *vine_graph_vault_next(struct vine_graph_vault *v, vine_graph_v
 		v->unchecked--;
 		int asked = vine_fetch_file_async(v->manager, c->file);
 		if (vine_file_contents(c->file)) {
+			/* The file may have changed since its worker told the size. */
+			int64_t size = vine_file_size(c->file);
+			reserve(v, size - c->size);
+			c->size = size;
 			return end_request(v, c, VINE_GRAPH_VAULT_STORED, result);
 		} else if (!asked) {
 			return end_request(v, c, VINE_GRAPH_VAULT_FAILED, result);

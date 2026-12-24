@@ -15,12 +15,13 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 import cloudpickle
 
 from . import digest as _digest_module, library, task as _task_module
-from .task import COMMAND_RESULT_LIMIT, Command, Expand, _CACHED, _COMPLETED, _Lasting, _Packer, _RUNNING, _label, _references
+from .task import COMMAND_RESULT_LIMIT, Command, Expand, _CACHED, _COMPLETED, _Lasting, _Packer, _RUNNING, _SMALL, _label, _references
 from .runner import _Lock, _WORK, _Runner, _Watch, _capi, _check_task, capi
 
 # Held while a local runner executes a task, so the local tasks of every Executor run one at a time. A local task
@@ -28,6 +29,7 @@ from .runner import _Lock, _WORK, _Runner, _Watch, _capi, _check_task, capi
 # Where a thread cannot have one, the task changes that of the process, and the lock is also held while a relative path
 # is resolved (task._working_directory_lock).
 _LOCAL_TASKS = _Lock()
+os.register_at_fork(after_in_child=_LOCAL_TASKS._at_fork_reinit)
 
 
 @contextlib.contextmanager
@@ -77,6 +79,11 @@ class _Local(_Runner):
     def waiting(self):
         return _local_tasks_released()
 
+    def nothing_ended(self):
+        if self._stepper is not None and self._stepper.ident == threading.get_ident():
+            raise RuntimeError("a builder waits for a task, which a local Executor runs only after the builder; return a "
+                               "vg.Expand that reads the task instead")
+
     # Submission. C hands out a node once the tasks it reads completed, and reads none of its outputs or files.
 
     def _plan(self, task, readers):
@@ -86,7 +93,9 @@ class _Local(_Runner):
         if not isinstance(task, Expand):
             if not isinstance(task, Command):
                 cloudpickle.dumps(task._func)
-                _serialized(task)
+                packed = _serialized(task)
+                # A later change of a small argument does not reach the task, as on Workers. Large ones would take memory.
+                task._held = packed if len(packed.data) <= _SMALL else None
         self._file_names(task)
         # In the order of a runner on Workers, so both know a task by the same entry of the store.
         inputs = [(file.task._node, file.output, None, None, None) if wire[0] == "output" else
@@ -185,7 +194,7 @@ class _Local(_Runner):
         """Run a function in directory, and return the path of its result and None, or None and the arguments of
         _end_step() that tell how it failed."""
         # The process runs one call at a time, so a Function's cores change nothing here.
-        serialized = _serialized(task)
+        serialized = task._held or _serialized(task)
         parents = _references(task)
 
         def file_path(wire):
