@@ -27,6 +27,7 @@ See the file COPYING for details.
 #include "macros.h"
 #include "mkdir_recursive.h"
 #include "path_disk_size_info.h"
+#include "skip_list.h"
 #include "stringtools.h"
 #include "unlink_recursive.h"
 #include "xxmalloc.h"
@@ -435,7 +436,15 @@ struct vine_graph_executor *vine_graph_executor_open(struct vine_graph_options *
 	return e;
 }
 
-/* Stop only this run's tasks, before undeclaring their files. */
+/* Return non-zero for a task of this run, which may share the Manager with tasks of its caller. */
+static int vine_graph_executor_owns_task(struct vine_graph_executor *e, uint64_t task_id)
+{
+	return itable_lookup(e->task_id_to_node, task_id) || itable_lookup(e->copy_tasks, task_id);
+}
+
+/* Stop only this run's tasks, before undeclaring their files. The Manager searches its ready list from the head for each
+ * waiting task that it cancels, so these are cancelled in the order of that list, in which each one is at the head. Any
+ * other order costs a pass over the list for each task. Waiting tasks of the caller that come first are still passed. */
 static void vine_graph_executor_cancel_tasks(struct vine_graph_executor *e)
 {
 	if (!e->manager) {
@@ -444,14 +453,30 @@ static void vine_graph_executor_cancel_tasks(struct vine_graph_executor *e)
 	struct list *tasks = list_create();
 	struct vine_task *task;
 	uint64_t id;
-	ITABLE_ITERATE(e->manager->tasks, id, task)
+	SKIP_LIST_ITERATE(e->manager->ready_tasks, task)
 	{
-		if (itable_lookup(e->task_id_to_node, id) || itable_lookup(e->copy_tasks, id)) {
-			list_push_tail(tasks, (void *)(uintptr_t)id);
-			vine_cancel_by_task_id(e->manager, (int)id);
+		if (vine_graph_executor_owns_task(e, task->task_id)) {
+			list_push_tail(tasks, (void *)(uintptr_t)task->task_id);
 		}
 	}
-	/* The Manager puts each cancelled task at the head of its retrieved list, so the newest is collected first. */
+	/* Then those on Workers. A Worker that is lost meanwhile returns its tasks to the ready list, which is short by then. */
+	ITABLE_ITERATE(e->manager->tasks, id, task)
+	{
+		if (task->state != VINE_TASK_READY && vine_graph_executor_owns_task(e, id)) {
+			if (task->state == VINE_TASK_RETRIEVED) {
+				list_push_head(tasks, (void *)(uintptr_t)id);
+			} else {
+				list_push_tail(tasks, (void *)(uintptr_t)id);
+			}
+		}
+	}
+	void *item;
+	LIST_ITERATE(tasks, item)
+	{
+		vine_cancel_by_task_id(e->manager, (int)(uintptr_t)item);
+	}
+	/* The Manager puts each cancelled task at the head of its retrieved list, so the newest is collected first, and those
+	 * that had returned before come last. */
 	while ((id = (uint64_t)(uintptr_t)list_pop_tail(tasks))) {
 		task = vine_wait_for_task_id(e->manager, (int)id, 0);
 		struct vine_graph_copy *copy = itable_remove(e->copy_tasks, id);
