@@ -242,9 +242,16 @@ class _Runner:
             _open_runners.add(self)
 
     def __del__(self, delete=_capi.vine_graph_executor_delete):
-        # An interrupt may have stopped the close of a runner whose construction raised.
-        if not self._released:
-            self.close(True)
+        # An interrupt may have stopped the close of a runner that its Executor dropped, or whose construction raised.
+        # Python drops an interrupt that is raised here, and nothing else can close this runner anymore, so its Manager
+        # would keep the port. The close goes on, except for a local runner, which may wait long for the task that runs.
+        while not self._released:
+            try:
+                self.close()
+                break
+            except KeyboardInterrupt:
+                if self._driver is not None and self._driver.options is None:
+                    raise
         # Tasks and waits may ask a closed runner how tasks ended, so the C executor goes when nothing has it anymore.
         executor = self._executor
         if executor is not None and self._released:
