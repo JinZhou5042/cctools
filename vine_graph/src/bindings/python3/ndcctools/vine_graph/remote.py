@@ -76,9 +76,6 @@ class _Remote(_Runner):
         # What the library and a Python task that runs as a standard task load: modules, {local path: sandbox name}
         self._modules = [_module_name(module) for module in library_modules]
         self._files = {os.path.abspath(path): name for path, name in (library_files or {}).items()}
-        for local in self._files:
-            if not os.path.exists(local):
-                raise FileNotFoundError(f"Local file {local} not found")
         self._standalone = None  # how C mounts what such a standard task loads, declared for the first of them
         self._staged = {}  # id of an object -> _Staged
         self._idle = collections.deque()  # _Staged that no Task held
@@ -87,6 +84,9 @@ class _Remote(_Runner):
         self._staging = _Lock()  # of the holders of staged objects, and of the queue of idle ones
         self._capacity = None  # (time, what capacity() returned)
         try:
+            for local in self._files:
+                if not os.path.exists(local):
+                    raise FileNotFoundError(f"Local file {local} not found")
             self._close_executor_on(port)
             self._claim_slot()
             if run_info_path and run_info_template:
