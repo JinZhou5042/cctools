@@ -1019,16 +1019,34 @@ static struct vine_graph_node *vine_graph_executor_find_failed_parent(struct vin
 	return NULL;
 }
 
-/* Hold a node that runs again back while a producer of its inputs did not complete yet, and return non-zero then. Only a
- * node that an earlier run completed can be ahead of its producer, as of a client node whose step is done again. Its
- * lost outputs are reset, so their readers wait, and vine_graph_executor_submit_children() goes on. */
+/* Return the next input that a node which is held back misses, or NULL. The search goes on where the last one ended, so
+ * all looks at a node that waits for many producers cost one pass over its inputs. */
+static struct vine_graph_mount *vine_graph_executor_next_missing(struct vine_graph_executor *e, struct vine_graph_node *node)
+{
+	for (; node->found_inputs < node->inputs.count; node->found_inputs++) {
+		struct vine_graph_mount *mount = node->inputs.items[node->found_inputs];
+		if (mount->node && vine_graph_executor_misses_input(e, node, mount)) {
+			return mount;
+		}
+	}
+	return NULL;
+}
+
+/* Return non-zero while a node that is held back waits for a producer that is to run. Otherwise it is submitted, which
+ * looks at every input once more and runs the producers of those that were lost meanwhile. */
+static int vine_graph_executor_still_held(struct vine_graph_executor *e, struct vine_graph_node *node)
+{
+	struct vine_graph_mount *missing = vine_graph_executor_next_missing(e, node);
+	return missing && (!vine_graph_node_completed(missing->node) || missing->node->state == VINE_GRAPH_NODE_RERUNNING);
+}
+
+/* Hold a node that runs again back while an input of it exists nowhere, and return non-zero then. A loss can make a whole
+ * graph of such nodes, and the Manager looks through all tasks that wait in it to find the few that can start. The lost
+ * outputs of the node are reset, so their readers wait, and vine_graph_executor_submit_children() goes on. */
 static int vine_graph_executor_hold_back(struct vine_graph_executor *e, struct vine_graph_node *node)
 {
-	node->held = 0;
-	for (int i = 0; node->state == VINE_GRAPH_NODE_RERUNNING && !node->held && i < node->inputs.count; i++) {
-		struct vine_graph_mount *mount = node->inputs.items[i];
-		node->held = mount->node && !mount->after && !vine_graph_node_completed(mount->node);
-	}
+	node->found_inputs = 0;
+	node->held = node->state == VINE_GRAPH_NODE_RERUNNING && vine_graph_executor_next_missing(e, node);
 	for (int i = 0; node->held && i < node->outputs.count; i++) {
 		struct vine_graph_mount *mount = node->outputs.items[i];
 		if (vine_graph_executor_writes_output(e, node, mount->file)) {
@@ -1044,6 +1062,7 @@ static int vine_graph_executor_hold_back(struct vine_graph_executor *e, struct v
  * Return zero, or -1 when the node failed or is held back. */
 static int vine_graph_executor_submit_attempt(struct vine_graph_executor *e, struct vine_graph_node *node)
 {
+	node->held = 0;
 	if (vine_graph_node_failed(node)) {
 		return -1;
 	}
@@ -1126,9 +1145,10 @@ static int vine_graph_executor_submit_attempt(struct vine_graph_executor *e, str
 	if (node->state == VINE_GRAPH_NODE_RERUNNING) {
 		priority += VINE_GRAPH_RESTORE_PRIORITY;
 	}
+	/* When the last task only lacked an input, this one continues its tries, which count the lost workers. */
+	task->try_count = node->tries;
+	node->tries = 0;
 	if (node->task && vine_task_get_result(node->task) == VINE_RESULT_INPUT_MISSING) {
-		/* The last task only lacked an input, so this one continues its tries, which count the lost workers. */
-		task->try_count = node->task->try_count;
 		priority = node->task->user_priority;
 	}
 	vine_task_set_priority(task, priority);
@@ -1207,7 +1227,7 @@ static struct list *vine_graph_executor_restore_inputs(struct vine_graph_executo
 }
 
 /* Submit a new task for a node, and run again the completed producers of the inputs that exist nowhere, and theirs in
- * turn. All are submitted at once, and the Manager holds each task until its inputs exist. */
+ * turn. Those whose inputs exist are submitted at once, and the others are held back until then. */
 void vine_graph_executor_submit_task(struct vine_graph_executor *e, struct vine_graph_node *node)
 {
 	struct list *restores = NULL;
@@ -1216,23 +1236,26 @@ void vine_graph_executor_submit_task(struct vine_graph_executor *e, struct vine_
 		return;
 	}
 	while (node) {
-		if (vine_graph_executor_submit_attempt(e, node) == 0) {
+		if (vine_graph_executor_submit_attempt(e, node) == 0 || node->held) {
 			restores = vine_graph_executor_restore_inputs(e, node, restores);
 		}
-		node = restores ? list_pop_head(restores) : NULL;
+		/* The store may have had what a node that is held back missed. */
+		if (!node->held || vine_graph_executor_still_held(e, node)) {
+			node = restores ? list_pop_head(restores) : NULL;
+		}
 	}
 	list_delete(restores);
 }
 
-/* Return non-zero when a node will still read its inputs in a first task or step. A client node whose parents all
- * completed asked for its inputs already, and those reads restore what they need. */
+/* Return non-zero when a node will still read its inputs in a first task or step, or runs again and is held back. A client
+ * node whose parents all completed asked for its inputs already, and those reads restore what they need. */
 static int vine_graph_executor_will_read(const struct vine_graph_node *node)
 {
 	int unfinished = node->state == VINE_GRAPH_NODE_WAITING || node->state == VINE_GRAPH_NODE_RUNNING;
-	return unfinished && !(node->open && node->remaining_parents == 0);
+	return node->held || (unfinished && !(node->open && node->remaining_parents == 0));
 }
 
-/* After Workers were removed, restore what unfinished nodes read and what now exists nowhere, so readers that start at
+/* After Workers were removed, restore what these nodes read and what now exists nowhere, so readers that start at
  * different times share one run of the ancestors that were released. Other losses are found when a reader is submitted.
  * This looks at every output, so a look waits until VINE_GRAPH_LOSS_PAUSE times the duration of the last one passed, and
  * then covers all losses since. */
@@ -1262,7 +1285,7 @@ static void vine_graph_executor_restore_lost(struct vine_graph_executor *e)
 	}
 	timestamp_t end = timestamp_get();
 	e->loss_check_time = end + VINE_GRAPH_LOSS_PAUSE * (end - start);
-	debug(D_VINE, "looked for lost outputs in %" PRIu64 " us: %d unfinished nodes read some", end - start, set_size(readers));
+	debug(D_VINE, "looked for lost outputs in %" PRIu64 " us: %d nodes will read some", end - start, set_size(readers));
 
 	struct list *restores = NULL;
 	struct vine_graph_node *node;
@@ -1276,22 +1299,26 @@ static void vine_graph_executor_restore_lost(struct vine_graph_executor *e)
 	list_delete(restores);
 }
 
-/* After a node completes, submit each child whose parents have now all completed, and look again at each one held back.
- * The ready children are collected first, so a failed submission, which walks the node's children again, sees every count
- * already updated. */
-void vine_graph_executor_submit_children(struct vine_graph_executor *e, struct vine_graph_node *node)
+/* After a node completes for the first time, submit each child whose parents have now all completed. After that and after
+ * each time that a node ran again, submit each child that was held back and waits for no other producer. The ready
+ * children are collected first, so a failed submission, which walks the node's children again, sees every count already
+ * updated. A submission can submit or fail others of them, which are then left out. */
+void vine_graph_executor_submit_children(struct vine_graph_executor *e, struct vine_graph_node *node, int first)
 {
 	struct list *ready = list_create();
 	struct vine_graph_node *child;
 	for (int i = 0; i < node->children.count; i++) {
 		child = node->children.items[i];
-		child->remaining_parents--;
-		if (child->held || (child->remaining_parents == 0 && child->state == VINE_GRAPH_NODE_WAITING)) {
+		child->remaining_parents -= first;
+		int ready_first = first && child->remaining_parents == 0 && child->state == VINE_GRAPH_NODE_WAITING;
+		if (ready_first || (child->held && !vine_graph_executor_still_held(e, child))) {
 			list_push_tail(ready, child);
 		}
 	}
 	while ((child = list_pop_head(ready))) {
-		vine_graph_executor_submit_task(e, child);
+		if (child->held || child->state == VINE_GRAPH_NODE_WAITING) {
+			vine_graph_executor_submit_task(e, child);
+		}
 	}
 	list_delete(ready);
 }

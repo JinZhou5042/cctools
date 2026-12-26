@@ -269,7 +269,7 @@ void vine_graph_id_queue_push(struct vine_graph_id_queue *q, uint64_t id);
 const char *vine_graph_node_name(const struct vine_graph_node *node);
 void vine_graph_executor_set_state(struct vine_graph_executor *e, struct vine_graph_node *node, vine_graph_node_state_t state);
 void vine_graph_executor_submit_task(struct vine_graph_executor *e, struct vine_graph_node *node);
-void vine_graph_executor_submit_children(struct vine_graph_executor *e, struct vine_graph_node *node);
+void vine_graph_executor_submit_children(struct vine_graph_executor *e, struct vine_graph_node *node, int first);
 const char *vine_graph_check_setting(const char *name, const char *value);
 
 /* vine_graph_frontend.c */

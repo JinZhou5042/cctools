@@ -275,7 +275,7 @@ static void vine_graph_executor_sync_release(struct vine_graph_executor *e, stru
 		e->sync_noticed = 1;
 		debug(D_NOTICE | D_VINE, "checkpoint-sync: %s, so tasks start before the outputs they read are in the vault, as they do without checkpoint-sync", why);
 	}
-	vine_graph_executor_submit_children(e, node);
+	vine_graph_executor_submit_children(e, node, 1);
 }
 
 /* Let every node that waits under checkpoint-sync start its children, because a full vault copies nothing until outputs
@@ -510,6 +510,7 @@ void vine_graph_executor_note_failure(struct vine_graph_executor *e, const struc
 static void vine_graph_executor_mark_failed(struct vine_graph_executor *e, struct vine_graph_node *node, uint64_t source_id)
 {
 	vine_graph_executor_give_up_entry(e, node);
+	node->held = 0;
 	vine_graph_executor_set_state(e, node, vine_graph_node_completed(node) ? VINE_GRAPH_NODE_LOST : VINE_GRAPH_NODE_FAILED);
 	vine_graph_output_parents_read_again(&e->outputs, node);
 	vine_graph_output_changed(&e->outputs, node);
@@ -750,6 +751,7 @@ static void vine_graph_executor_handle_failure(struct vine_graph_executor *e, st
 {
 	const struct vine_graph_profile *profile = &e->profiles[node->profile].profile;
 	node->exit_code = 0;
+	node->tries = result == VINE_RESULT_INPUT_MISSING ? task->try_count : 0;
 	if (result == VINE_RESULT_MAX_WALL_TIME) {
 		vine_graph_executor_fail_own(e, node, VINE_GRAPH_FAILURE_TIMEOUT, string_format("it ran longer than its time limit of %" PRId64 " s", profile->time_limit), profile->retry & VINE_GRAPH_RETRY_TIMEOUT);
 		return;
@@ -915,6 +917,7 @@ static void vine_graph_executor_handle_success(struct vine_graph_executor *e, st
 			/* No copy comes anymore, since the setting changed while the children waited for one. */
 			vine_graph_executor_sync_release(e, node, "checkpoint-outputs is off");
 		}
+		vine_graph_executor_submit_children(e, node, 0);
 		return;
 	}
 	e->time_last_task_retrieved = MAX(e->time_last_task_retrieved, (timestamp_t)vine_task_get_metric(task, "time_when_retrieval"));
@@ -926,7 +929,7 @@ static void vine_graph_executor_handle_success(struct vine_graph_executor *e, st
 		set_insert(e->sync_waiting, node);
 		return;
 	}
-	vine_graph_executor_submit_children(e, node);
+	vine_graph_executor_submit_children(e, node, 1);
 }
 
 /* Complete a node without a task: its outputs come from the store or from an earlier run, as if its task had run and
@@ -959,7 +962,7 @@ void vine_graph_executor_complete_node(struct vine_graph_executor *e, struct vin
 	vine_graph_output_reader_end(&e->outputs, node);
 	vine_graph_output_changed(&e->outputs, node);
 	vine_graph_executor_release(e);
-	vine_graph_executor_submit_children(e, node);
+	vine_graph_executor_submit_children(e, node, 1);
 	debug(D_VINE, "completed node %" PRIu64 " without a task", node->node_id);
 }
 

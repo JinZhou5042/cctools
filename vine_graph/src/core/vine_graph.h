@@ -127,7 +127,7 @@ struct vine_graph_node {
 	unsigned storing : 1;	 // the store gets its outputs once the vault has all of them
 	unsigned sync_wait : 1;	 // completed under checkpoint-sync and not anchored yet, so its children still count it as a
 				 // parent that has not completed (remaining_parents) and none of them starts
-	unsigned held : 1;	 // runs again, and its task waits until the producers of its inputs completed
+	unsigned held : 1;	 // runs again, and has no task until the inputs that exist nowhere were made again
 	unsigned listed : 1;	 // on the list of nodes that the release rule judges next
 
 	int linked_inputs;	    // inputs whose producers vine_graph_link_node() linked
@@ -136,6 +136,8 @@ struct vine_graph_node {
 	int failures;		    // failed attempts, bounded by the executor's retry limit
 	int stored_outputs;	    // outputs of which the vault has a copy
 	int settled_children;	    // the release rule's check: every child before this index was settled when checked
+	int found_inputs;	    // the check of a node held back: every input before this index existed when checked
+	int tries;		    // dispatches of a task that only lacked an input, which its next task goes on counting
 	int readers;		    // submitted children that have not finished, before which large checkpoints wait
 	int exit_code;		    // exit status of the last attempt of its command, or 0
 	int refs;		    // entries that point to the node in its parents' children arrays and in the executor's lists
