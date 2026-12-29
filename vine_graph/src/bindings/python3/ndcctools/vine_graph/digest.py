@@ -32,7 +32,7 @@ from . import library
 from .runner import capi
 
 # The format of what a digest covers.
-KEY_FORMAT = 3
+KEY_FORMAT = 4
 
 _PATHS = sysconfig.get_paths()
 # The directories of the installed packages, outside which the program's own modules are.
@@ -193,6 +193,9 @@ class _KeyPickler(cloudpickle.Pickler):
         if isinstance(value, types.ModuleType):
             self._modules.add(value.__name__)
         elif isinstance(value, (type, types.FunctionType, types.BuiltinFunctionType)):
+            if isinstance(value, types.FunctionType) and type(reduced) is tuple:
+                # The file of the program is there for imports only. A function that uses it has it among its globals too.
+                reduced[1][1].pop("__file__", None)
             self._modules.add(value.__module__ if isinstance(value.__module__, str) else "")
             if isinstance(value, type) and type(reduced) is tuple and len(reduced) > 2:
                 # A class that is serialized by value has a random id among its arguments.
