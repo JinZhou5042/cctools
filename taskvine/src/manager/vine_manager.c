@@ -5817,7 +5817,8 @@ static struct vine_task *vine_wait_internal(struct vine_manager *q, int timeout,
 
 		// break loop if there is a task to be returned to the user; or if prefering dispatching, if there
 		// are no tasks to be dispatched; or if we already looped once and no events were triggered.
-		if (list_size(q->retrieved_list) > 0) {
+		// t is no longer in retrieved_list, so a t that is held while other tasks are dispatched is checked by itself.
+		if (t || list_size(q->retrieved_list) > 0) {
 			if (!t) {
 				BEGIN_ACCUM_TIME(q, time_internal);
 				t = find_task_to_return(q, tag, task_id);
@@ -6012,7 +6013,7 @@ static struct vine_task *vine_wait_internal(struct vine_manager *q, int timeout,
 			q->time_last_ready_walk = current_time;
 		}
 		int walked_recently = current_time - q->time_last_ready_walk < ONE_SECOND;
-		if ((walked || waiting_for_workers || (walked_recently && !vine_schedule_any_worker_has_room(q))) && list_size(q->retrieved_list) < 1) {
+		if ((walked || waiting_for_workers || (walked_recently && !vine_schedule_any_worker_has_room(q))) && !t && list_size(q->retrieved_list) < 1) {
 			q->nothing_happened_last_wait_cycle = 1;
 		}
 	}
