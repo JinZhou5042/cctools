@@ -25,8 +25,9 @@ from ndcctools.taskvine import utils as library_utils
 from ndcctools.taskvine.utils import load_variable_from_library
 
 # self-pipe to turn a sigchld signal when a child finishes execution
-# into an I/O event.
+# into an I/O event. The interpreter writes to it, which needs a write end that does not block.
 r, w = os.pipe()
+os.set_blocking(w, False)
 exec_method = None
 
 # Pipe on which forked functions leave notes for the library (library_utils.note_library()). Both ends do not block. A
@@ -91,11 +92,10 @@ def remote_execute(func):
     return remote_wrapper
 
 
-# Handler to sigchld when child exits.
+# Handler to sigchld when child exits. The interpreter only notices signals that have a handler, and it writes
+# to the self-pipe before it calls this one.
 def sigchld_handler(signum, frame):
-    # write any byte to signal that there's at least 1 child
-    # if this fails, the notification mechanism has failed and the error will be raised normally
-    os.write(w, b"a")
+    pass
 
 
 # Load the arguments of a function call from its infile. A function call without an infile takes no arguments.
@@ -476,8 +476,11 @@ def main():
     }
     send_configuration(config, out_pipe_fd, args.worker_pid)
 
-    # register sigchld handler to turn a sigchld signal into an I/O event
+    # turn a sigchld signal into an I/O event. Any thread may take the signal, such as one that numpy started, and
+    # the interpreter writes to the pipe in that thread. A Python handler runs only in the main thread, so a write
+    # in the handler would wait until the select below times out.
     signal.signal(signal.SIGCHLD, sigchld_handler)
+    signal.set_wakeup_fd(w, warn_on_full_buffer=False)
 
     # 5 seconds to wait for select, any value long enough would probably do
     timeout = 5
