@@ -48,7 +48,10 @@ requirements:
     - cloudpickle
     - conda-pack
     - curl
+    # The programs vine_plot_run and vine_plot_txn_log draw with these two.
+    - matplotlib-base
     - packaging
+    - pandas
     - threadpoolctl
   run_constraints:
     # Both have the Python package ndcctools and the program vine_worker.
@@ -63,6 +66,7 @@ tests:
       - vine_worker --version
       - vine_factory --version
       - vine_status --version
+      - vine_plot_txn_log --help
       - python -c "import ndcctools.vine_graph as vg; ex = vg.Executor(); print(ex.run(vg.Function(sum, [20, 22])).result()); ex.close()"
 
 about:
