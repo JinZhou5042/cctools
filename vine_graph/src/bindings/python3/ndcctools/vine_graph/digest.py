@@ -32,7 +32,7 @@ from . import library
 from .runner import capi
 
 # The format of what a digest covers.
-KEY_FORMAT = 4
+KEY_FORMAT = 5
 
 _PATHS = sysconfig.get_paths()
 # The directories of the installed packages, outside which the program's own modules are.
@@ -85,7 +85,8 @@ class _Modules:
         while names:
             name, certain = names.pop()
             top, _, rest = name.partition(".")
-            if name in seen or top in sys.stdlib_module_names or top in ("__main__", "ndcctools", ""):
+            # Every function that is serialized by value names cloudpickle, whose version is in every digest anyway.
+            if name in seen or top in sys.stdlib_module_names or top in ("__main__", "ndcctools", "cloudpickle", ""):
                 continue
             seen.add(name)
             if rest:
