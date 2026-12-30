@@ -45,7 +45,7 @@ count_task = vg.Command("echo {n}", n=4)          # a shell command, whose resul
 squares_task = vg.Expand(per_value, count_task)  # four Functions, decided from that result
 total_task = vg.Function(sum, squares_task)      # reads their results [0, 1, 4, 9]
 
-with vg.Executor(local=True) as ex:
+with vg.Executor() as ex:
     print(ex.run(total_task).result())  # 14
 ```
 
@@ -61,8 +61,8 @@ Three rules cover the interface.
    of tasks, with every task they read, and returns them. `ex.run(tasks)` does
    the same and waits. So `ex.run(task).result()` runs a task and reads it.
 
-`local=True` runs everything in this process, which is enough to try things.
-[Running on workers](#running-on-workers) shows the rest. The example
+`vg.Executor()` runs tasks on up to 8 cores of this computer.
+[Running on workers](#running-on-workers) shows how to use more. The example
 `vine_example_graph.py` uses every part of the interface in 100 lines.
 
 ## Tasks
@@ -300,8 +300,13 @@ A failed task stays failed. Fix the cause and make a new task.
 
 ## Running on workers
 
-Without `local=True` the Executor starts a TaskVine manager, and workers run
-the tasks.
+Tasks run on TaskVine workers. Without `port` and `name` the Executor starts
+one worker on this computer, with the cores that the program may use and at most
+8, and stops it at close. A program that opens another such Executor closes the
+one before it.
+
+With a port, the Executor waits for workers that you start, on this computer or
+on others, with any number of cores.
 
 ```python
 with vg.Executor(port=9123) as ex:
@@ -327,8 +332,9 @@ Start workers with `vine_worker localhost 9123`, or many with
   Workers open these connections, so the manager never needs to reach them.
   They are plain http, also with `ssl`. Workers need `curl`.
 
-With `local=True`, tasks run one at a time, a function sees no `CORES` or
-`MEMORY`, and `cores` changes nothing for it.
+With `local=True`, tasks run one at a time in the process of the program, so a
+debugger stops in them. A function then sees no `CORES` or `MEMORY`, and `cores`
+changes nothing for it.
 
 On workers, `print` in a Python task is not shown. Return what you want to see.
 `ex.progress()` counts the tasks, and `ex.capacity()` the connected workers.
@@ -416,7 +422,7 @@ one open Executor with Workers at a time, and creating a second one while the
 first is open raises an error, since one Executor runs any number of tasks at
 once. A process that `os.fork()` or `multiprocessing` makes cannot use the
 Executor of its parent. Rerunning the cell that creates an Executor on a fixed
-port closes the old one first.
+port, or with a worker of its own, closes the old one first.
 
 ### Dask graphs
 
@@ -441,8 +447,8 @@ with vg.Executor(local=True) as ex:
 
 | Argument | Default | Meaning |
 | --- | --- | --- |
-| `port` | `9123` | Port, or `(low, high)` range, workers connect to. `0` picks one, reported by `ex.port`. |
-| `name` | `None` | Name workers can find the manager by (`vine_worker -M name`). |
+| `port` | `None` | Port, or `(low, high)` range, workers connect to. `0` picks one, reported by `ex.port`. Without `port` and `name`, the Executor starts a worker on this computer. |
+| `name` | `None` | Name workers can find the manager by (`vine_worker -M name`), which then takes port 9123 unless `port` is given. |
 | `local` | `False` | Run tasks in this process, without workers. |
 | `progress_bar` | `True` | Show progress while `run()` waits in a terminal. |
 | `library_modules` | `()` | Modules workers import once. |

@@ -392,6 +392,8 @@ class _Runner:
                 return
             if status == capi.VINE_GRAPH_WAIT_STOPPED:
                 self.check_running()
+            else:
+                self.nothing_ended()
 
     # Submission, under the lock of the Executor.
 

@@ -132,8 +132,10 @@ def _targets(tasks, method):
 
 
 class Executor:
-    """Where tasks run: TaskVine Workers that connect to port, or to the Manager named name through the catalog, or,
-    with local=True, this process, one task at a time in the order they were submitted, for debugging without Workers.
+    """Where tasks run: this computer, with a Worker that the Executor starts and stops, or TaskVine Workers that connect
+    to port, or to the Manager named name through the catalog, or, with local=True, this process, one task at a time in
+    the order they were submitted, for debugging without Workers. The Worker on this computer gets the cores that this
+    process may use, at most 8.
 
     A task is made by vg.Function, vg.Command, or vg.Expand, and the tasks among its arguments are the tasks it reads.
     submit(tasks) makes tasks live with every task they read and returns them at once, and run(tasks) does the same
@@ -146,7 +148,7 @@ class Executor:
     One Executor runs any number of tasks on its Workers, and a task belongs to the first Executor that takes it. Use
     it in a with statement, or close() it, and read results before it closes:
 
-        with vg.Executor(port=9123) as executor:
+        with vg.Executor() as executor:
             load_task = vg.Function(load, "more.root")
             if executor.run(load_task).result() > 0:
                 fit_task = vg.Function(fit, load_task).set(cores=4)
@@ -170,8 +172,8 @@ class Executor:
     again, which the caller does not see. A task is let go when its Task is collected, and a Task keeps the Tasks it
     reads."""
 
-    def __init__(self, *, port=capi.VINE_GRAPH_DEFAULT_PORT, name=None, local=False, progress_bar=True, shared=None,
-                 params=None, library_modules=(), library_files=None, output_dir="./outputs", ssl=None,
+    def __init__(self, *, port=None, name=None, local=False, progress_bar=True, shared=None, params=None,
+                 library_modules=(), library_files=None, output_dir="./outputs", ssl=None,
                  staging_path=None, run_info_path="vine-run-info", run_info_template=None, store=None, resume=None):
         self._runner = None
         params = dict(params or {})

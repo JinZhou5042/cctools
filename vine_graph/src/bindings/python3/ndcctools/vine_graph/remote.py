@@ -11,6 +11,8 @@ import contextlib
 import hashlib
 import itertools
 import os
+import shutil
+import subprocess
 import sys
 import time
 import types
@@ -40,6 +42,69 @@ _SHARED_INLINE_TYPES = (types.FunctionType, type)
 # tells an object it loads from a value it takes as it is.
 _LITERAL_TYPES = frozenset((int, float, bool, complex, type(None), str))
 
+# The most cores that the Worker which an Executor starts on this computer gets.
+LOCAL_CORES = 8
+
+# A Worker on this computer that ended sooner than this many seconds after its start cannot run here.
+_WORKER_START = 5
+
+
+def _local_cores():
+    """Return how many cores the Worker on this computer gets: all that this process may use, and at most LOCAL_CORES."""
+    return min(LOCAL_CORES, len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count() or 1)
+
+
+class _LocalWorker:
+    """The Worker on this computer that an Executor starts when it was told no port and no name. It ends with the
+    connection to the Manager and with this process, so none is left behind, whatever stops the program."""
+
+    def __init__(self, port, ssl, log):
+        self._log = log  # the file that gets what the Worker prints
+        self._lock = _Lock()  # of the members below, so that no Worker starts after close()
+        self._closed = False
+        self._process = None
+        self._start_time = None
+        # Tasks need the Python of this program, whose directory the PATH of a notebook may lack.
+        path = os.pathsep.join((os.path.dirname(sys.executable), os.environ.get("PATH", os.defpath)))
+        program = shutil.which("vine_worker", path=path)
+        if program is None:
+            raise FileNotFoundError("the Executor found no vine_worker to start on this computer, neither beside this "
+                                    "Python nor in PATH")
+        self._environment = {**os.environ, "PATH": path}
+        # However long the program has no task for it, the Worker stays, since it holds results.
+        self._command = [program, "localhost", str(port), "--cores", str(_local_cores()), "--single-shot",
+                         "--parent-death", "--timeout", str(10 * 365 * 86400), *(["--ssl"] if ssl else [])]
+        self._start()
+
+    def _start(self):
+        # In a session of its own it gets no interrupt of the terminal, which stops a wait and leaves the tasks running.
+        with open(self._log, "wb") as log:
+            self._start_time = time.monotonic()
+            self._process = subprocess.Popen(self._command, stdin=subprocess.DEVNULL, stdout=log, stderr=log,
+                                             env=self._environment, start_new_session=True)
+
+    def check(self):
+        """Start another Worker when this one ended, as when the system killed it, or raise when it cannot run here."""
+        with self._lock:
+            if self._closed or self._process.poll() is None:
+                return
+            if time.monotonic() - self._start_time < _WORKER_START:
+                with open(self._log, errors="replace") as log:
+                    raise RuntimeError(f"the Worker on this computer ended with status {self._process.returncode}: "
+                                       f"{log.read()[-1000:].strip()}")
+            self._start()
+
+    def close(self):
+        """Stop the Worker with the tasks that it still runs, and wait until it is gone."""
+        with self._lock:
+            self._closed = True
+            self._process.terminate()
+            try:
+                self._process.wait(10)
+            except subprocess.TimeoutExpired:
+                self._process.kill()
+                self._process.wait()
+
 
 class _Staged:
     """A serialized object that tasks share by its identity. It holds the object, which keeps the id from being used
@@ -60,17 +125,19 @@ class _Staged:
 
 class _Remote(_Runner):
     """The runner of an Executor on TaskVine Workers that connect to port, or to the Manager named name through the
-    catalog. The library on each Worker imports library_modules and loads shared when it starts. Command tasks run as
-    standard TaskVine tasks. The other arguments are those of the Executor."""
+    catalog, or, without both, on one Worker that it starts on this computer. The library on each Worker imports
+    library_modules and loads shared when it starts. Command tasks run as standard TaskVine tasks. The other arguments
+    are those of the Executor."""
 
-    def __init__(self, port=capi.VINE_GRAPH_DEFAULT_PORT, name=None, *, output_dir="./outputs", library_modules=(),
-                 library_files=None, shared=None, params=None, ssl=None, staging_path=None,
+    def __init__(self, port=None, name=None, *, output_dir="./outputs", library_modules=(), library_files=None,
+                 shared=None, params=None, ssl=None, staging_path=None,
                  run_info_path="vine-run-info", run_info_template=None, store=None, resume=None):
         super().__init__(output_dir, shared, store)
         if store is not None or resume is not None:
             self._digests = _digest_module.Digests(library_files, self._staged_copy, resume is not None)
         self.name = name  # the name of the Manager in the catalog, or None
         self._numbers = itertools.count(1)  # of staged objects, which names them in sandboxes
+        self._worker = None  # _LocalWorker, or None
         self._claimed = False  # it is the one runner on Workers of the process, until it is closed
         self._work_dir = None  # what the runner writes for itself, which goes with the run
         # What the library and a Python task that runs as a standard task load: modules, {local path: sandbox name}
@@ -83,11 +150,14 @@ class _Remote(_Runner):
         self._dropped = collections.deque()
         self._staging = _Lock()  # of the holders of staged objects, and of the queue of idle ones
         self._capacity = None  # (time, what capacity() returned)
+        own = port is None and name is None
         try:
             for local in self._files:
                 if not os.path.exists(local):
                     raise FileNotFoundError(f"Local file {local} not found")
-            self._close_executor_on(port)
+            if port is None:
+                port = 0 if own else capi.VINE_GRAPH_DEFAULT_PORT
+            self._close_executor_on(port, own)
             self._claim_slot()
             if run_info_path and run_info_template:
                 _remove_files(os.path.join(run_info_path, run_info_template))
@@ -96,19 +166,22 @@ class _Remote(_Runner):
             for setting, value in (params or {}).items():
                 capi.vine_graph_executor_tune(self._executor, setting, str(value))
             self._install_library()
+            if own:
+                self._worker = _LocalWorker(self.port, ssl, os.path.join(self._work_dir, "worker.log"))
         except BaseException:
             self.close(True)
             raise
 
-    def _close_executor_on(self, port):
-        """Close the Executor that is open on a port which a new one takes, as rerunning a notebook cell makes, and go on
-        with every close that an interrupt stopped."""
+    def _close_executor_on(self, port, own):
+        """Close the Executor that is open on a port which a new one takes, or that has a Worker of its own when the new
+        one gets its own too, as rerunning a notebook cell makes, and go on with every close that an interrupt stopped."""
         with _open_lock:
             others = [other for other in _open_runners if other is not self and other._process == self._process]
         for other in others:
-            if not other.closed and other.port is not None and other.port == port:
-                print(f"vine_graph: closing the open Executor on port {port}", file=sys.stderr)
-                other._closed_for_port = port
+            if not other.closed and other.port is not None and (
+                    getattr(other, "_worker", None) is not None if own else other.port == port):
+                print(f"vine_graph: closing the open Executor on port {other.port}", file=sys.stderr)
+                other._closed_for_port = other.port
             if other.closed or other._closed_for_port is not None:
                 other.close()
 
@@ -154,7 +227,13 @@ class _Remote(_Runner):
         """Return the arguments of library.prepare()."""
         return [self._modules, library.SHARED if self._shared else None, library.runtime_identity()]
 
+    def nothing_ended(self):
+        if self._worker is not None:
+            self._worker.check()
+
     def _release(self):
+        if self._worker is not None:
+            self._worker.close()
         self._staged.clear()
         self._idle.clear()
         self._dropped.clear()
