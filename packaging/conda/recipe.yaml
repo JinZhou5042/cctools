@@ -1,0 +1,72 @@
+# The conda package vine-graph, with TaskVine, its workers, and its factory.
+# rattler-build build --recipe packaging/conda -c conda-forge
+# VINE_GRAPH_SOURCE=$PWD in front of it builds the last commit of the branch vine-graph of this checkout.
+context:
+  version: "0.1.0"
+
+package:
+  name: vine-graph
+  version: ${{ version }}
+
+source:
+  git: ${{ env.get("VINE_GRAPH_SOURCE", default="https://github.com/JinZhou5042/cctools.git") }}
+  branch: vine-graph
+
+build:
+  number: 0
+  skip:
+    - not linux
+  dynamic_linking:
+    rpaths:
+      - lib/
+  script:
+    - ./configure --prefix "$PREFIX" --with-base-dir "$PREFIX" --with-readline-path no --with-perl-path no
+      --without-system-parrot --without-system-prune --without-system-umbrella --without-system-weaver
+      --without-system-makeflow --without-system-grow --without-system-doc
+    - make -j "$CPU_COUNT"
+    - make install
+
+requirements:
+  build:
+    - ${{ compiler("c") }}
+    - ${{ compiler("cxx") }}
+    - ${{ stdlib("c") }}
+    - git
+    - m4
+    - make
+    - swig
+  host:
+    - python
+    - cloudpickle
+    - conda-pack
+    - openssl
+    - packaging
+    - threadpoolctl
+    - zlib
+  run:
+    - python
+    - cloudpickle
+    - conda-pack
+    - curl
+    - packaging
+    - threadpoolctl
+  run_constraints:
+    # Both have the Python package ndcctools and the program vine_worker.
+    - ndcctools <0
+
+tests:
+  - python:
+      imports:
+        - ndcctools.taskvine
+        - ndcctools.vine_graph
+  - script:
+      - vine_worker --version
+      - vine_factory --version
+      - vine_status --version
+      - python -c "import ndcctools.vine_graph as vg; ex = vg.Executor(); print(ex.run(vg.Function(sum, [20, 22])).result()); ex.close()"
+
+about:
+  homepage: https://github.com/JinZhou5042/cctools/tree/vine-graph
+  license: GPL-2.0-only
+  license_file: COPYING
+  summary: Runs Python functions and shell commands as a graph of tasks on one computer or on a cluster.
